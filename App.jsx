@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.12";
+const APP_VERSION = "0.29.0-beta.13";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -220,6 +220,43 @@ const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
 const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : '';
 const NODE_API_BASE = `${API_ORIGIN}/api`;
 
+const UI_TEXT_SIZE_STORAGE_KEY = 'tabulas_text_size_v1';
+const UI_DENSITY_STORAGE_KEY = 'tabulas_ui_density_v1';
+
+const UI_TEXT_SIZE_OPTIONS = Object.freeze([
+  { id: 'auto', label: 'Auto', desc: 'Responsive (13.5px compact → 16px wide)' },
+  { id: 'xs', label: 'XS (12px)', desc: '12px base' },
+  { id: 's', label: 'S (13.5px)', desc: '13.5px base' },
+  { id: 'm', label: 'M (15px)', desc: '15px base' },
+  { id: 'l', label: 'L (16.5px)', desc: '16.5px base' },
+  { id: 'xl', label: 'XL (18px)', desc: '18px base' },
+]);
+
+const UI_DENSITY_OPTIONS = Object.freeze([
+  { id: 'compact', label: 'Compact', shortLabel: 'C', desc: 'Tighter rows & auto-collapsed staging/toolbars' },
+  { id: 'standard', label: 'Standard', shortLabel: 'S', desc: 'Balanced row padding & spacing' },
+  { id: 'comfortable', label: 'Comfortable', shortLabel: 'L', desc: 'Roomy padding & expanded toolbars' },
+]);
+
+function resolveUiTextSize(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return UI_TEXT_SIZE_OPTIONS.some((o) => o.id === s) ? s : 'auto';
+}
+
+function isCompactViewportNow() {
+  if (typeof window === 'undefined') return false;
+  return window.innerHeight <= 900 || window.innerWidth <= 1440;
+}
+
+function getDefaultUiDensity() {
+  return isCompactViewportNow() ? 'compact' : 'standard';
+}
+
+function resolveUiDensity(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return UI_DENSITY_OPTIONS.some((o) => o.id === s) ? s : getDefaultUiDensity();
+}
+
 const MIN_RESIZABLE_COL_PX = 56;
 
 const DEFAULT_BATCH_COL_WIDTHS = Object.freeze({
@@ -259,18 +296,18 @@ const BATCH_REVIEW_AUTOFIT_SPECS = Object.freeze([
 ]);
 
 const INV_STACK_AUTOFIT_SPECS = Object.freeze([
-  { key: 'sel', width: 38, minWidth: 36, maxWidth: 44 },
-  { key: 'qty', width: 64, minWidth: 58, maxWidth: 78 },
+  { key: 'sel', width: 34, minWidth: 32, maxWidth: 40 },
+  { key: 'qty', width: 58, minWidth: 54, maxWidth: 72 },
   { key: 'set', flex: 1.35, minWidth: 105, maxWidth: 235 },
   { key: 'subset', flex: 1.25, minWidth: 98, maxWidth: 215 },
-  { key: 'card_num', width: 66, minWidth: 56, maxWidth: 86 },
+  { key: 'card_num', width: 60, minWidth: 52, maxWidth: 78 },
   { key: 'player', flex: 1.2, minWidth: 96, maxWidth: 215 },
-  { key: 'team', flex: 0.85, minWidth: 74, maxWidth: 155 },
-  { key: 'sku_range', width: 118, minWidth: 102, maxWidth: 150 },
-  { key: 'grade', width: 128, minWidth: 114, maxWidth: 155 },
-  { key: 'status', width: 152, minWidth: 136, maxWidth: 195 },
-  { key: 'pricing', width: 236, minWidth: 218, maxWidth: 290 },
-  { key: 'actions', width: 172, minWidth: 152, maxWidth: 215 },
+  { key: 'team', flex: 0.85, minWidth: 72, maxWidth: 150 },
+  { key: 'sku_range', width: 108, minWidth: 94, maxWidth: 140 },
+  { key: 'grade', width: 124, minWidth: 112, maxWidth: 150 },
+  { key: 'status', width: 182, minWidth: 165, maxWidth: 225 },
+  { key: 'pricing', width: 276, minWidth: 256, maxWidth: 330 },
+  { key: 'actions', width: 164, minWidth: 150, maxWidth: 200 },
 ]);
 
 const INV_FLAT_AUTOFIT_SPECS = Object.freeze([
@@ -11843,10 +11880,16 @@ function normalizeScanStagingLayout(raw) {
 function readScanStagingLayoutStorage() {
   try {
     if (typeof window === 'undefined' || !window.localStorage) {
-      return { ...DEFAULT_SCAN_STAGING_LAYOUT };
+      return isCompactViewportNow()
+        ? { scopedCollapsed: true, builderCollapsed: true, unassignedCollapsed: true, unassignedManualOverride: null, reviewFocusActive: true }
+        : { ...DEFAULT_SCAN_STAGING_LAYOUT };
     }
     const raw = window.localStorage.getItem(SCAN_STAGING_LAYOUT_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SCAN_STAGING_LAYOUT };
+    if (!raw) {
+      return isCompactViewportNow()
+        ? { scopedCollapsed: true, builderCollapsed: true, unassignedCollapsed: true, unassignedManualOverride: null, reviewFocusActive: true }
+        : { ...DEFAULT_SCAN_STAGING_LAYOUT };
+    }
     const parsed = JSON.parse(raw);
     return normalizeScanStagingLayout(parsed);
   } catch (_err) {
@@ -12542,8 +12585,135 @@ function MultiSetScopeFilterBar({
   activeBatchNameRefLocal.current = activeBatchName;
   const loadBatchesFromDiskRef = useRef(loadBatchesFromDisk);
   loadBatchesFromDiskRef.current = loadBatchesFromDisk;
+  const refreshIncomingScansRef = useRef(refreshIncomingScans);
+  refreshIncomingScansRef.current = refreshIncomingScans;
   const refreshAllHubDataRef = useRef(refreshAllHubData);
   refreshAllHubDataRef.current = refreshAllHubData;
+
+  const refreshForCompletedJobs = useCallback((finishedJobs) => {
+    const jobs = (Array.isArray(finishedJobs) ? finishedJobs : []).filter(
+      (fj) => fj && !['system_startup', 'cache_prewarm'].includes(String(fj.jobType || ''))
+    );
+    if (jobs.length === 0) return;
+
+    const types = jobs.map((fj) => String(fj.jobType || '').trim());
+    let needBatches = false;
+    let hasNewIngest = false;
+    let needInventory = false;
+    let needMarket = false;
+    let needChecklists = false;
+    let needCompute = false;
+    let needFallbackAll = false;
+
+    types.forEach((jt) => {
+      if (jt === 'scan_ingest') {
+        needBatches = true;
+        hasNewIngest = true;
+      } else if (
+        jt.startsWith('reidentify_') ||
+        ['reprocess_batch_cards', 'regrade_batch', 'redetect_parallels', 'price_cards', 'fix_card_rotations'].includes(jt)
+      ) {
+        needBatches = true;
+      } else if (['reprocess_inventory_skus', 'regrade_inventory', 'grading_valuation_sale_prep'].includes(jt)) {
+        needInventory = true;
+        needBatches = true;
+      } else if (['commit_batches', 'commit_batches_phase2'].includes(jt)) {
+        needBatches = true;
+        needInventory = true;
+        needMarket = true;
+      } else if (['refresh_market_valuations', 'sales_strategy', 'sync_ebay_listings', 'market_comps'].includes(jt)) {
+        needMarket = true;
+        needInventory = true;
+      } else if (
+        jt.startsWith('tcdb_') ||
+        jt.startsWith('scrape_') ||
+        jt.startsWith('build_checklist') ||
+        jt.startsWith('download_images') ||
+        jt.startsWith('upgrade_images') ||
+        jt.startsWith('missing_backs') ||
+        [
+          'repair_directory', 'backfill_directory', 'deduplicate_sets', 'sync_set_library_status',
+          'repair_checklists', 'clean_reference_library', 'reconcile_downloads', 'rebuild_feature_cache',
+          'rebuild_prototypes',
+        ].includes(jt)
+      ) {
+        needChecklists = true;
+      } else if (['build_neural_index', 'install_directml', 'download_dinov2_model'].includes(jt)) {
+        needCompute = true;
+      } else {
+        needFallbackAll = true;
+      }
+    });
+
+    if (needFallbackAll) {
+      refreshAllHubDataRef.current(activeBatchNameRef.current, { preserveChecklist: true });
+      return;
+    }
+
+    if (needBatches) {
+      loadBatchesFromDisk(hasNewIngest ? '' : activeBatchNameRef.current, { backgroundPoll: true });
+      refreshIncomingScans();
+      refreshPendingSplitterReviews();
+    }
+    if (needInventory) {
+      fetch(`${NODE_API_BASE}/inventory`).then((r) => r.json()).then((rows) => {
+        if (Array.isArray(rows)) {
+          setInventory(rows);
+          setInventoryDirty(false);
+        }
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/inventory/card-level`).then((r) => r.json()).then((cl) => {
+        if (cl && Array.isArray(cl.rows)) {
+          setCardLevelRows(cl.rows);
+          setCardLevelEdits({});
+        }
+      }).catch(() => {});
+    }
+    if (needMarket) {
+      fetch(`${NODE_API_BASE}/market-data`).then((r) => (r.ok ? r.json() : null)).then((m) => {
+        if (m && m.ok !== false && m.success !== false) {
+          setMarketData(m);
+          if (m.alertSettings) setAlertCfg((prev) => ({ ...prev, ...m.alertSettings }));
+        }
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/sales/lots`).then((r) => (r.ok ? r.json() : null)).then((l) => {
+        if (l && Array.isArray(l.lots)) setLotsData(l);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => (r.ok ? r.json() : null)).then((sr) => {
+        if (sr && sr.ok !== false && sr.success !== false) setStrategyRecs(sr);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/dashboard/summary`).then((r) => (r.ok ? r.json() : null)).then((ds) => {
+        if (ds && typeof ds === 'object' && ds.ok !== false && ds.success !== false) setDashboardSummary(ds);
+      }).catch(() => {});
+    }
+    if (needChecklists) {
+      fetchFilteredChecklists();
+      fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
+        if (Array.isArray(d) && !trackedSetsDirtyRef.current) setTrackedSets(d);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
+      fetch(`${NODE_API_BASE}/config/set-cart`).then((r) => r.json()).then((c) => {
+        if (Array.isArray(c)) {
+          setSetCart(c);
+          if (c.length > 0) setShowCartSidebar(true);
+        }
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/rate-learner`).then((r) => (r.ok ? r.json() : null)).then((rl) => {
+        if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
+      }).catch(() => {});
+    }
+    if (needCompute) {
+      refreshComputeStatus(true);
+    }
+    fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => {
+      if (nt && Array.isArray(nt.notifications)) setNotifications(nt.notifications);
+      if (nt && Array.isArray(nt.history)) setNotificationHistory(nt.history);
+      else if (nt && Array.isArray(nt.notifications)) setNotificationHistory(nt.notifications);
+    }).catch(() => {});
+  }, []);
+
+  const refreshForCompletedJobsRef = useRef(refreshForCompletedJobs);
+  refreshForCompletedJobsRef.current = refreshForCompletedJobs;
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -12659,12 +12829,10 @@ function MultiSetScopeFilterBar({
     if (newlyReady || hasNewCompletedCards || (wasRunning && !nextQueueSummary.is_running)) {
       if (typeof loadBatchesFromDiskRef.current === 'function') {
         loadBatchesFromDiskRef.current(curBatchTarget, { backgroundPoll: true });
-      } else if (typeof refreshAllHubDataRef.current === 'function') {
-        refreshAllHubDataRef.current(curBatchTarget, { backgroundPoll: true });
       }
-    }
-    if (wasRunning && !nextQueueSummary.is_running && typeof refreshAllHubDataRef.current === 'function') {
-      refreshAllHubDataRef.current(curBatchTarget, { backgroundPoll: true });
+      if (wasRunning && !nextQueueSummary.is_running && typeof refreshIncomingScansRef.current === 'function') {
+        refreshIncomingScansRef.current();
+      }
     }
     return true;
   }, []);
@@ -14295,6 +14463,8 @@ function MultiSetScopeFilterBar({
       {/* =====================================================================
           SECTION 1 (TOP): SCOPED & READY QUEUE / BATTING ORDER
          ===================================================================== */}
+      {!allSectionsCollapsed && (
+      <React.Fragment>
       <div
         data-testid="scoped-ready-queue-section"
         className={`rounded-xl bg-slate-950/80 border border-emerald-500/35 transition ${
@@ -15984,6 +16154,8 @@ function MultiSetScopeFilterBar({
           </>
         )}
       </div>
+      </React.Fragment>
+      )}
 
       {/* SAMPLE PEEK FLOATING PORTAL POPOVER (FRONT / BACK TOGGLE) */}
       <FloatingPortalPopover
@@ -21437,6 +21609,77 @@ function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOp
   const isRip = isRipCardRow(card);
   const ripStatus = resolveCardRipStatus(card);
 
+  if (compact) {
+    const compactTipLines = [
+      hasPrice
+        ? `Market: $${rawVal.toFixed(2)}${Number.isFinite(askVal) && askVal > 0 ? ` • Ask: $${askVal.toFixed(2)}` : ''}`
+        : 'Click to open Comp Audit & Grading ROI Drawer',
+      `Source: ${srcBadge.label}`,
+      `Shipping: ${card.Shipping_Tier || shipBadge.label}`,
+      actBadge ? `Action: ${actBadge.label}` : '',
+      isRip ? `Rip Status: ${ripStatus}` : '',
+    ].filter(Boolean).join('\n');
+    return (
+      <div className="inline-flex flex-nowrap items-center gap-1 whitespace-nowrap text-[10px]" title={compactTipLines}>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onOpenAudit) onOpenAudit(card, batchName);
+          }}
+          title={compactTipLines}
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950 hover:bg-slate-800 border border-cyan-600/60 text-cyan-200 font-mono font-bold whitespace-nowrap transition"
+        >
+          <span>📊</span>
+          <span>{hasPrice ? `$${rawVal.toFixed(2)}` : 'Audit'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onOpenAudit) onOpenAudit(card, batchName);
+          }}
+          title={compactTipLines}
+          className={`px-1 py-0.5 rounded border font-semibold whitespace-nowrap ${srcBadge.cls}`}
+        >
+          {srcBadge.label}
+        </button>
+        {actBadge && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onOpenAudit) onOpenAudit(card, batchName);
+            }}
+            title={compactTipLines}
+            className={`px-1 py-0.5 rounded border font-bold whitespace-nowrap ${actBadge.cls}`}
+          >
+            {actBadge.label}
+          </button>
+        )}
+        {isRip && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onToggleRipStatus) {
+                onToggleRipStatus(card, ripStatus === 'Ripped' ? 'Unripped' : 'Ripped', batchName);
+              }
+            }}
+            title="Rip Card Status — click to toggle Unripped vs Ripped"
+            className={`px-1 py-0.5 rounded border font-bold whitespace-nowrap transition ${
+              ripStatus === 'Ripped'
+                ? 'bg-rose-950/90 border-rose-500/80 text-rose-200 hover:bg-rose-900'
+                : 'bg-emerald-950/90 border-emerald-500/80 text-emerald-200 hover:bg-emerald-900'
+            }`}
+          >
+            {ripStatus === 'Ripped' ? '✂️' : '🛡️'}
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="inline-flex flex-wrap items-center gap-1 text-[10px]">
       <button
@@ -26597,6 +26840,11 @@ function RemoteMobileAuthBanner({ onAuthenticated }) {
 
 function App() {
   const [skinKey, setSkinKey] = useState(() => resolveChromePulseSkinKey(safeLocalStorageGet('tabulas_skin', '')));
+  const [uiTextSize, setUiTextSize] = useState(() => resolveUiTextSize(safeLocalStorageGet(UI_TEXT_SIZE_STORAGE_KEY, 'auto')));
+  const [uiDensity, setUiDensity] = useState(() => resolveUiDensity(safeLocalStorageGet(UI_DENSITY_STORAGE_KEY, '')));
+  const [batchToolbarCollapsed, setBatchToolbarCollapsed] = useState(() => (
+    resolveUiDensity(safeLocalStorageGet(UI_DENSITY_STORAGE_KEY, '')) === 'compact' || isCompactViewportNow()
+  ));
   const [devMode, setDevMode] = useState(() => safeLocalStorageGet('tabulas_dev_mode', 'false') === 'true');
   const [deepDiveEditorMode, setDeepDiveEditorMode] = useState(() => loadDeepDivePrefsV2().editorMode);
   const updateDeepDiveEditorMode = (mode) => {
@@ -27058,6 +27306,14 @@ function App() {
   const [localActiveTasks, setLocalActiveTasks] = useState([]);
   const [sandboxStatus, setSandboxStatus] = useState({
     app_mode: 'prod',
+    data_mode: 'prod',
+    code_env: 'prod',
+    dev_sandbox_overlay: false,
+    app_dir: '',
+    prod_app_dir: '',
+    dev_sandbox_app_dir: '',
+    can_switch_dev: false,
+    can_switch_prod: false,
     sandbox_active: false,
     desired_app_mode: 'prod',
     sandbox_root: '',
@@ -27067,6 +27323,18 @@ function App() {
   });
   const [sandboxToggleBusy, setSandboxToggleBusy] = useState(false);
   const [sandboxConfirmPending, setSandboxConfirmPending] = useState(null);
+  const [envSwitchBusy, setEnvSwitchBusy] = useState(false);
+  const [envSwitchConfirmPending, setEnvSwitchConfirmPending] = useState(null);
+  const [envSwitchingNotice, setEnvSwitchingNotice] = useState('');
+  const [prewarmStatus, setPrewarmStatus] = useState({
+    status: 'idle',
+    percent: 0,
+    elapsed_s: 0,
+    summary: '',
+    steps: {},
+  });
+  const [prewarmDismissed, setPrewarmDismissed] = useState(false);
+  const prewarmPollInFlightRef = useRef(false);
   const [healthReport, setHealthReport] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthOffline, setHealthOffline] = useState(false);
@@ -29759,6 +30027,23 @@ function App() {
   };
 
   const changeSkin = (key) => { setSkinKey(key); safeLocalStorageSet('tabulas_skin', key); };
+  const changeUiTextSize = useCallback((val) => {
+    const next = resolveUiTextSize(val);
+    setUiTextSize(next);
+    safeLocalStorageSet(UI_TEXT_SIZE_STORAGE_KEY, next);
+  }, []);
+  const changeUiDensity = useCallback((val) => {
+    const next = resolveUiDensity(val);
+    setUiDensity(next);
+    safeLocalStorageSet(UI_DENSITY_STORAGE_KEY, next);
+    if (next === 'compact') setBatchToolbarCollapsed(true);
+    else if (next === 'comfortable') setBatchToolbarCollapsed(false);
+  }, []);
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    document.documentElement.setAttribute('data-text-size', uiTextSize);
+    document.documentElement.setAttribute('data-ui-density', uiDensity);
+  }, [uiTextSize, uiDensity]);
   const toggleDevMode = (val) => {
     setDevMode(val);
     safeLocalStorageSet('tabulas_dev_mode', String(val));
@@ -29986,12 +30271,18 @@ function App() {
         setBackendConnected(true);
         if (Array.isArray(d.modules)) setModuleList(d.modules);
         if (d.updater) setUpdaterInfo(d.updater);
-        if (d.app_mode !== undefined || d.sandbox_active !== undefined) {
+        if (d.app_mode !== undefined || d.sandbox_active !== undefined || d.code_env !== undefined) {
           setSandboxStatus((prev) => ({
             ...prev,
             app_mode: d.app_mode || (d.sandbox_active ? 'sandbox' : 'prod'),
+            data_mode: d.data_mode || d.app_mode || (d.sandbox_active ? 'sandbox' : 'prod'),
+            code_env: d.code_env || prev.code_env || 'prod',
+            dev_sandbox_overlay: d.dev_sandbox_overlay !== undefined ? Boolean(d.dev_sandbox_overlay) : prev.dev_sandbox_overlay,
             sandbox_active: Boolean(d.sandbox_active || d.app_mode === 'sandbox'),
           }));
+        }
+        if (d.cache_prewarm && typeof d.cache_prewarm === 'object') {
+          setPrewarmStatus((prev) => ({ ...prev, ...d.cache_prewarm }));
         }
       }
     }).catch(() => {});
@@ -30007,7 +30298,6 @@ function App() {
     }).catch(() => {});
     refreshIncomingScans();
     refreshPendingSplitterReviews();
-    fetchQuarantinedMultifeeds();
     loadBatchesFromDisk(preferredBatch);
     if (!opts.preserveChecklist) fetchFilteredChecklists();
     fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
@@ -30074,6 +30364,131 @@ function App() {
 
   const refreshAllHubDataRef = useRef(refreshAllHubData);
   refreshAllHubDataRef.current = refreshAllHubData;
+
+  const refreshForCompletedJobs = useCallback((finishedJobs) => {
+    const jobs = (Array.isArray(finishedJobs) ? finishedJobs : []).filter(
+      (fj) => fj && !['system_startup', 'cache_prewarm'].includes(String(fj.jobType || ''))
+    );
+    if (jobs.length === 0) return;
+
+    const types = jobs.map((fj) => String(fj.jobType || '').trim());
+    let needBatches = false;
+    let hasNewIngest = false;
+    let needInventory = false;
+    let needMarket = false;
+    let needChecklists = false;
+    let needCompute = false;
+    let needFallbackAll = false;
+
+    types.forEach((jt) => {
+      if (jt === 'scan_ingest') {
+        needBatches = true;
+        hasNewIngest = true;
+      } else if (
+        jt.startsWith('reidentify_') ||
+        ['reprocess_batch_cards', 'regrade_batch', 'redetect_parallels', 'price_cards', 'fix_card_rotations'].includes(jt)
+      ) {
+        needBatches = true;
+      } else if (['reprocess_inventory_skus', 'regrade_inventory', 'grading_valuation_sale_prep'].includes(jt)) {
+        needInventory = true;
+        needBatches = true;
+      } else if (['commit_batches', 'commit_batches_phase2'].includes(jt)) {
+        needBatches = true;
+        needInventory = true;
+        needMarket = true;
+      } else if (['refresh_market_valuations', 'sales_strategy', 'sync_ebay_listings', 'market_comps'].includes(jt)) {
+        needMarket = true;
+        needInventory = true;
+      } else if (
+        jt.startsWith('tcdb_') ||
+        jt.startsWith('scrape_') ||
+        jt.startsWith('build_checklist') ||
+        jt.startsWith('download_images') ||
+        jt.startsWith('upgrade_images') ||
+        jt.startsWith('missing_backs') ||
+        [
+          'repair_directory', 'backfill_directory', 'deduplicate_sets', 'sync_set_library_status',
+          'repair_checklists', 'clean_reference_library', 'reconcile_downloads', 'rebuild_feature_cache',
+          'rebuild_prototypes',
+        ].includes(jt)
+      ) {
+        needChecklists = true;
+      } else if (['build_neural_index', 'install_directml', 'download_dinov2_model'].includes(jt)) {
+        needCompute = true;
+      } else {
+        needFallbackAll = true;
+      }
+    });
+
+    if (needFallbackAll) {
+      refreshAllHubDataRef.current(activeBatchNameRef.current, { preserveChecklist: true });
+      return;
+    }
+
+    if (needBatches) {
+      loadBatchesFromDisk(hasNewIngest ? '' : activeBatchNameRef.current, { backgroundPoll: true });
+      refreshIncomingScans();
+      refreshPendingSplitterReviews();
+    }
+    if (needInventory) {
+      fetch(`${NODE_API_BASE}/inventory`).then((r) => r.json()).then((rows) => {
+        if (Array.isArray(rows)) {
+          setInventory(rows);
+          setInventoryDirty(false);
+        }
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/inventory/card-level`).then((r) => r.json()).then((cl) => {
+        if (cl && Array.isArray(cl.rows)) {
+          setCardLevelRows(cl.rows);
+          setCardLevelEdits({});
+        }
+      }).catch(() => {});
+    }
+    if (needMarket) {
+      fetch(`${NODE_API_BASE}/market-data`).then((r) => (r.ok ? r.json() : null)).then((m) => {
+        if (m && m.ok !== false && m.success !== false) {
+          setMarketData(m);
+          if (m.alertSettings) setAlertCfg((prev) => ({ ...prev, ...m.alertSettings }));
+        }
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/sales/lots`).then((r) => (r.ok ? r.json() : null)).then((l) => {
+        if (l && Array.isArray(l.lots)) setLotsData(l);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/sales/strategy-recommendations`).then((r) => (r.ok ? r.json() : null)).then((sr) => {
+        if (sr && sr.ok !== false && sr.success !== false) setStrategyRecs(sr);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/dashboard/summary`).then((r) => (r.ok ? r.json() : null)).then((ds) => {
+        if (ds && typeof ds === 'object' && ds.ok !== false && ds.success !== false) setDashboardSummary(ds);
+      }).catch(() => {});
+    }
+    if (needChecklists) {
+      fetchFilteredChecklists();
+      fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
+        if (Array.isArray(d) && !trackedSetsDirtyRef.current) setTrackedSets(d);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
+      fetch(`${NODE_API_BASE}/config/set-cart`).then((r) => r.json()).then((c) => {
+        if (Array.isArray(c)) {
+          setSetCart(c);
+          if (c.length > 0) setShowCartSidebar(true);
+        }
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/rate-learner`).then((r) => (r.ok ? r.json() : null)).then((rl) => {
+        if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
+      }).catch(() => {});
+    }
+    if (needCompute) {
+      refreshComputeStatus(true);
+    }
+    fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => {
+      if (nt && Array.isArray(nt.notifications)) setNotifications(nt.notifications);
+      if (nt && Array.isArray(nt.history)) setNotificationHistory(nt.history);
+      else if (nt && Array.isArray(nt.notifications)) setNotificationHistory(nt.notifications);
+    }).catch(() => {});
+  }, []);
+
+  const refreshForCompletedJobsRef = useRef(refreshForCompletedJobs);
+  refreshForCompletedJobsRef.current = refreshForCompletedJobs;
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -30344,10 +30759,10 @@ function App() {
               setBatchImgBust((v) => v + 1);
             }
 
-            // Auto-refresh all Hub data (selecting the newest batch if scan_ingest just finished, preserving active checklist filters!)
-            refreshAllHubDataRef.current(hasNewIngest ? '' : activeBatchNameRef.current, { preserveChecklist: true });
+            // Targeted domain-scoped refresh for completed jobs (avoids 25-endpoint reload storms)
+            refreshForCompletedJobsRef.current(finishedJobs);
             finishedJobs.forEach((fj) => {
-              if (fj.jobType === 'system_startup') return;
+              if (fj.jobType === 'system_startup' || fj.jobType === 'cache_prewarm') return;
               const ok = fj.status === 'COMPLETED';
               pushNotification(
                 ok ? `✅ Completed: ${fj.title}` : `⚠️ ${fj.status}: ${fj.title}`,
@@ -30484,6 +30899,91 @@ function App() {
       })
       .finally(() => setSandboxToggleBusy(false));
   }, [sandboxToggleBusy, fetchSandboxStatus]);
+
+  const handleSwitchEnvironment = useCallback((targetEnv, confirm = false) => {
+    if (envSwitchBusy) return Promise.resolve(null);
+    setEnvSwitchBusy(true);
+    return fetch(`${NODE_API_BASE}/sandbox/switch-dev`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: targetEnv, confirm: Boolean(confirm) }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (status === 409 && res?.requires_confirm) {
+          setEnvSwitchConfirmPending({
+            target: targetEnv,
+            message: res.message || 'A background job is currently running. Confirm switching environments?',
+          });
+          return res;
+        }
+        if (!ok || res?.ok === false) {
+          pushNotification('Environment Switch Failed', res?.message || res?.error || `HTTP ${status}`, 'System', 'error');
+          return res;
+        }
+        setEnvSwitchConfirmPending(null);
+        const destLabel = String(res?.target_env || targetEnv || '').toLowerCase() === 'dev' ? 'DEV / SANDBOX' : 'PROD';
+        setEnvSwitchingNotice(`Switching to ${destLabel}... waiting for server reload`);
+        const deadline = Date.now() + 25000;
+        const pollBack = () => {
+          if (Date.now() > deadline) {
+            setEnvSwitchingNotice('');
+            return;
+          }
+          fetch(`${NODE_API_BASE}/status`, { cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((st) => {
+              if (st && st.ok) {
+                window.location.reload();
+              } else {
+                setTimeout(pollBack, 1200);
+              }
+            })
+            .catch(() => setTimeout(pollBack, 1200));
+        };
+        setTimeout(pollBack, 1500);
+        return res;
+      })
+      .catch((err) => {
+        pushNotification('Environment Switch Error', err?.message || 'Could not switch environment.', 'System', 'error');
+        return null;
+      })
+      .finally(() => setEnvSwitchBusy(false));
+  }, [envSwitchBusy]);
+
+  useEffect(() => {
+    fetchSandboxStatus();
+  }, [fetchSandboxStatus]);
+
+  useEffect(() => {
+    let active = true;
+    let timerId = null;
+    const pollPrewarm = () => {
+      if (!active || prewarmPollInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      prewarmPollInFlightRef.current = true;
+      fetch(`${NODE_API_BASE}/system/prewarm-status`, { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!active || !d || typeof d !== 'object') return;
+          setPrewarmStatus((prev) => ({ ...prev, ...d }));
+          if (String(d.status || '').toLowerCase() !== 'warming' && timerId !== null) {
+            unregisterPollerInterval(timerId);
+            timerId = null;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          prewarmPollInFlightRef.current = false;
+        });
+    };
+    pollPrewarm();
+    timerId = registerPollerInterval(setInterval(pollPrewarm, 900));
+    return () => {
+      active = false;
+      if (timerId !== null) unregisterPollerInterval(timerId);
+    };
+  }, []);
 
   const fetchHealthFull = useCallback((force = false) => {
     setHealthLoading(true);
@@ -31068,22 +31568,31 @@ function App() {
       .catch((e) => pushNotification('Job Error', e?.message || `Could not start ${title}.`, 'Worker', 'error'));
   };
 
-  // Derived Collections
+  // Derived Collections (deduplicated by canonical set key, preferring canonical checklist labels over Folder_Name)
   const dynamicSetsNewestFirst = useMemo(() => {
-    const s = new Set();
-    (chkData.knownSets || ['2026 Topps Baseball']).forEach((k) => {
-      const n = normalizeSetName(k);
-      if (n) s.add(n);
-    });
-    inventory.forEach((r) => {
-      const n = normalizeSetName(r.Set);
-      if (n) s.add(n);
-    });
-    trackedSets.forEach((r) => {
-      const n = normalizeSetName(String(r.Folder_Name || '').replace(/_/g, ' '));
-      if (n) s.add(n);
-    });
-    return sortSetsNewestFirst(Array.from(s));
+    const byFull = new Map();
+    const baseHasCanonical = new Set();
+    const addCandidate = (rawName, isCanonical = true) => {
+      const label = normalizeSetName(rawName);
+      if (!label) return;
+      const kFull = normalizeDirectorySetName(label, false);
+      const kBase = normalizeDirectorySetName(label, true);
+      if (!kFull) return;
+      if (isCanonical) {
+        if (!byFull.has(kFull)) byFull.set(kFull, label);
+        if (kBase) baseHasCanonical.add(kBase);
+      } else {
+        if (byFull.has(kFull)) return;
+        if (kBase && kFull === kBase && baseHasCanonical.has(kBase)) return;
+        byFull.set(kFull, label);
+      }
+    };
+    (chkData.knownSets || ['2026 Topps Baseball']).forEach((k) => addCandidate(k, true));
+    trackedSets.forEach((r) => addCandidate(r.Checklist_Set_Name, true));
+    inventory.forEach((r) => addCandidate(r.Set, true));
+    trackedSets.forEach((r) => addCandidate(r.Display_Name || r.Set_Name, true));
+    trackedSets.forEach((r) => addCandidate(String(r.Folder_Name || '').replace(/_/g, ' '), false));
+    return sortSetsNewestFirst(Array.from(byFull.values()));
   }, [chkData.knownSets, inventory, trackedSets]);
 
   const ownedSetsNewestFirst = useMemo(() => {
@@ -33271,7 +33780,14 @@ function App() {
   };
 
   const navExpanded = navPinned || navHovered;
-  const isSandboxActive = Boolean(sandboxStatus?.sandbox_active || sandboxStatus?.app_mode === 'sandbox');
+  const isDevCodeEnv = String(sandboxStatus?.code_env || '').toLowerCase() === 'dev';
+  const isSandboxActive = Boolean(
+    sandboxStatus?.sandbox_active ||
+    sandboxStatus?.app_mode === 'sandbox' ||
+    String(sandboxStatus?.data_mode || '').toLowerCase() === 'sandbox'
+  );
+  const showEnvBanner = isDevCodeEnv || isSandboxActive;
+  const activeSandboxRootLabel = sandboxStatus?.sandbox_root || sandboxStatus?.app_dir || '';
   const healthSummary = healthReport?.summary || { green: 0, yellow: 0, red: 0, disabled: 0 };
   const healthOverall = healthOffline
     ? 'red'
@@ -33294,22 +33810,72 @@ function App() {
   const drawerLiveJob = liveJobsList.find((j) => j && j.job_id === selectedLiveJobId) || activeLiveJob || liveJobsList[0] || null;
 
   return (
-    <div className={`h-screen w-screen overflow-hidden flex flex-col ${skin.appBg} ${skin.textMain} font-sans select-none`}>
+    <div className={`tabulas-app-shell h-screen w-screen overflow-hidden flex flex-col ${skin.appBg} ${skin.textMain} font-sans select-none`}>
       <RemoteMobileAuthBanner />
-      {isSandboxActive && (
+      {showEnvBanner && (
         <div
           data-testid="sandbox-mode-ribbon"
-          className="w-full px-4 py-1.5 bg-amber-500 text-slate-950 border-b-2 border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold tracking-wide shrink-0 z-40 shadow-md"
+          className={`tabulas-banner w-full px-4 py-1 border-b-2 flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold tracking-wide shrink-0 z-40 shadow-md ${
+            isDevCodeEnv
+              ? 'bg-gradient-to-r from-fuchsia-600 via-purple-600 to-amber-500 text-white border-fuchsia-300'
+              : 'bg-amber-500 text-slate-950 border-amber-300'
+          }`}
         >
-          <span className="flex items-center gap-2">
-            <span>🧪</span>
-            <span>SANDBOX MODE — ISOLATED DATA &amp; MOCKED MARKETPLACE WRITES</span>
+          <span className="flex flex-wrap items-center gap-2">
+            <span>{isDevCodeEnv ? '🛠️' : '🧪'}</span>
+            <span>
+              {isDevCodeEnv
+                ? `DEV / SANDBOX${sandboxStatus?.dev_sandbox_overlay ? ' (HYBRID OVERLAY)' : ''} — ISOLATED WRITES`
+                : 'PROD / SANDBOX — ISOLATED DATA & MOCKED MARKETPLACE WRITES'}
+            </span>
+            {activeSandboxRootLabel && (
+              <span className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${isDevCodeEnv ? 'bg-slate-950/75 text-amber-200' : 'bg-slate-950/85 text-amber-300'}`}>
+                Root: {activeSandboxRootLabel}
+              </span>
+            )}
           </span>
-          <span className="flex items-center gap-2 text-[11px]">
+          <span className="flex flex-wrap items-center gap-2 text-[11px]">
+            {envSwitchingNotice && (
+              <span className="px-2 py-0.5 rounded bg-slate-950/90 text-cyan-200 font-bold animate-pulse">
+                ⏳ {envSwitchingNotice}
+              </span>
+            )}
+            {envSwitchConfirmPending && (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-rose-950/95 border border-rose-400 text-rose-100 font-bold">
+                <span>{envSwitchConfirmPending.message}</span>
+                <button
+                  type="button"
+                  data-testid="env-handoff-confirm-btn"
+                  disabled={envSwitchBusy}
+                  onClick={() => handleSwitchEnvironment(envSwitchConfirmPending.target, true)}
+                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-extrabold"
+                >
+                  Confirm Switch
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEnvSwitchConfirmPending(null)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+                >
+                  Cancel
+                </button>
+              </span>
+            )}
             {sandboxStatus?.restart_required && (
               <span className="px-2 py-0.5 rounded bg-slate-950/90 text-amber-200 font-bold">
                 Restart required to switch to {sandboxStatus?.desired_app_mode || 'production'}
               </span>
+            )}
+            {((isDevCodeEnv && sandboxStatus?.can_switch_prod) || (!isDevCodeEnv && sandboxStatus?.can_switch_dev)) && (
+              <button
+                type="button"
+                data-testid="env-handoff-switch-btn"
+                disabled={envSwitchBusy}
+                onClick={() => handleSwitchEnvironment(isDevCodeEnv ? 'prod' : 'dev', false)}
+                className="px-2.5 py-0.5 rounded bg-slate-950/90 hover:bg-slate-900 border border-white/30 text-white font-extrabold disabled:opacity-50"
+              >
+                {envSwitchBusy ? '⏳ Switching...' : (isDevCodeEnv ? '🚀 Switch to PROD' : '🧪 Switch to DEV / SANDBOX')}
+              </button>
             )}
             {devMode && (
               <button
@@ -33321,6 +33887,34 @@ function App() {
               </button>
             )}
           </span>
+        </div>
+      )}
+      {!showEnvBanner && envSwitchConfirmPending && (
+        <div className="tabulas-banner w-full px-4 py-1 bg-rose-950/95 text-rose-100 border-b border-rose-500/70 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold shrink-0 z-40">
+          <span>⚠️ {envSwitchConfirmPending.message}</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="env-handoff-confirm-btn"
+              disabled={envSwitchBusy}
+              onClick={() => handleSwitchEnvironment(envSwitchConfirmPending.target, true)}
+              className="px-2.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-extrabold"
+            >
+              Confirm Switch
+            </button>
+            <button
+              type="button"
+              onClick={() => setEnvSwitchConfirmPending(null)}
+              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {!showEnvBanner && envSwitchingNotice && (
+        <div className="tabulas-banner w-full px-4 py-1 bg-cyan-950/95 text-cyan-100 border-b border-cyan-500/70 flex items-center justify-between gap-2 text-[11px] font-bold shrink-0 z-40">
+          <span>⏳ {envSwitchingNotice}</span>
         </div>
       )}
       {!isSandboxActive && sandboxStatus?.restart_required && (
@@ -33336,12 +33930,12 @@ function App() {
           </button>
         </div>
       )}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      <div className="tabulas-workspace-body flex-1 flex min-h-0 overflow-hidden">
       {/* LEFT CHROME-PULSE AUTO-COLLAPSING & PINNABLE NAVIGATION RAIL */}
       <div
         onMouseEnter={() => setNavHovered(true)}
         onMouseLeave={() => { setNavHovered(false); if (!navPinned) setToggledCats({}); }}
-        className={`relative z-30 h-full shrink-0 transition-all duration-200 ease-out ${navPinned ? 'w-64' : 'w-[74px]'}`}
+        className={`tabulas-nav-rail ${navPinned ? 'tabulas-nav-pinned w-64' : 'w-[74px]'} relative z-30 h-full shrink-0 transition-all duration-200 ease-out`}
       >
         <aside
           className={`h-full ${skin.railBg} border-r ${skin.border} flex flex-col transition-all duration-200 ease-out shadow-2xl ${
@@ -33495,8 +34089,8 @@ function App() {
       </div>
 
       {/* CENTER WORKSPACE + TOP BAR */}
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden relative">
-        <header className={`${skin.railBg} border-b ${skin.border} px-4 py-2 flex items-center justify-between gap-3 shrink-0 z-20`}>
+      <div className="tabulas-center-col flex-1 flex flex-col min-w-0 h-full overflow-hidden relative">
+        <header className={`tabulas-header ${skin.railBg} border-b ${skin.border} px-4 py-2 flex items-center justify-between gap-3 shrink-0 z-20`}>
           {/* TOP-LEFT SYSTEM HEALTH STATUS LIGHT (OPENS HEALTH DIAGNOSTICS MODAL) */}
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -33956,6 +34550,37 @@ function App() {
                 {showMonitor ? '▶️ Hide Monitor' : `🖥️ Monitor${anyLaneRunning ? ' (Live)' : ''}`}
               </button>
             )}
+            {!showEnvBanner && sandboxStatus?.can_switch_dev && (
+              <button
+                type="button"
+                data-testid="header-switch-dev-btn"
+                disabled={envSwitchBusy}
+                onClick={() => handleSwitchEnvironment('dev', false)}
+                title="Switch to App_Sandbox in Hybrid Dev/Sandbox Mode"
+                className="px-2.5 py-1 rounded-xl bg-fuchsia-950/85 hover:bg-fuchsia-900 border border-fuchsia-600/70 text-fuchsia-200 text-[11px] font-bold shrink-0 disabled:opacity-50"
+              >
+                {envSwitchBusy ? '⏳...' : '🧪 Dev'}
+              </button>
+            )}
+            <div
+              data-testid="header-ui-density-control"
+              title="UI Layout Density (Compact / Standard / Comfortable)"
+              className="hidden sm:inline-flex items-center rounded-xl bg-slate-900/90 border border-slate-700 p-0.5 shrink-0"
+            >
+              {UI_DENSITY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => changeUiDensity(opt.id)}
+                  title={`${opt.label} Density — ${opt.desc}`}
+                  className={`px-1.5 py-0.5 rounded-lg text-[10px] font-bold transition ${
+                    uiDensity === opt.id ? `${skin.accentActive} shadow` : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               data-testid="top-right-settings-gear"
@@ -33972,6 +34597,62 @@ function App() {
             </button>
           </div>
         </header>
+
+        {!prewarmDismissed && String(prewarmStatus?.status || '').toLowerCase() === 'warming' && (() => {
+          const pwSteps = prewarmStatus?.steps || {};
+          const pwPct = Math.min(100, Math.max(0, Number(prewarmStatus?.percent || 0)));
+          const stepItems = [
+            { key: 'inventory', label: 'Inventory' },
+            { key: 'directory', label: 'Set Directory' },
+            { key: 'checklist', label: 'Master Checklist' },
+          ];
+          return (
+            <div
+              data-testid="cache-prewarm-banner"
+              className="tabulas-banner w-full px-4 py-1.5 bg-slate-900/95 border-b border-cyan-500/45 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0 z-20"
+            >
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="inline-block w-2.5 h-2.5 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin shrink-0" />
+                <span className="font-bold text-cyan-200">Warming Startup Caches ({pwPct}%)</span>
+                <div className="w-24 h-1.5 rounded-full bg-slate-800 overflow-hidden shrink-0">
+                  <div className="h-full bg-cyan-400 transition-all duration-300" style={{ width: `${pwPct}%` }} />
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  {stepItems.map((si) => {
+                    const st = pwSteps[si.key] || {};
+                    const sStat = String(st.status || 'pending');
+                    const sCnt = Number(st.count || 0);
+                    return (
+                      <span
+                        key={si.key}
+                        className={`px-1.5 py-0.5 rounded border ${
+                          sStat === 'ready'
+                            ? 'bg-emerald-950/80 border-emerald-600/60 text-emerald-200'
+                            : sStat === 'running'
+                            ? 'bg-cyan-950/80 border-cyan-500/60 text-cyan-200'
+                            : sStat === 'error'
+                            ? 'bg-rose-950/80 border-rose-600/60 text-rose-200'
+                            : 'bg-slate-950 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {sStat === 'ready' ? '✓' : sStat === 'running' ? '⏳' : sStat === 'error' ? '⚠' : '•'} {si.label}
+                        {sStat === 'ready' && sCnt > 0 ? ` (${sCnt.toLocaleString()})` : ''}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrewarmDismissed(true)}
+                title="Dismiss startup prewarm banner"
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-bold"
+              >
+                ✖ Dismiss
+              </button>
+            </div>
+          );
+        })()}
 
         {showLiveLogDrawer && (
           <div
@@ -34185,14 +34866,16 @@ function App() {
           </div>
         )}
 
-        <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        <div className="tabulas-workspace-body flex-1 flex min-h-0 relative overflow-hidden">
           <main
             ref={mainScrollRef}
-            className={`flex-1 flex flex-col min-w-0 min-h-0 ${
+            className={`tabulas-main flex-1 flex flex-col min-w-0 min-h-0 ${
               (activePage === 'inventory_editor' && invEditorMode === 'deep_dive') ||
               activePage === 'batch_deep_dive' ||
-              (activePage === 'grading_inspector' && inspectorMode === 'deep_dive')
-                ? 'overflow-hidden p-2.5 gap-2'
+              (activePage === 'grading_inspector' && inspectorMode === 'deep_dive') ||
+              activePage === 'scan_ingestion' ||
+              activePage === 'inventory'
+                ? 'tabulas-main-fixed overflow-hidden p-2.5 gap-2'
                 : 'overflow-y-auto p-4 gap-4'
             }`}
           >
@@ -35476,21 +36159,73 @@ function App() {
                   {/* STEP 1B: UNCOMMITTED BATCHES WITH "ALL" TAB + MULTI-BATCH COMMIT SELECTION */}
                   <div
                     data-testid="uncommitted-batches-section"
-                    className={`flex-1 min-h-[340px] flex flex-col ${skin.cardBg} border ${skin.border} rounded-2xl p-4 gap-2.5`}
+                    className={`tabulas-flex-col flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col ${skin.cardBg} border ${skin.border} rounded-2xl ${uiDensity === 'compact' ? 'p-2 gap-1.5' : 'p-3.5 gap-2'}`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-sm font-bold text-white">🔎 Uncommitted Batches ({batches.length})</h3>
+                    {/* STICKY SINGLE-ROW COMPACT SUMMARY BAR */}
+                    <div
+                      data-testid="batch-compact-summary-bar"
+                      className="tabulas-sticky-summary sticky top-0 z-15 flex flex-wrap items-center justify-between gap-2 bg-slate-950/90 border border-slate-800 rounded-xl px-2.5 py-1.5 shrink-0"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <h3 className="text-xs font-bold text-white whitespace-nowrap">🔎 Uncommitted Batches ({batches.length})</h3>
+                        {currentBatchObj && (
+                          <span className="px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-sky-300 truncate max-w-[200px]" title={isAllBatchesView ? 'All Batches' : currentBatchObj.batchName}>
+                            {isAllBatchesView ? `All (${batches.length})` : currentBatchObj.batchName}
+                          </span>
+                        )}
                         {isIngestLaneRunning && (
                           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-950 border border-emerald-600 text-emerald-300 animate-pulse">
                             🟢 Streaming Live
                           </span>
                         )}
+                        {currentBatchObj && (
+                          <span className="hidden md:inline-flex items-center gap-1.5 text-[10.5px] font-mono text-slate-300 ml-1">
+                            <span>{filteredBatchCards.length.toLocaleString()} cards</span>
+                            <span className="text-slate-600">•</span>
+                            <span className="text-emerald-300 font-bold">T1 {t1Count.toLocaleString()}</span>
+                            <span className="text-slate-600">•</span>
+                            <span className="text-amber-300 font-bold">&lt;185: {below190Skus.length.toLocaleString()}</span>
+                            <span className="text-slate-600">•</span>
+                            <span className="text-rose-300 font-bold">🚩 {flaggedBatchSkus.length.toLocaleString()}</span>
+                            {batchSelectedSkus.length > 0 && (
+                              <>
+                                <span className="text-slate-600">•</span>
+                                <span className="text-cyan-300 font-bold">{batchSelectedSkus.length} sel</span>
+                              </>
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {currentBatchObj && (
+                          <div className="inline-flex items-center rounded-lg bg-slate-900 border border-slate-700 p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => { setBatchTableViewMode('stacks'); setBatchPage(1); }}
+                              title="Collapse duplicate Copy-Stacks into expandable threads"
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition ${
+                                batchTableViewMode === 'stacks' ? 'bg-indigo-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              📚 Stacks{multiStackCount > 0 ? ` (${multiStackCount})` : ''}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setBatchTableViewMode('flat'); setBatchPage(1); }}
+                              title="Show every physical SKU on its own flat row"
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition ${
+                                batchTableViewMode === 'flat' ? 'bg-sky-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              📄 Flat
+                            </button>
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() => loadBatchesFromDisk(activeBatchName, { manualRefresh: true })}
                           title="Reload uncommitted batches from disk"
-                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-semibold"
+                          className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] text-sky-300 font-semibold"
                         >
                           🔄 Refresh
                         </button>
@@ -35502,7 +36237,7 @@ function App() {
                             setShowMultifeedModal(true);
                           }}
                           title="Inspect quarantined multifeed scan pairs — restore false-positive single cards or confirm delete"
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+                          className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-bold transition ${
                             quarantinedMultifeeds.length > 0
                               ? 'bg-amber-950/90 hover:bg-amber-800 border-amber-500/80 text-amber-200 shadow'
                               : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
@@ -35515,17 +36250,32 @@ function App() {
                           data-testid="review-focus-toggle-uncommitted"
                           onClick={() => handleToggleStagingReviewFocus()}
                           title={isAllStagingCollapsed ? 'Expand Batch Scan Processor staging sections above' : 'Collapse all 3 staging sections above to maximize Uncommitted Batches review area'}
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition ${
+                          className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-semibold transition ${
                             isAllStagingCollapsed
                               ? 'bg-cyan-950/85 hover:bg-cyan-900 border-cyan-500/60 text-cyan-200'
                               : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
                           }`}
                         >
-                          {isAllStagingCollapsed ? '⬇️ Expand Staging' : '⬆️ Collapse Staging (Review Focus)'}
+                          {isAllStagingCollapsed ? '⬇️ Expand Staging' : '⬆️ Collapse Staging'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="toggle-batch-toolbar-btn"
+                          onClick={() => setBatchToolbarCollapsed((v) => !v)}
+                          title={batchToolbarCollapsed ? 'Expand Batch Actions, Confidence Quick-Selects & Filters' : 'Collapse Batch Actions & Filters for maximum table rows'}
+                          className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-semibold transition ${
+                            batchToolbarCollapsed
+                              ? 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                              : 'bg-sky-950/80 hover:bg-sky-900 border-sky-600/60 text-sky-200'
+                          }`}
+                        >
+                          {batchToolbarCollapsed ? '⚙️ Tools & Filters' : '▲ Hide Tools'}
                         </button>
                       </div>
+                    </div>
 
-                      {currentBatchObj && (
+                    {currentBatchObj && !batchToolbarCollapsed && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                         <Step1BToolbar
                           sortedBatches={sortedBatches}
                           currentBatchObj={currentBatchObj}
@@ -35582,8 +36332,8 @@ function App() {
                           dynamicSets={dynamicSetsNewestFirst}
                           skin={skin}
                         />
-                      )}
-                    </div>
+                      </div>
+                    )}
 
                     {/* "ALL BATCHES" TAB + INDIVIDUAL BATCH TABS WITH MULTI-BATCH COMMIT CHECKBOXES */}
                     {sortedBatches.length > 0 && (
@@ -35769,6 +36519,8 @@ function App() {
                     ) : (
                       <>
                         {/* BATCH CONFIDENCE SUMMARY + QUICK SELECTORS + ARCHIVE TOGGLE */}
+                        {!batchToolbarCollapsed && (
+                        <React.Fragment>
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-950/75 border border-slate-800/90 rounded-xl px-3 py-2 shrink-0">
                           <div className="flex flex-wrap items-center gap-2 font-mono">
                             <span className="text-emerald-300 font-bold">🟢 T1 Lock (≥185): {t1Count.toLocaleString()}</span>
@@ -35841,15 +36593,6 @@ function App() {
                                 📄 Flat SKUs ({filteredBatchCards.length})
                               </button>
                             </div>
-                            <button
-                              type="button"
-                              disabled={Boolean(restackBusy) || Boolean(currentBatchObj?.isLockedByScanIngest)}
-                              onClick={() => executeRestackBatch(isAllBatchesView ? '__ALL__' : currentBatchObj?.batchName)}
-                              title="Recompute Copy-Stacks across the entire batch in <150ms (zero re-OCR)"
-                              className="px-2 py-0.5 rounded-lg border border-indigo-600/80 bg-indigo-950/90 hover:bg-indigo-800/90 disabled:opacity-50 text-indigo-200 text-[10.5px] font-bold transition"
-                            >
-                              {restackBusy ? '⏳ Re-Stacking...' : '📚 Re-Stack'}
-                            </button>
                             <button
                               type="button"
                               onClick={() => {
@@ -35983,11 +36726,13 @@ function App() {
                             🧹 Clear Filters
                           </button>
                         </div>
+                        </React.Fragment>
+                        )}
 
                         {/* BATCH CARDS TABLE WITH CONFIDENCE SCORE / TIER, INLINE EDITING & PER-ROW DELETE */}
-                        <div ref={batchCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-xl">
+                        <div ref={batchCols.containerRef} className="tabulas-table-scroll flex-1 min-h-0 min-w-0 overflow-auto border border-slate-800 rounded-xl">
                           <table
-                            className="text-left text-xs whitespace-nowrap"
+                            className="tabulas-table text-left text-xs whitespace-nowrap"
                             style={{
                               tableLayout: 'fixed',
                               width: `${Object.entries(colWidths).reduce((acc, [k, w]) => (k === 'batch' && !isAllBatchesView ? acc : acc + w), 0)}px`,
@@ -36052,8 +36797,8 @@ function App() {
                                 return (
                                   <React.Fragment key={`${rowBatch}-${isCollapsedParentStack ? `stack-${stInfo.stackId}` : c.SKU}`}>
                                     <tr
-                                      style={{ height: '34px', whiteSpace: 'nowrap' }}
-                                      className={`h-[34px] whitespace-nowrap ${
+                                      style={{ height: 'var(--tabulas-row-height, 34px)', whiteSpace: 'nowrap' }}
+                                      className={`tabulas-batch-row whitespace-nowrap ${
                                         isDirty
                                           ? 'bg-amber-950/30'
                                           : isSel
@@ -37337,7 +38082,7 @@ function App() {
               };
 
               return (
-              <div className="flex-1 flex flex-col gap-3 min-h-0">
+              <div className="tabulas-flex-col flex-1 flex flex-col gap-2 min-h-0 min-w-0 overflow-hidden">
                 {invDrilldownBanner && (
                   <div className="px-3.5 py-2 rounded-xl bg-cyan-950/75 border border-cyan-500/60 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 shadow">
                     <div className="flex items-center gap-2 text-cyan-100">
@@ -37727,10 +38472,10 @@ function App() {
 
                 {invViewMode === 'stacks' ? (
                   <>
-                    <div ref={invStackCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
+                    <div ref={invStackCols.containerRef} className="tabulas-table-scroll flex-1 min-h-0 min-w-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
                       <table
                         data-testid="unified-inventory-stacks-table"
-                        className="text-left text-xs whitespace-nowrap"
+                        className="tabulas-table text-left text-xs whitespace-nowrap"
                         style={{
                           tableLayout: 'fixed',
                           width: `${invStackCols.totalWidth}px`,
@@ -37753,18 +38498,18 @@ function App() {
                         </colgroup>
                         <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                           <tr>
-                            <th className="p-2 whitespace-nowrap">Sel</th>
-                            <th className="p-2 whitespace-nowrap">Qty</th>
-                            <th className="p-2 truncate" title="Set">Set</th>
-                            <th className="p-2 truncate" title="Subset / Parallel">Subset / Parallel</th>
-                            <th className="p-2 whitespace-nowrap">Card #</th>
-                            <th className="p-2 truncate" title="Player">Player</th>
-                            <th className="p-2 truncate" title="Team">Team</th>
-                            <th className="p-2 whitespace-nowrap" title="SKU Range / Summary">SKU Range</th>
-                            <th className="p-2 whitespace-nowrap" title="Top PSA / BGS">Top PSA / BGS</th>
-                            <th className="p-2 whitespace-nowrap" title="Status & Hold Summary">Status</th>
-                            <th className="p-2 whitespace-nowrap" title="Pricing & Valuation">Pricing &amp; Valuation</th>
-                            <th className="p-2 text-right whitespace-nowrap">Actions</th>
+                            <th className="p-1.5 whitespace-nowrap">Sel</th>
+                            <th className="p-1.5 whitespace-nowrap">Qty</th>
+                            <th className="p-1.5 truncate" title="Set">Set</th>
+                            <th className="p-1.5 truncate" title="Subset / Parallel">Subset / Parallel</th>
+                            <th className="p-1.5 whitespace-nowrap">Card #</th>
+                            <th className="p-1.5 truncate" title="Player">Player</th>
+                            <th className="p-1.5 truncate" title="Team">Team</th>
+                            <th className="p-1.5 whitespace-nowrap" title="SKU Range / Summary">SKU Range</th>
+                            <th className="p-1.5 whitespace-nowrap" title="Top PSA / BGS">Top PSA / BGS</th>
+                            <th className="p-1.5 whitespace-nowrap" title="Status & Hold Summary">Status</th>
+                            <th className="p-1.5 whitespace-nowrap" title="Pricing & Valuation">Pricing &amp; Valuation</th>
+                            <th className="p-1.5 text-right whitespace-nowrap">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/70">
@@ -37790,7 +38535,7 @@ function App() {
                                       : 'hover:bg-slate-800/45'
                                   }`}
                                 >
-                                  <td className="p-2" onClick={(e) => e.stopPropagation()}>
+                                  <td className="p-1.5" onClick={(e) => e.stopPropagation()}>
                                     <input
                                       type="checkbox"
                                       checked={allSelected}
@@ -37805,7 +38550,7 @@ function App() {
                                       }}
                                     />
                                   </td>
-                                  <td className="p-2 font-mono">
+                                  <td className="p-1.5 font-mono">
                                     <span
                                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border font-bold text-[11px] ${
                                         grp.qty > 1
@@ -37817,24 +38562,24 @@ function App() {
                                       <span>×{grp.qty}</span>
                                     </span>
                                   </td>
-                                  <td className="p-2 text-slate-200 truncate" title={grp.set || ''}>{grp.set}</td>
-                                  <td className="p-2 truncate" title={`${grp.subset || ''}${grp.printRun ? ` /${String(grp.printRun).replace(/^[/]/, '')}` : ''}`}>
+                                  <td className="p-1.5 text-slate-200 truncate" title={grp.set || ''}>{grp.set}</td>
+                                  <td className="p-1.5 truncate" title={`${grp.subset || ''}${grp.printRun ? ` /${String(grp.printRun).replace(/^[/]/, '')}` : ''}`}>
                                     <span className="font-semibold text-white">{grp.subset}</span>
                                     {grp.printRun && (
                                       <span className="ml-1.5 font-mono text-[10.5px] text-amber-300">/{String(grp.printRun).replace(/^[/]/, '')}</span>
                                     )}
                                   </td>
-                                  <td className="p-2 font-mono text-sky-300 whitespace-nowrap">#{grp.cardNumber || '—'}</td>
-                                  <td className="p-2 font-bold text-white overflow-hidden" title={grp.player || ''}>
+                                  <td className="p-1.5 font-mono text-sky-300 whitespace-nowrap">#{grp.cardNumber || '—'}</td>
+                                  <td className="p-1.5 font-bold text-white overflow-hidden" title={grp.player || ''}>
                                     <div className="flex items-center gap-1.5 min-w-0">
                                       <span className="truncate">{grp.player}</span>
                                       {grp.attributes && <AttributeBadges attributesStr={grp.attributes} glossary={chkData.glossary} />}
                                     </div>
                                   </td>
-                                  <td className="p-2 text-slate-300 truncate" title={grp.team || '—'}>{grp.team || '—'}</td>
-                                  <td className="p-2 font-mono text-[11px] text-sky-400 truncate" title={grp.skuSummary || ''}>{grp.skuSummary}</td>
-                                  <td className="p-2 font-mono text-slate-200">
-                                    <div className="inline-flex items-center gap-1.5">
+                                  <td className="p-1.5 text-slate-300 truncate" title={grp.team || '—'}>{grp.team || '—'}</td>
+                                  <td className="p-1.5 font-mono text-[11px] text-sky-400 truncate" title={grp.skuSummary || ''}>{grp.skuSummary}</td>
+                                  <td className="p-1.5 font-mono text-slate-200">
+                                    <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
                                       <span>
                                         PSA {grp.topPsa !== null ? grp.topPsa : '—'} / BGS {grp.topBgs !== null ? grp.topBgs : '—'}
                                       </span>
@@ -37845,30 +38590,30 @@ function App() {
                                       )}
                                     </div>
                                   </td>
-                                  <td className="p-2" onClick={(e) => e.stopPropagation()}>
-                                    <div className="inline-flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
-                                      <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200">
+                                  <td className="p-1.5" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex flex-nowrap items-center gap-1 whitespace-nowrap text-[10px] font-mono">
+                                      <span className="px-1 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-amber-200">
                                         {grp.pcCount} PC
                                       </span>
-                                      <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/60 text-emerald-200">
+                                      <span className="px-1 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/60 text-emerald-200">
                                         {grp.forSaleCount} Sale
                                       </span>
                                       {grp.listedCount > 0 && (
-                                        <span className="px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-700/70 text-sky-200">
-                                          {grp.listedCount} Listed
+                                        <span className="px-1 py-0.5 rounded bg-sky-950/80 border border-sky-700/70 text-sky-200">
+                                          {grp.listedCount} Lst
                                         </span>
                                       )}
                                       {grp.gradingStatusCount > 0 && (
-                                        <span className="px-1.5 py-0.5 rounded bg-violet-950/80 border border-violet-700/70 text-violet-200">
-                                          {grp.gradingStatusCount} Grading
+                                        <span className="px-1 py-0.5 rounded bg-violet-950/80 border border-violet-700/70 text-violet-200">
+                                          {grp.gradingStatusCount} Grd
                                         </span>
                                       )}
                                       {clCardKey && (
                                         <label
                                           title="Target PC Retain Qty for Auto-Allocate"
-                                          className="inline-flex items-center gap-1 text-[10px] text-slate-400 ml-0.5"
+                                          className="inline-flex items-center gap-0.5 text-[10px] text-slate-400 ml-0.5 whitespace-nowrap"
                                         >
-                                          <span>Keep:</span>
+                                          <span>Keep</span>
                                           <input
                                             type="number"
                                             min="0"
@@ -37881,14 +38626,14 @@ function App() {
                                                 Math.max(0, parseInt(e.target.value, 10) || 0)
                                               )
                                             }
-                                            className="w-11 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300"
+                                            className="w-9 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-amber-300 text-center"
                                           />
                                         </label>
                                       )}
                                     </div>
                                   </td>
-                                  <td className="p-2 font-mono text-[11px]" onClick={(e) => e.stopPropagation()}>
-                                    <div className="inline-flex items-center gap-2">
+                                  <td className="p-1.5 font-mono text-[11px]" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex flex-nowrap items-center gap-1.5 whitespace-nowrap">
                                       {clCardKey ? (
                                         <>
                                           <input
@@ -37897,7 +38642,7 @@ function App() {
                                             title="Unit Raw Price ($) across stack"
                                             value={grp.unitRawPrice}
                                             onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Raw_Price', e.target.value)}
-                                            className="w-16 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200"
+                                            className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200"
                                           />
                                           <input
                                             type="number"
@@ -37905,7 +38650,7 @@ function App() {
                                             title="Unit Sale Price ($) across stack"
                                             value={grp.unitSalePrice}
                                             onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Rec_Sale_Price', e.target.value)}
-                                            className="w-16 bg-slate-950 border border-emerald-700/70 rounded px-1 py-0.5 text-emerald-300 font-bold"
+                                            className="w-14 bg-slate-950 border border-emerald-700/70 rounded px-1 py-0.5 text-emerald-300 font-bold"
                                           />
                                         </>
                                       ) : (
@@ -37926,7 +38671,7 @@ function App() {
                                       )}
                                     </div>
                                   </td>
-                                  <td className="p-2 text-right" onClick={(e) => e.stopPropagation()}>
+                                  <td className="p-1.5 text-right" onClick={(e) => e.stopPropagation()}>
                                     <div className="inline-flex items-center gap-1">
                                       <button
                                         type="button"
@@ -38151,10 +38896,10 @@ function App() {
                   </>
                 ) : (
                   <>
-                    <div ref={invCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
+                    <div ref={invCols.containerRef} className="tabulas-table-scroll flex-1 min-h-0 min-w-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
                       <table
                         data-testid="unified-inventory-flat-table"
-                        className="text-left text-xs whitespace-nowrap"
+                        className="tabulas-table text-left text-xs whitespace-nowrap"
                         style={{
                           tableLayout: 'fixed',
                           width: `${Object.values(invCols.widths).reduce((acc, w) => acc + w, 0)}px`,
@@ -42992,27 +43737,83 @@ function App() {
                               </button>
                             </div>
                           </div>
-                          {/* MODULE 1: CHROME-PULSE 3D SKINS */}
-                          <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
-                      <ModHeader modKey="skins" icon="🎨" title="Chrome-Pulse 3D Skins" subtitle={`Active Theme: ${skin.name}`} />
-                      {!settingsLayout.skins?.collapsed && (
-                        <div className={`grid gap-2.5 ${settingsLayout.skins?.wide ? 'grid-cols-1 sm:grid-cols-3 xl:grid-cols-5' : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'}`}>
-                          {Object.entries(CHROME_PULSE_SKINS).map(([k, sObj]) => (
-                            <button
-                              key={k}
-                              onClick={() => changeSkin(k)}
-                              className={`p-3 rounded-xl border text-left flex items-center gap-3 transition ${skinKey === k ? `${sObj.accentActive} border-2 scale-[1.01]` : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700'}`}
-                            >
-                              <span className="w-6 h-6 rounded-full shrink-0 shadow ring-1 ring-white/30" style={{ background: sObj.swatch }} />
-                              <div className="min-w-0">
-                                <div className="text-xs font-bold truncate">{sObj.name}</div>
-                                {sObj.tagline && <div className="text-[10px] text-slate-400 truncate">{sObj.tagline}</div>}
+                          {/* MODULE 1: CHROME-PULSE 3D SKINS + TEXT SIZE & DENSITY */}
+                          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+                            <div className={`xl:col-span-7 ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                              <ModHeader modKey="skins" icon="🎨" title="Chrome-Pulse 3D Skins" subtitle={`Active Theme: ${skin.name}`} />
+                              {!settingsLayout.skins?.collapsed && (
+                                <div className={`grid gap-2.5 ${settingsLayout.skins?.wide ? 'grid-cols-1 sm:grid-cols-3 xl:grid-cols-5' : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'}`}>
+                                  {Object.entries(CHROME_PULSE_SKINS).map(([k, sObj]) => (
+                                    <button
+                                      key={k}
+                                      onClick={() => changeSkin(k)}
+                                      className={`p-3 rounded-xl border text-left flex items-center gap-3 transition ${skinKey === k ? `${sObj.accentActive} border-2 scale-[1.01]` : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700'}`}
+                                    >
+                                      <span className="w-6 h-6 rounded-full shrink-0 shadow ring-1 ring-white/30" style={{ background: sObj.swatch }} />
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-bold truncate">{sObj.name}</div>
+                                        {sObj.tagline && <div className="text-[10px] text-slate-400 truncate">{sObj.tagline}</div>}
+                                      </div>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className={`xl:col-span-5 ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                              <div>
+                                <div className="text-sm font-extrabold text-white">🔠 Text Size &amp; Layout Density</div>
+                                <div className="text-[11px] text-slate-400">Adjust font size independently of layout density; updates apply live without reloading.</div>
                               </div>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-bold text-slate-300">Text Size</div>
+                                <div data-testid="ui-text-size-selector" className="grid grid-cols-3 gap-1.5">
+                                  {UI_TEXT_SIZE_OPTIONS.map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      data-text-size-option={opt.id}
+                                      aria-pressed={uiTextSize === opt.id}
+                                      onClick={() => changeUiTextSize(opt.id)}
+                                      title={opt.desc}
+                                      className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold transition text-center ${
+                                        uiTextSize === opt.id
+                                          ? `${skin.accentActive} border-2 shadow`
+                                          : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                                <div className="text-[11px] font-bold text-slate-300">UI Density</div>
+                                <div data-testid="ui-density-selector" className="grid grid-cols-3 gap-1.5">
+                                  {UI_DENSITY_OPTIONS.map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      data-density-option={opt.id}
+                                      aria-pressed={uiDensity === opt.id}
+                                      onClick={() => changeUiDensity(opt.id)}
+                                      title={opt.desc}
+                                      className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold transition text-center ${
+                                        uiDensity === opt.id
+                                          ? `${skin.accentActive} border-2 shadow`
+                                          : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  Auto-defaults to Compact on viewports &le;1440px wide or &le;900px tall.
+                                </div>
+                              </div>
+                            </div>
+                          </div>
                         </div>
                       )}
 

@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.29.0-beta.12"
-DEFAULT_FALLBACK_DATE = "2026-12-14"
+DEFAULT_FALLBACK_VERSION = "0.29.0-beta.13"
+DEFAULT_FALLBACK_DATE = "2026-12-15"
 DEFAULT_FALLBACK_TITLE = (
-    "Wave 2 (Phases A & B): Multifeed/OCR & Bulk Set Rename Fixes, Fast Commit/Template Paths, Stack Selected Cards, Dedicated Review/Inventory Columns, Unified Live Monitor & Native WebView Hard Refresh"
+    "Wave 3 (Phases A & B): True Dev/Sandbox Overlay & Switcher, Scraper/Dashboard/Neural Index Hardening, Responsive Text Size & Density Scaling, Compact Batch/Inventory Views & Targeted Refreshes"
 )
 
 _PRE_STAGE_RANKS = {

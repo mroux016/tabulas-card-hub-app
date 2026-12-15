@@ -3,6 +3,28 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.13",
+      "date": "2026-12-15",
+      "title": "Wave 3 (Phases A & B): True Dev/Sandbox Overlay & Switcher, Scraper/Dashboard/Neural Index Hardening, Responsive Text Size & Density Scaling, Compact Batch/Inventory Views & Targeted Refreshes",
+      "summary": "Wave 3 Phase A backend + Phase B frontend release for v0.29.0-beta.13: introduces True Dev/Sandbox hybrid overlay mode with Launch_Tabulas_Dev.bat, port-release environment handoff (POST /api/sandbox/switch-dev), and unmistakable DEV/SANDBOX vs PROD/SANDBOX top banner & switcher; hardens TCDB scraper proxy fail-fast, Cloudflare backoff, pre-release placeholders, and stash isolation; adds fast completion & purchase-planner caching, DINOv2 neural-index force-rebuild & heartbeats, HTTP 402 billing circuit breaker, quiet health checks, and startup cache prewarm status (GET /api/system/prewarm-status); replaces hardcoded 17.5px html sizing with live CSS custom-property Text Size (Auto/XS/S/M/L/XL) and UI Density (Compact/Standard/Comfortable) selectors; makes Batch Scan Processor staging & Uncommitted Batches toolbars cleanly collapsible into a sticky summary bar with >=70% table height; compacts Inventory Stacks rows; adds a dismissible cache-prewarm splash banner; replaces 25-endpoint post-job reload storms with a targeted refreshForCompletedJobs() router; and deduplicates dropdown set names.",
+      "sections": {
+        "Features & Improvements": [
+          "True Dev/Sandbox Overlay & Environment Handoff Switcher (Core/config.py, Core/health_checks.py, launch_tabulas_hub.py, Launch_Tabulas_Dev.bat, App.jsx): Added hybrid dev/sandbox overlay mode (read-only Prod reference assets + isolated Sandbox_Data writes), port-release handoff via POST /api/sandbox/switch-dev with active-job confirmation, and top DEV/SANDBOX vs PROD/SANDBOX banner with direct Switch button.",
+          "Scraper Proxy Fail-Fast, Pre-Release & Stash Isolation (Core/scraper_engine.py, Core/proxy_manager.py): Hardened TCDB scraper proxy rotation, Cloudflare challenge handling, pre-release placeholder detection, and stash isolation.",
+          "Fast Dashboards, Neural Index Rebuild & HTTP 402 Circuit Breaker (Core/market_engine.py, Core/neural_vision.py, Core/ai_comp_analyst.py, Core/vision_grader.py, launch_tabulas_hub.py): Added cached Set Completion & Purchase Planner endpoints, neural-index force rebuild + phase heartbeats, HTTP 402 billing circuit breaker, quiet health checks, and background cache prewarm with GET /api/system/prewarm-status.",
+          "Targeted Post-Job Refresh Router & Dropdown Set Deduplication (App.jsx): Replaced unconditional 25-endpoint reloads in the lanes completion poller with domain-scoped refreshForCompletedJobs(), removed duplicate fetchQuarantinedMultifeeds() and ScanStaging double-fire, and deduplicated dynamicSetsNewestFirst via normalizeDirectorySetName()."
+        ],
+        "UI & Workflow": [
+          "Live Settings Text Size & UI Density Scaling (launch_tabulas_hub.py, App.jsx): Replaced hardcoded html 17.5px and rigid !important text overrides with CSS custom properties (--tabulas-font-size, --tabulas-row-height, density padding/gap tokens) driven by persisted data-text-size (Auto, XS 12px, S 13.5px, M 15px, L 16.5px, XL 18px) and data-ui-density (Compact, Standard, Comfortable) selectors next to Theme Skins in Settings plus a compact header toggle.",
+          "Collapsible Batch Staging & Sticky Summary Bar (App.jsx): Auto-collapsed staging & batch toolbars on compact viewports (<=1440x900) into a sticky single-row summary bar (batch-compact-summary-bar) with toggle-batch-toolbar-btn, removed duplicate Re-Stack button, and added internal scroll containment across Batch Review and Inventory tables.",
+          "Compact Inventory Stacks Rows & Startup Prewarm Splash Banner (App.jsx): Added single-line compact mode to CardValuationSummaryStrip with tooltip details, tightened Inventory Stacks cell padding (p-1.5) and Status/Pricing controls (flex-nowrap), tuned INV_STACK_AUTOFIT_SPECS, and added dismissible cache-prewarm-banner polling /api/system/prewarm-status."
+        ],
+        "Bug Fixes": [
+          "Extended Playwright UI Boot Smoke & 100% Route Coverage (tests/test_ui_boot_smoke.py, tests/test_wave3_phase_a_backend.py, tests/test_bughunt_all_endpoints.py): Seeded 8 batch rows and verified live Text Size/Density switching, collapsible batch toolbar, and >=3 visible batch rows at both 1920x1080 and 1280x720 with zero JS/console/React errors and 0 uncovered routes."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.12",
       "date": "2026-12-14",
       "title": "Wave 2 (Phases A & B): Multifeed/OCR & Bulk Set Rename Fixes, Fast Commit/Template Paths, Stack Selected Cards, Dedicated Review/Inventory Columns, Unified Live Monitor & Native WebView Hard Refresh",

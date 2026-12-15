@@ -1079,15 +1079,79 @@ _TABULAS_HTML_SHELL_V2 = r"""<!DOCTYPE html>
   <title>Tabulas Card Management Hub — C:\Tabulas Card Hub</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
-    html { font-size: 17.5px; background: #020617; color: #f1f5f9; }
+    :root, html[data-text-size="auto"] { --tabulas-font-size: clamp(13.5px, 0.5vw + 7.5px, 16px); }
+    @media (max-height: 820px), (max-width: 1366px) {
+      html[data-text-size="auto"] { --tabulas-font-size: 13.5px; }
+    }
+    html[data-text-size="auto"][data-ui-density="compact"] { --tabulas-font-size: 13.5px; }
+    html[data-text-size="xs"] { --tabulas-font-size: 12px; }
+    html[data-text-size="s"] { --tabulas-font-size: 13.5px; }
+    html[data-text-size="m"] { --tabulas-font-size: 15px; }
+    html[data-text-size="l"] { --tabulas-font-size: 16.5px; }
+    html[data-text-size="xl"] { --tabulas-font-size: 18px; }
+
+    :root, html[data-ui-density="standard"] {
+      --tabulas-density-pad-y: 0.4rem;
+      --tabulas-density-pad-x: 0.55rem;
+      --tabulas-row-height: 34px;
+      --tabulas-header-pad-y: 0.5rem;
+      --tabulas-card-pad: 0.9rem;
+      --tabulas-section-gap: 0.75rem;
+    }
+    html[data-ui-density="compact"] {
+      --tabulas-density-pad-y: 0.25rem;
+      --tabulas-density-pad-x: 0.45rem;
+      --tabulas-row-height: 28px;
+      --tabulas-header-pad-y: 0.25rem;
+      --tabulas-card-pad: 0.55rem;
+      --tabulas-section-gap: 0.35rem;
+    }
+    html[data-ui-density="comfortable"] {
+      --tabulas-density-pad-y: 0.55rem;
+      --tabulas-density-pad-x: 0.7rem;
+      --tabulas-row-height: 40px;
+      --tabulas-header-pad-y: 0.65rem;
+      --tabulas-card-pad: 1.1rem;
+      --tabulas-section-gap: 1rem;
+    }
+
+    html { font-size: var(--tabulas-font-size); background: #020617; color: #f1f5f9; }
     body { margin: 0; background: #020617; color: #f1f5f9; font-family: system-ui, -apple-system, sans-serif; }
-    [class*="text-[9px]"] { font-size: 10.5px !important; }
-    [class*="text-[9.5px]"] { font-size: 11px !important; }
-    [class*="text-[10px]"] { font-size: 11.5px !important; }
-    [class*="text-[11px]"] { font-size: 12.5px !important; }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+    /* Structural layout & density rules (works identically with Tailwind CDN or offline) */
+    .tabulas-app-shell { height: 100vh; width: 100vw; overflow: hidden; display: flex; flex-direction: column; }
+    .tabulas-workspace-body { flex: 1 1 0%; display: flex; min-height: 0; overflow: hidden; }
+    .tabulas-nav-rail { flex-shrink: 0; height: 100%; overflow: hidden; width: 74px; }
+    .tabulas-nav-rail.tabulas-nav-pinned { width: 16rem; }
+    .tabulas-center-col { flex: 1 1 0%; display: flex; flex-direction: column; min-width: 0; height: 100%; overflow: hidden; }
+    .tabulas-header { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-shrink: 0; padding: var(--tabulas-header-pad-y) 0.75rem; }
+    .tabulas-main { flex: 1 1 0%; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; }
+    .tabulas-main-fixed { overflow: hidden; padding: var(--tabulas-card-pad); gap: var(--tabulas-section-gap); }
+    .tabulas-flex-col { flex: 1 1 0%; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+    .tabulas-table-scroll { flex: 1 1 0%; min-height: 0; min-width: 0; overflow: auto; }
+    .tabulas-sticky-summary { position: sticky; top: 0; z-index: 15; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4rem; flex-shrink: 0; }
+    .tabulas-table { border-collapse: collapse; table-layout: fixed; }
+    .tabulas-table thead { position: sticky; top: 0; z-index: 10; }
+    .tabulas-table th, .tabulas-table td { padding: var(--tabulas-density-pad-y) var(--tabulas-density-pad-x); }
+    html[data-ui-density="compact"] .tabulas-batch-row { height: var(--tabulas-row-height); }
+    .tabulas-banner { width: 100%; flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.3rem 0.9rem; }
   </style>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var validSizes = { auto: 1, xs: 1, s: 1, m: 1, l: 1, xl: 1 };
+        var savedSize = (window.localStorage && window.localStorage.getItem('tabulas_text_size_v1')) || 'auto';
+        root.setAttribute('data-text-size', validSizes[savedSize] ? savedSize : 'auto');
+        var validDensities = { compact: 1, standard: 1, comfortable: 1 };
+        var savedDensity = window.localStorage && window.localStorage.getItem('tabulas_ui_density_v1');
+        var defDensity = (window.innerHeight <= 900 || window.innerWidth <= 1440) ? 'compact' : 'standard';
+        root.setAttribute('data-ui-density', (savedDensity && validDensities[savedDensity]) ? savedDensity : defDensity);
+      } catch (_e) {}
+    })();
+  </script>
 __TABULAS_VENDOR_SCRIPTS__
 </head>
 <body class="bg-slate-950 text-slate-100">

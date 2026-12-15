@@ -149,34 +149,59 @@ def _seed_isolated_ui_smoke_dataset(base_dir: Path, set_lib: Path) -> dict[str, 
     (cache_chk / "tcdb_set_cart.json").write_text("[]", encoding="utf-8")
 
     man_cols = list(core_config.BATCH_MANIFEST_COLUMNS) + ["Stack_ID", "Stack_Role", "Stack_Count", "Stack_Seq"]
-    b_row = {c: "" for c in man_cols}
-    b_row.update(
-        {
-            "Scan_Order": "1",
-            "SKU": "2000001",
-            "Status": "In Stock",
-            "Hold_Tag": "For Sale",
-            "Needs_Review": "False",
-            "Set": "2026 Topps Baseball",
-            "Subset_Parallel": "Base",
-            "Card_Number": "1",
-            "Player": "Aaron Judge",
-            "Team": "New York Yankees",
-            "Front_File": "2000001_F.png",
-            "Back_File": "2000001_B.png",
-            "Stack_ID": "STK_SMOKE_1",
-            "Stack_Role": "leader",
-            "Stack_Count": "1",
-            "Stack_Seq": "1",
-        }
-    )
-    pd.DataFrame([b_row]).to_csv(batch_dir / "Batch_Inventory_Manifest.csv", index=False, encoding="utf-8-sig")
     from PIL import Image
 
-    Image.new("RGB", (200, 280), (40, 120, 200)).save(batch_dir / "2000001_F.png", format="PNG")
-    Image.new("RGB", (200, 280), (60, 130, 190)).save(batch_dir / "2000001_B.png", format="PNG")
+    batch_rows = []
+    batch_meta = {}
+    sample_players = [
+        ("1", "Aaron Judge", "New York Yankees"),
+        ("2", "Shohei Ohtani", "Los Angeles Dodgers"),
+        ("3", "Mookie Betts", "Los Angeles Dodgers"),
+        ("4", "Juan Soto", "New York Mets"),
+        ("5", "Bobby Witt Jr.", "Kansas City Royals"),
+        ("6", "Gunnar Henderson", "Baltimore Orioles"),
+        ("7", "Elly De La Cruz", "Cincinnati Reds"),
+        ("8", "Paul Skenes", "Pittsburgh Pirates"),
+    ]
+    base_front = batch_dir / "2000001_F.png"
+    base_back = batch_dir / "2000001_B.png"
+    Image.new("RGB", (200, 280), (40, 120, 200)).save(base_front, format="PNG")
+    Image.new("RGB", (200, 280), (60, 130, 190)).save(base_back, format="PNG")
+
+    for idx, (cnum, player, team) in enumerate(sample_players, start=1):
+        sku = f"200000{idx}"
+        f_name = f"{sku}_F.png"
+        b_name = f"{sku}_B.png"
+        if idx > 1:
+            shutil.copy2(base_front, batch_dir / f_name)
+            shutil.copy2(base_back, batch_dir / b_name)
+        b_row = {c: "" for c in man_cols}
+        b_row.update(
+            {
+                "Scan_Order": str(idx),
+                "SKU": sku,
+                "Status": "In Stock",
+                "Hold_Tag": "For Sale",
+                "Needs_Review": "False",
+                "Set": "2026 Topps Baseball",
+                "Subset_Parallel": "Base",
+                "Card_Number": cnum,
+                "Player": player,
+                "Team": team,
+                "Front_File": f_name,
+                "Back_File": b_name,
+                "Stack_ID": f"STK_SMOKE_{idx}",
+                "Stack_Role": "leader",
+                "Stack_Count": "1",
+                "Stack_Seq": "1",
+            }
+        )
+        batch_rows.append(b_row)
+        batch_meta[sku] = {"sku": sku, "batch_name": "Smoke_Batch_001", "queue_order": idx}
+
+    pd.DataFrame(batch_rows).to_csv(batch_dir / "Batch_Inventory_Manifest.csv", index=False, encoding="utf-8-sig")
     (batch_dir / "batch_items_metadata.json").write_text(
-        json.dumps({"2000001": {"sku": "2000001", "batch_name": "Smoke_Batch_001", "queue_order": 1}}),
+        json.dumps(batch_meta),
         encoding="utf-8",
     )
 
@@ -443,6 +468,38 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
             assert "Tabulas" in root_text
             assert expected_version in root_text
 
+            # Verify Settings -> Text Size & UI Density live updates
+            settings_gear = page.locator("[data-testid='top-right-settings-gear']")
+            assert settings_gear.count() > 0 and settings_gear.is_visible()
+            settings_gear.click()
+            page.wait_for_timeout(300)
+            assert page.locator("[data-testid='ui-text-size-selector']").is_visible()
+            assert page.locator("[data-testid='ui-density-selector']").is_visible()
+
+            page.locator("[data-text-size-option='xs']").click()
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => document.documentElement.dataset.textSize") == "xs"
+            assert page.evaluate("() => getComputedStyle(document.documentElement).fontSize") == "12px"
+
+            page.locator("[data-text-size-option='xl']").click()
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => document.documentElement.dataset.textSize") == "xl"
+            assert page.evaluate("() => getComputedStyle(document.documentElement).fontSize") == "18px"
+
+            page.locator("[data-text-size-option='auto']").click()
+            page.wait_for_timeout(100)
+            assert page.evaluate("() => document.documentElement.dataset.textSize") == "auto"
+
+            page.locator("[data-density-option='comfortable']").click()
+            page.wait_for_timeout(100)
+            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "comfortable"
+
+            page.locator("[data-density-option='compact']").click()
+            page.wait_for_timeout(100)
+            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "compact"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "compact"
+
             # Smoke-navigate into Batch Scan Processor (exercises Step1BToolbar + Uncommitted Batch Review),
             # Checklist Builder (exercises Tracked Sets health & handlers),
             # Live Monitor, and Developer Tools (asserting zero auto-scan preview on mount).
@@ -456,7 +513,42 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                         f"React Root Render Error after clicking {nav_label}:\n{nav_root_text[:800]}"
                     )
                     if nav_label == "Batch Scan Processor":
+                        assert page.locator("[data-testid='batch-compact-summary-bar']").is_visible()
+                        toolbar_toggle = page.locator("[data-testid='toggle-batch-toolbar-btn']")
+                        assert toolbar_toggle.is_visible()
+                        # Expand toolbar to verify Stack Selected Cards button, then collapse back for compact viewport test
+                        toolbar_toggle.click()
+                        page.wait_for_timeout(150)
                         assert page.locator("[data-testid='stack-selected-cards-btn']").count() > 0
+                        toolbar_toggle.click()
+                        page.wait_for_timeout(150)
+
+                        def _count_visible_batch_rows() -> int:
+                            return int(
+                                page.evaluate(
+                                    """() => {
+                                        const sec = document.querySelector('[data-testid="uncommitted-batches-section"]');
+                                        if (!sec) return 0;
+                                        const scrollBox = sec.querySelector('.tabulas-table-scroll') || sec;
+                                        const boxRect = scrollBox.getBoundingClientRect();
+                                        const maxBottom = Math.min(window.innerHeight, boxRect.bottom) + 1;
+                                        const minTop = Math.max(0, boxRect.top) - 1;
+                                        let count = 0;
+                                        sec.querySelectorAll('tbody tr').forEach((tr) => {
+                                            const r = tr.getBoundingClientRect();
+                                            if (r.height > 0 && r.top >= minTop && r.bottom <= maxBottom) count += 1;
+                                        });
+                                        return count;
+                                    }"""
+                                )
+                            )
+
+                        for vp_w, vp_h in ((1920, 1080), (1280, 720)):
+                            page.set_viewport_size({"width": vp_w, "height": vp_h})
+                            page.wait_for_timeout(200)
+                            vis_rows = _count_visible_batch_rows()
+                            assert vis_rows >= 3, f"Expected >= 3 visible batch rows at {vp_w}x{vp_h}, got {vis_rows}"
+                        page.set_viewport_size({"width": 1440, "height": 900})
                     if nav_label == "🧪 Dev":
                         assert "Loaded Caches Summary" in nav_root_text
                         assert "Worker Subprocesses" in nav_root_text
