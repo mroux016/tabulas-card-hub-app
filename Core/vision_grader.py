@@ -122,12 +122,9 @@ def _compute_hybrid_neural_sim(
         return classical_sim, scan_emb
 
 import cv2
-try:
-    import pymupdf as fitz
-except ImportError:
-    import fitz  # PyMuPDF
 import numpy as np
 import pandas as pd
+import pymupdf  # PyMuPDF
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
@@ -302,13 +299,13 @@ def _run_rapidocr_detailed(img_np: np.ndarray, use_cls: Optional[bool] = None) -
 
 def render_pdf_page_to_pil(pdf_path: Path, page_index: int = 0, dpi: int = 600) -> Optional[Image.Image]:
     try:
-        doc = fitz.open(str(pdf_path))
+        doc = pymupdf.open(str(pdf_path))
         if page_index >= len(doc):
             doc.close()
             return None
         page = doc.load_page(page_index)
         zoom = float(dpi) / 72.0
-        mat = fitz.Matrix(zoom, zoom)
+        mat = pymupdf.Matrix(zoom, zoom)
         pix = page.get_pixmap(matrix=mat, alpha=False)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         doc.close()
@@ -379,7 +376,7 @@ def expand_flatbed_pdfs_in_batch_folder(
         if "_FBCard" in pdf_p.stem:
             continue
         try:
-            doc = fitz.open(str(pdf_p))
+            doc = pymupdf.open(str(pdf_p))
             num_pages = len(doc)
             max_pt_dim = 0.0
             if num_pages >= 2:
@@ -446,7 +443,7 @@ def expand_flatbed_pdfs_in_batch_folder(
                 c_back = crop_oriented_box(p2_hi, bb_hi)
 
                 out_pdf = batch_folder / f"{stem_out}_FBCard{pid:02d}.pdf"
-                new_doc = fitz.open()
+                new_doc = pymupdf.open()
                 for side_im in (c_front, c_back):
                     buf = io.BytesIO()
                     side_im.save(buf, format="JPEG", quality=95)
@@ -454,7 +451,7 @@ def expand_flatbed_pdfs_in_batch_folder(
                     w_pt = side_im.width * 72.0 / float(dpi_val)
                     h_pt = side_im.height * 72.0 / float(dpi_val)
                     page = new_doc.new_page(width=w_pt, height=h_pt)
-                    page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=img_bytes)
+                    page.insert_image(pymupdf.Rect(0, 0, w_pt, h_pt), stream=img_bytes)
                 new_doc.save(str(out_pdf))
                 new_doc.close()
                 created_count += 1
@@ -22850,7 +22847,7 @@ def _decode_uploaded_image_bytes(
     if is_pdf:
         doc = None
         try:
-            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
             if len(doc) <= page_index:
                 return None
             page = doc.load_page(page_index)
@@ -22858,7 +22855,7 @@ def _decode_uploaded_image_bytes(
             max_pt = max(float(page.rect.width), float(page.rect.height))
             if max_pt > 450.0:
                 dpi_val = min(dpi_val, 300)
-            mat = fitz.Matrix(dpi_val / 72.0, dpi_val / 72.0)
+            mat = pymupdf.Matrix(dpi_val / 72.0, dpi_val / 72.0)
             pix = page.get_pixmap(matrix=mat, alpha=False)
             return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         finally:

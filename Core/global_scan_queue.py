@@ -253,6 +253,7 @@ _USER_EDITABLE_MANIFEST_FIELDS: tuple[str, ...] = (
     "Stack_Seq",
     "Excluded_Identities",
     "Unknown_Card",
+    "Ignore_Multifeed",
 )
 
 
@@ -884,6 +885,7 @@ def serialize_scan_card_unit(unit: Any) -> dict[str, Any]:
         "numeric_index": getattr(unit, "numeric_index", None),
         "single_sided": bool(getattr(unit, "single_sided", False)),
         "has_explicit_fb_marker": bool(getattr(unit, "has_explicit_fb_marker", False)),
+        "multifeed_whitelisted": bool(getattr(unit, "multifeed_whitelisted", False)),
     }
 
 
@@ -912,6 +914,7 @@ def deserialize_scan_card_unit(data: dict[str, Any]):
         numeric_index=num_idx,
         single_sided=bool(d.get("single_sided", False)),
         has_explicit_fb_marker=bool(d.get("has_explicit_fb_marker", False)),
+        multifeed_whitelisted=bool(d.get("multifeed_whitelisted", False)),
     )
 
 
@@ -2930,6 +2933,7 @@ def claim_next_micro_slice(
                                 "stack_count": int(r["stack_count"] or 1),
                                 "excluded_identities": excl_list if isinstance(excl_list, list) else [],
                                 "allow_cardsight": bool(int(r["allow_cardsight"] or 0)) or b_allow_cs,
+                                "multifeed_whitelisted": bool(u_dict.get("multifeed_whitelisted", False)),
                             }
                         )
 
@@ -6148,6 +6152,20 @@ def run_queue_consumer_worker(
         if stopped_early:
             break
 
+    # Flush deferred neural & border caches once on worker exit (instead of every 32-card slice)
+    try:
+        from Core.neural_vision import flush_neural_embeddings_if_dirty
+
+        flush_neural_embeddings_if_dirty()
+    except Exception:
+        pass
+    try:
+        import Core.vision_grader as _vg_exit
+
+        _vg_exit._flush_border_sig_cache(force=True)
+    except Exception:
+        pass
+
     # Ensure CPU Stage-2 polish workers (`slot_polish_1..2`) are running for any remaining Stage-2 cards.
     # Dedicated `cli.py` Stage-2 subprocesses survive independently of `slot_id`; only in-process test
     # polish threads (`_STAGE2_POLISH_FN is not None`) need to be joined before this function returns.
@@ -7509,6 +7527,7 @@ def enqueue_committed_skus_for_stage3(
     batch_name: str = "Committed_Inventory",
     db_path: Optional[Path] = None,
     force: bool = False,
+    inv_rows: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """
     Post-Commit Stage-3 Pre-Grade Trigger:
@@ -7522,13 +7541,10 @@ def enqueue_committed_skus_for_stage3(
     req_set = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
     reviewed_root = Path(getattr(_db, "REVIEWED_CARDS_DIR", _cfg.get_live_set_library_root() / "_My_Collection"))
 
-    try:
-        inv_df = _db.load_inventory_df()
-    except Exception:
-        inv_df = None
-
-    if inv_df is not None and not inv_df.empty and "SKU" in inv_df.columns:
-        for _, row in inv_df.iterrows():
+    if isinstance(inv_rows, list) and inv_rows:
+        for row in inv_rows:
+            if not isinstance(row, dict):
+                continue
             sku_s = str(row.get("SKU") or "").strip()
             if not sku_s:
                 continue
@@ -7537,8 +7553,24 @@ def enqueue_committed_skus_for_stage3(
             if not _committed_row_needs_stage2_pregrade(row, reviewed_root):
                 continue
             target_skus.append(sku_s)
-    elif req_set:
-        target_skus = sorted(req_set)
+    else:
+        try:
+            inv_df = _db.load_inventory_df()
+        except Exception:
+            inv_df = None
+
+        if inv_df is not None and not inv_df.empty and "SKU" in inv_df.columns:
+            for _, row in inv_df.iterrows():
+                sku_s = str(row.get("SKU") or "").strip()
+                if not sku_s:
+                    continue
+                if req_set and sku_s not in req_set:
+                    continue
+                if not _committed_row_needs_stage2_pregrade(row, reviewed_root):
+                    continue
+                target_skus.append(sku_s)
+        elif req_set:
+            target_skus = sorted(req_set)
 
     enq_cnt = 0
     if target_skus:
@@ -8982,11 +9014,11 @@ def restore_quarantined_multifeeds(
     Returns `{ "ok": True, "restored_count": int, "target_batches": list[str] }`.
     """
     from Core.batch_processor import ScanCardUnit, detect_holder_type, _extract_trailing_int
-    from Core.multifeed_detector import add_files_to_multifeed_whitelist
+    from Core.multifeed_detector import add_files_to_multifeed_whitelist, add_multifeed_allowlist_entries
 
     req_ids = [str(x).strip() for x in (ids or []) if str(x or "").strip()]
     if not req_ids:
-        return {"ok": True, "restored_count": 0, "target_batches": []}
+        return {"ok": True, "succeeded": 0, "failed": 0, "errors": [], "restored_count": 0, "target_batches": [], "reserved_skus": []}
 
     eff_batches = Path(batches_dir) if batches_dir is not None else _resolve_live_batches_dir()
     eff_input = _resolve_live_input_dir(input_dir)
@@ -8998,6 +9030,8 @@ def restore_quarantined_multifeeds(
     restored_recs: list[dict[str, Any]] = []
     target_batches: list[str] = []
     reserved_skus: list[str] = []
+    errors_out: list[str] = []
+    failed_count = 0
 
     def _move_collision_safe(src_p: Path, dst_dir: Path) -> Path:
         dst_dir.mkdir(parents=True, exist_ok=True)
@@ -9017,6 +9051,8 @@ def restore_quarantined_multifeeds(
     for req_id in req_ids:
         rec = rec_by_id.get(req_id)
         if rec is None:
+            failed_count += 1
+            errors_out.append(f"Quarantined item '{req_id}' not found.")
             continue
         f_src: Optional[Path] = rec.get("front_path")
         b_src: Optional[Path] = rec.get("back_path")
@@ -9035,6 +9071,18 @@ def restore_quarantined_multifeeds(
                 moved_b = _move_collision_safe(b_src, dst_folder)
                 moved_names.append(moved_b.name)
             add_files_to_multifeed_whitelist(dst_folder, moved_names)
+            add_multifeed_allowlist_entries(
+                [
+                    {
+                        "batch_name": restored_batch_name,
+                        "front_path": moved_f,
+                        "back_path": moved_b if (b_src is not None and b_src != f_src and b_src.is_file()) else None,
+                        "source_key": moved_f.name,
+                    }
+                    for moved_b in ([moved_f] if False else [dst_folder / moved_names[1] if len(moved_names) > 1 else None])
+                ],
+                reason="user_restored_committed",
+            )
             restored_recs.append(rec)
             if restored_batch_name not in target_batches:
                 target_batches.append(restored_batch_name)
@@ -9095,13 +9143,63 @@ def restore_quarantined_multifeeds(
             scan_feed="flatbed" if h_type == "flatbed" else ("auto_pdf" if u_type == "pdf" else "fanfold_0deg"),
             numeric_index=_extract_trailing_int(moved_f.stem),
             single_sided=(moved_b is None and u_type != "pdf"),
+            multifeed_whitelisted=True,
         )
         unit_payload = serialize_scan_card_unit(unit_obj)
         unit_payload["multifeed_whitelisted"] = True
 
-        sku_int = _db.reserve_next_sku_int(1)
-        new_sku = f"{sku_int:07d}"
+        # Reuse existing preassigned_sku from the quarantined DB row when valid & unclaimed
+        # (never decrementing the global SKU counter if higher SKUs were already issued).
+        reused_sku = ""
+        db_item_id = rec.get("db_item_id")
+        if db_item_id is not None and eff_db.is_file():
+            try:
+                conn_sku_chk = _open_queue_db(eff_db, ensure_schema=False)
+                try:
+                    row_sku = conn_sku_chk.execute(
+                        "SELECT preassigned_sku FROM scan_card_items WHERE item_id = ?",
+                        (int(db_item_id),),
+                    ).fetchone()
+                    cand_sku = str(row_sku["preassigned_sku"] or "").strip() if row_sku is not None else ""
+                    if cand_sku:
+                        other_holder = conn_sku_chk.execute(
+                            "SELECT item_id FROM scan_card_items WHERE preassigned_sku = ? AND item_id != ? AND status != 'quarantined_multifeed' LIMIT 1",
+                            (cand_sku, int(db_item_id)),
+                        ).fetchone()
+                        if other_holder is None:
+                            reused_sku = cand_sku
+                finally:
+                    conn_sku_chk.close()
+            except Exception:
+                reused_sku = ""
+        if reused_sku and inventory_path is not None and Path(inventory_path).is_file():
+            try:
+                inv_df_chk = _db.load_inventory_df()
+                if not inv_df_chk.empty and "SKU" in inv_df_chk.columns:
+                    if reused_sku in set(inv_df_chk["SKU"].astype(str).str.strip().tolist()):
+                        reused_sku = ""
+            except Exception:
+                pass
+
+        if reused_sku:
+            new_sku = reused_sku
+        else:
+            sku_int = _db.reserve_next_sku_int(1)
+            new_sku = f"{sku_int:07d}"
         reserved_skus.append(new_sku)
+
+        add_multifeed_allowlist_entries(
+            [
+                {
+                    "batch_name": orig_batch,
+                    "front_path": moved_f,
+                    "back_path": moved_b,
+                    "source_key": moved_f.name,
+                    "sku": new_sku,
+                }
+            ],
+            reason="user_restored",
+        )
 
         init_queue_db(eff_db)
         conn_q = _open_queue_db(eff_db, ensure_schema=True)
@@ -9208,7 +9306,10 @@ def restore_quarantined_multifeeds(
                 pass
 
     return {
-        "ok": True,
+        "ok": failed_count == 0,
+        "succeeded": len(restored_recs),
+        "failed": failed_count,
+        "errors": errors_out,
         "restored_count": len(restored_recs),
         "target_batches": target_batches,
         "reserved_skus": reserved_skus,
@@ -9229,7 +9330,7 @@ def delete_quarantined_multifeeds(
     """
     req_ids = [str(x).strip() for x in (ids or []) if str(x or "").strip()]
     if not req_ids:
-        return {"ok": True, "deleted_count": 0}
+        return {"ok": True, "succeeded": 0, "failed": 0, "errors": [], "deleted_count": 0}
 
     eff_batches = Path(batches_dir) if batches_dir is not None else _resolve_live_batches_dir()
     eff_archive = _resolve_live_archive_dir(archive_dir)
@@ -9239,9 +9340,13 @@ def delete_quarantined_multifeeds(
     rec_by_id = {r["id"]: r for r in all_recs}
 
     deleted_recs: list[dict[str, Any]] = []
+    errors_out: list[str] = []
+    failed_count = 0
     for req_id in req_ids:
         rec = rec_by_id.get(req_id)
         if rec is None:
+            failed_count += 1
+            errors_out.append(f"Quarantined item '{req_id}' not found.")
             continue
         paths_to_remove = [p for p in (rec.get("front_path"), rec.get("back_path")) if p is not None and Path(p).is_file()]
         seen_p: set[str] = set()
@@ -9287,7 +9392,10 @@ def delete_quarantined_multifeeds(
         )
 
     return {
-        "ok": True,
+        "ok": failed_count == 0,
+        "succeeded": len(deleted_recs),
+        "failed": failed_count,
+        "errors": errors_out,
         "deleted_count": len(deleted_recs),
     }
 

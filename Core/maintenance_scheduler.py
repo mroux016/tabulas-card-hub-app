@@ -101,9 +101,16 @@ _TASK_ICONS: dict[str, str] = {
 # ==============================================================================
 _BG_TASKS_LOCK = threading.Lock()
 _BG_TASKS: dict[str, dict[str, Any]] = {}
+_BG_TASKS_REV: int = 0
 _BG_TASK_MAX_LOGS = 200
 _BG_TASK_MAX_FINISHED = 100
 _BG_TASK_RETENTION_SECONDS = 3600.0
+
+
+def get_background_tasks_revision() -> int:
+    """Returns the monotonic revision counter for the background task registry."""
+    with _BG_TASKS_LOCK:
+        return int(_BG_TASKS_REV)
 
 
 def _format_bg_log_line(line: str) -> str:
@@ -185,8 +192,10 @@ def register_background_task(
         "logs": init_logs,
     }
     with _BG_TASKS_LOCK:
+        global _BG_TASKS_REV
         _prune_finished_bg_tasks_locked(now_ep)
         _BG_TASKS[run_id] = rec
+        _BG_TASKS_REV += 1
     return run_id
 
 
@@ -200,6 +209,7 @@ def update_background_task(run_id: str, **updates: Any) -> None:
     log_line = updates.pop("log_line", None)
     now_ep = time.time()
     with _BG_TASKS_LOCK:
+        global _BG_TASKS_REV
         rec = _BG_TASKS.get(run_id)
         if rec is None:
             return
@@ -228,6 +238,7 @@ def update_background_task(run_id: str, **updates: Any) -> None:
         if rec.get("status") == "RUNNING":
             rec["elapsed_seconds"] = max(0, int(now_ep - float(rec.get("start_epoch") or now_ep)))
         rec["updated_at"] = datetime.now().isoformat()
+        _BG_TASKS_REV += 1
 
 
 def finish_background_task(
@@ -244,6 +255,7 @@ def finish_background_task(
         norm_status = "COMPLETED"
     now_ep = time.time()
     with _BG_TASKS_LOCK:
+        global _BG_TASKS_REV
         rec = _BG_TASKS.get(run_id)
         if rec is None:
             return
@@ -271,6 +283,7 @@ def finish_background_task(
             if len(logs) > _BG_TASK_MAX_LOGS:
                 del logs[: len(logs) - _BG_TASK_MAX_LOGS]
         _prune_finished_bg_tasks_locked(now_ep)
+        _BG_TASKS_REV += 1
 
 
 def get_active_background_tasks(include_recent_seconds: float = 0.0) -> list[dict[str, Any]]:
@@ -307,7 +320,9 @@ def get_active_background_tasks(include_recent_seconds: float = 0.0) -> list[dic
 def clear_background_task_registry() -> None:
     """Clears the in-memory background task registry (intended for test isolation)."""
     with _BG_TASKS_LOCK:
+        global _BG_TASKS_REV
         _BG_TASKS.clear()
+        _BG_TASKS_REV += 1
 
 
 def _default_task_entry(task_id: str) -> dict[str, Any]:

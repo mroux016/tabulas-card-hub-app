@@ -778,22 +778,49 @@ _STARTUP_SWEEP_STARTED = threading.Event()
 def run_startup_sweep() -> dict[str, Any]:
     """Cleans orphaned temp files, refreshes network probes once, primes the full-health cache."""
     out: dict[str, Any] = {"cleaned": {}, "overall": None}
+    bg_rid = ""
     try:
-        res = clean_stale_temp_files()
-        out["cleaned"] = res
-        if res.get("removed"):
-            _log_master("HEALTH_FIX", f"stale_temp_files: startup sweep removed {len(res['removed'])} file(s)",
-                        extra={"check_id": "stale_temp_files", "action": "clean_stale_temp", "result": res})
+        from Core.maintenance_scheduler import register_background_task, finish_background_task
+
+        bg_rid = register_background_task(
+            task_id="startup_health_sweep",
+            job_type="health_sweep",
+            title="Startup Health Sweep",
+            icon="🩺",
+            trigger="background",
+            detail="Running startup temp cleanup & health checks...",
+        )
     except Exception:
-        pass
-    for cid in BACKGROUND_CHECK_IDS:
-        with _LOCK:
-            _BG_INFLIGHT.add(cid)
-        _refresh_background_check(cid)
+        bg_rid = ""
     try:
-        out["overall"] = run_full_health(force=True).get("overall")
-    except Exception:
-        pass
+        try:
+            res = clean_stale_temp_files()
+            out["cleaned"] = res
+            if res.get("removed"):
+                _log_master("HEALTH_FIX", f"stale_temp_files: startup sweep removed {len(res['removed'])} file(s)",
+                            extra={"check_id": "stale_temp_files", "action": "clean_stale_temp", "result": res})
+        except Exception:
+            pass
+        for cid in BACKGROUND_CHECK_IDS:
+            with _LOCK:
+                _BG_INFLIGHT.add(cid)
+            _refresh_background_check(cid)
+        try:
+            out["overall"] = run_full_health(force=True).get("overall")
+        except Exception:
+            pass
+        if bg_rid:
+            try:
+                finish_background_task(bg_rid, status="COMPLETED", detail=f"Startup health sweep finished (overall={out.get('overall')})")
+            except Exception:
+                pass
+    except Exception as exc:
+        if bg_rid:
+            try:
+                finish_background_task(bg_rid, status="FAILED", error_msg=str(exc))
+            except Exception:
+                pass
+        raise
     return out
 
 
@@ -830,6 +857,8 @@ def _tracker():
 
 
 def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
+    import sys as _sys
+    import json as _json
     from Core.job_checkpoints import build_queued_job, build_unified_job, sort_live_jobs
 
     if cli_mod is None:
@@ -859,9 +888,139 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
         for q in st.get("queued_jobs") or []:
             if isinstance(q, dict):
                 jobs.append(build_queued_job(q, lane=lane))
+
+    # Merge registered background tasks (_BG_TASKS)
+    seen_job_ids: set[str] = {str(j.get("job_id") or "") for j in jobs}
+    try:
+        from Core.maintenance_scheduler import get_active_background_tasks
+
+        for bg in get_active_background_tasks(include_recent_seconds=60.0) or []:
+            if not isinstance(bg, dict):
+                continue
+            rid = str(bg.get("run_id") or bg.get("task_id") or "")
+            if not rid or rid in seen_job_ids:
+                continue
+            seen_job_ids.add(rid)
+            st_raw = str(bg.get("status") or "RUNNING").strip().upper()
+            st_norm = {
+                "RUNNING": "running",
+                "COMPLETED": "completed",
+                "FAILED": "failed",
+                "DEFERRED": "completed",
+            }.get(st_raw, st_raw.lower())
+            cur_v = int(bg.get("current") or 0)
+            tot_v = max(1, int(bg.get("total") or 1))
+            pct_v = float(bg.get("percent") or (100.0 if st_norm == "completed" else 0.0))
+            logs_list = [str(x) for x in (bg.get("logs") or [])[-50:]]
+            jobs.append({
+                "job_id": rid,
+                "lane": rid,
+                "job_type": str(bg.get("job_type") or bg.get("task_id") or "background"),
+                "title": str(bg.get("title") or bg.get("process_name") or rid),
+                "icon": str(bg.get("job_icon") or "🛠️"),
+                "status": st_norm,
+                "stage": str(bg.get("detail") or ""),
+                "completed": cur_v,
+                "total": tot_v,
+                "percent": round(pct_v, 1),
+                "elapsed_seconds": int(bg.get("elapsed_seconds") or 0),
+                "updated_at": str(bg.get("updated_at") or ""),
+                "is_background": True,
+                "source": "background",
+                "recent_logs": logs_list,
+            })
+    except Exception:
+        pass
+
+    # Merge inline active tasks from launch_tabulas_hub / __main__
+    try:
+        hub_mod = None
+        for m_name in ("launch_tabulas_hub", "__main__"):
+            m_cand = _sys.modules.get(m_name)
+            if m_cand is not None and hasattr(m_cand, "_get_active_inline_tasks"):
+                hub_mod = m_cand
+                break
+        if hub_mod is not None:
+            for it in hub_mod._get_active_inline_tasks() or []:
+                if not isinstance(it, dict):
+                    continue
+                tid = str(it.get("task_id") or "")
+                if not tid or tid in seen_job_ids:
+                    continue
+                seen_job_ids.add(tid)
+                st_raw = str(it.get("status") or "RUNNING").strip().upper()
+                st_norm = "running" if st_raw == "RUNNING" else ("failed" if st_raw == "FAILED" else "completed")
+                cur_v = int(it.get("current") or 0)
+                tot_v = max(1, int(it.get("total") or 1))
+                pct_v = float(it.get("percent") or 0.0)
+                jobs.append({
+                    "job_id": tid,
+                    "lane": tid,
+                    "job_type": str(it.get("job_type") or "inline_task"),
+                    "title": str(it.get("title") or tid),
+                    "icon": str(it.get("icon") or "⚙️"),
+                    "status": st_norm,
+                    "stage": str(it.get("current_item") or it.get("detail") or ""),
+                    "completed": cur_v,
+                    "total": tot_v,
+                    "percent": round(pct_v, 1),
+                    "elapsed_seconds": int(it.get("elapsed_seconds") or 0),
+                    "updated_at": str(it.get("updated_at") or ""),
+                    "is_background": True,
+                    "source": "inline",
+                    "recent_logs": [str(x) for x in (it.get("logs") or [])[-50:]],
+                })
+    except Exception:
+        pass
+
+    # Merge active Commit Phase-2 manifests (including deferred Sales Strategy recalculation)
+    try:
+        import Core.config as _cfg
+
+        sys_dir = Path(_cfg.get_live_base_dir()) / "Cache" / "System"
+        if sys_dir.is_dir():
+            for mp in sorted(sys_dir.glob("commit_phase2_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
+                try:
+                    m_data = _json.loads(mp.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    continue
+                if not isinstance(m_data, dict):
+                    continue
+                m_st = str(m_data.get("status") or "").strip().lower()
+                if m_st not in ("pending", "running"):
+                    continue
+                jid = mp.stem
+                if jid in seen_job_ids:
+                    continue
+                seen_job_ids.add(jid)
+                batches_cnt = len(m_data.get("batches") or [])
+                stage_s = str(m_data.get("stage") or ("Archiving committed batches" if m_st == "running" else "Queued Phase-2 commit"))
+                jobs.append({
+                    "job_id": jid,
+                    "lane": jid,
+                    "job_type": "commit_phase2",
+                    "title": f"Commit Phase 2 ({batches_cnt} batch{'es' if batches_cnt != 1 else ''})",
+                    "icon": "📦",
+                    "status": "running" if m_st == "running" else "queued",
+                    "stage": stage_s,
+                    "completed": 1 if m_st == "running" else 0,
+                    "total": 2,
+                    "percent": 50.0 if m_st == "running" else 0.0,
+                    "elapsed_seconds": max(0, int(time.time() - mp.stat().st_mtime)),
+                    "updated_at": str(m_data.get("created_at") or ""),
+                    "is_background": True,
+                    "source": "phase2_commit",
+                    "recent_logs": [stage_s],
+                })
+    except Exception:
+        pass
+
     ordered = sort_live_jobs(jobs, max_terminal=10)
     active_id = next((j["job_id"] for j in ordered if j.get("status") == "running"), None)
-    rev_src = "|".join(f"{j['job_id']}:{j['status']}:{j['completed']}:{j['total']}:{j.get('updated_at')}" for j in ordered)
+    rev_src = "|".join(
+        f"{j['job_id']}:{j['status']}:{j['completed']}:{j['total']}:{j.get('stage')}:{len(j.get('recent_logs') or [])}:{j.get('updated_at')}"
+        for j in ordered
+    )
     return {
         "ok": True,
         "revision": hashlib.sha1(rev_src.encode("utf-8")).hexdigest()[:16],
@@ -1012,7 +1171,34 @@ def market_active_supply_refresh(payload: dict) -> tuple[int, dict[str, Any]]:
                 kwargs[k] = caster(pl[k])
             except Exception:
                 return 400, {"ok": False, "error": "invalid_parameter", "message": f"{k} must be numeric"}
-    res = fn(**kwargs) or {}
+    bg_rid = ""
+    try:
+        from Core.maintenance_scheduler import register_background_task, finish_background_task
+
+        bg_rid = register_background_task(
+            task_id="market_active_supply_refresh",
+            job_type="market_active_supply",
+            title="Refresh Active Market Supply",
+            icon="📈",
+            trigger="manual",
+            detail="Refreshing active market supply & pricing...",
+        )
+    except Exception:
+        bg_rid = ""
+    try:
+        res = fn(**kwargs) or {}
+        if bg_rid:
+            try:
+                finish_background_task(bg_rid, status="COMPLETED", detail="Active market supply refreshed")
+            except Exception:
+                pass
+    except Exception as exc:
+        if bg_rid:
+            try:
+                finish_background_task(bg_rid, status="FAILED", error_msg=str(exc))
+            except Exception:
+                pass
+        raise
     body = dict(res) if isinstance(res, dict) else {"result": res}
     body["ok"] = bool(body.get("ok", True))
     return 200, body

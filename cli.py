@@ -1369,13 +1369,50 @@ def _default_idle_state(lane: str) -> dict:
     }
 
 
+_ACTIVE_LOG_MAX_BYTES = 5 * 1024 * 1024
+_ACTIVE_LOG_KEEP_BYTES = 1 * 1024 * 1024
+_JOB_STATE_THREAD_LOCK = threading.Lock()
+
+
+def _rotate_log_if_oversized(lf: Path, max_bytes: int = _ACTIVE_LOG_MAX_BYTES, keep_bytes: int = _ACTIVE_LOG_KEEP_BYTES) -> None:
+    """Windows-safe size rotation/truncation for active_job_terminal.log (never raises PermissionError)."""
+    try:
+        if not lf.is_file() or lf.stat().st_size <= max_bytes:
+            return
+    except OSError:
+        return
+    prev_p = lf.with_suffix(lf.suffix + ".prev")
+    try:
+        os.replace(str(lf), str(prev_p))
+        return
+    except OSError:
+        pass
+    try:
+        with open(lf, "r+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            sz = fh.tell()
+            if sz > max_bytes:
+                fh.seek(max(0, sz - keep_bytes))
+                tail = fh.read()
+                nl = tail.find(b"\n")
+                if nl >= 0:
+                    tail = tail[nl + 1:]
+                fh.seek(0)
+                fh.write(tail)
+                fh.truncate()
+    except OSError:
+        pass
+
+
 def append_job_log(msg: str, lane: str = "slot_1", run_log_file: Optional[Path] = None):
     ensure_directories()
     clean = str(msg).rstrip("\r\n")
     if not clean:
         return
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {clean}\n"
-    targets = [get_lane_log_file(lane), _resolve_live_active_job_log_file()]
+    active_log_f = _resolve_live_active_job_log_file()
+    _rotate_log_if_oversized(active_log_f)
+    targets = [get_lane_log_file(lane), active_log_f]
     if run_log_file is not None:
         targets.append(Path(run_log_file))
     for lf in targets:
@@ -2921,7 +2958,13 @@ def get_active_job_state(lane: Optional[str] = None) -> dict:
     return state
 
 
-def write_job_state(
+def write_job_state(*args, **kwargs):
+    """Thread-safe atomic job state writer preventing heartbeat races."""
+    with _JOB_STATE_THREAD_LOCK:
+        return _write_job_state_unlocked(*args, **kwargs)
+
+
+def _write_job_state_unlocked(
     status: str,
     job_type: str,
     title: str,
@@ -4429,7 +4472,9 @@ def run_background_job_from_file(payload_path: Path):
         sf_hb = get_lane_state_file(target_lane)
         while not _hb_stop.wait(5.0):
             try:
-                if sf_hb.exists():
+                with _JOB_STATE_THREAD_LOCK:
+                    if not sf_hb.exists():
+                        continue
                     st_now = json.loads(sf_hb.read_text(encoding="utf-8-sig"))
                     if st_now.get("status") in ("RUNNING", "PAUSED") and int(st_now.get("pid", 0)) in (my_pid, 0):
                         now_h = time.time()
@@ -4454,7 +4499,6 @@ def run_background_job_from_file(payload_path: Path):
                         tot_p_h = max(0.0, float(st_now.get("total_paused_seconds") or 0.0))
                         st_now["total_paused_seconds"] = round(tot_p_h, 3)
                         if st_now.get("status") == "PAUSED":
-                            # Never overwrite paused_at_epoch once set; keep active elapsed completely frozen
                             p_ep_h = st_now.get("paused_at_epoch")
                             if p_ep_h is None or float(p_ep_h or 0.0) <= 0.0:
                                 p_ep_h = float(st_now.get("updated_epoch") or now_h)
@@ -4501,7 +4545,6 @@ def run_background_job_from_file(payload_path: Path):
                             meta_cf_needed = bool(hb_meta.get("cloudflare_captcha_needed", False))
                             if st_now.get("status") == "PAUSED":
                                 if st_now.get("cloudflare_captcha_needed"):
-                                    # Preserve existing incident timestamp/ID while paused
                                     if not float(st_now.get("cloudflare_captcha_ts") or 0.0) and hb_meta.get("cloudflare_captcha_ts"):
                                         st_now["cloudflare_captcha_ts"] = float(hb_meta.get("cloudflare_captcha_ts") or 0.0)
                                     if not str(st_now.get("cloudflare_alert_id") or "").strip() and hb_meta.get("cloudflare_alert_id"):

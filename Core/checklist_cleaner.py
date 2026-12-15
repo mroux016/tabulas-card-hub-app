@@ -318,9 +318,13 @@ def _resolve_rules_path(
     return _resolve_live_data_dir(checklist_path) / "checklist_cleanup_rules.json"
 
 
+_SCAN_ISSUES_LOCK = threading.Lock()
+_SCAN_ISSUES_CACHE: dict[str, Any] = {"key": None, "result": None}
+
+
 def _normalize_rules_dict(raw: Any) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
-    auto_clean = src.get("auto_clean_on_rebuild", True)
+    auto_clean = src.get("auto_clean_on_rebuild", False)
     if isinstance(auto_clean, str):
         auto_clean_bool = auto_clean.strip().lower() not in ("0", "false", "no", "off")
     else:
@@ -789,6 +793,29 @@ def scan_checklist_issues(
     quar_p = _resolve_quarantine_path(quarantine_path, chk_p)
     rules_p = _resolve_rules_path(rules_path, chk_p)
     rules = load_checklist_cleanup_rules(rules_p)
+    eff_limit = max(1, int(sample_limit or 25))
+
+    cache_key = None
+    if df is None:
+        try:
+            chk_st = chk_p.stat() if chk_p.is_file() else None
+            rul_st = rules_p.stat() if rules_p.is_file() else None
+            q_st = quar_p.stat() if quar_p.is_file() else None
+            cache_key = (
+                str(chk_p),
+                int(chk_st.st_mtime_ns) if chk_st else -1,
+                int(chk_st.st_size) if chk_st else -1,
+                int(rul_st.st_mtime_ns) if rul_st else -1,
+                int(q_st.st_mtime_ns) if q_st else -1,
+                eff_limit,
+            )
+        except OSError:
+            cache_key = None
+
+    if cache_key is not None:
+        with _SCAN_ISSUES_LOCK:
+            if _SCAN_ISSUES_CACHE.get("key") == cache_key and isinstance(_SCAN_ISSUES_CACHE.get("result"), dict):
+                return dict(_SCAN_ISSUES_CACHE["result"])
 
     if df is not None:
         work_df = df.fillna("").astype(str).copy()
@@ -802,7 +829,6 @@ def scan_checklist_issues(
     eval_hits = _evaluate_checklist_dataframe(work_df)
     quar_df = _read_quarantine_df(quar_p)
 
-    eff_limit = max(1, int(sample_limit or 25))
     categories_out: dict[str, dict[str, Any]] = {}
     actionable_positions: set[int] = set()
 
@@ -843,7 +869,7 @@ def scan_checklist_issues(
             "samples": samples,
         }
 
-    return {
+    res_out = {
         "ok": True,
         "success": True,
         "checklist_path": str(chk_p),
@@ -854,6 +880,11 @@ def scan_checklist_issues(
         "quarantine_count": int(len(quar_df)),
         "quarantine_path": str(quar_p),
     }
+    if cache_key is not None:
+        with _SCAN_ISSUES_LOCK:
+            _SCAN_ISSUES_CACHE["key"] = cache_key
+            _SCAN_ISSUES_CACHE["result"] = res_out
+    return res_out
 
 
 def _append_rows_to_quarantine(
@@ -1237,7 +1268,7 @@ def apply_auto_clean_to_dataframe(
         }
 
     rules = load_checklist_cleanup_rules(rules_path)
-    if not bool(rules.get("auto_clean_on_rebuild", True)):
+    if not bool(rules.get("auto_clean_on_rebuild", False)):
         return df, {
             "auto_clean_applied": False,
             "before_rows": int(len(df)),

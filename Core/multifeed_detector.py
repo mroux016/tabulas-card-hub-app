@@ -24,6 +24,7 @@ cards (~1.38-1.43), 3x4 toploaders (~1.30-1.35), or A&G / Tobacco minis (~1.75-1
 """
 
 from datetime import datetime
+import hashlib
 import io
 import json
 import os
@@ -32,6 +33,7 @@ import re
 import shutil
 import stat
 import struct
+import threading
 import time
 from typing import Any, Optional, Sequence
 import uuid
@@ -72,6 +74,15 @@ _COPYRIGHT_LEGAL_RE = re.compile(
 _STAT_HEADER_TEXT_RE = re.compile(
     r"(?:maj\.?\s*lea\.?\s*totals|major\s+league\s+(?:batting|pitching|totals|record)|"
     r"complete\s+major\s+league|career\s+totals)",
+    re.IGNORECASE,
+)
+_STAT_TABLE_TITLE_RE = re.compile(
+    r"(?:major\s+league\s+(?:batting|pitching|fielding)?\s*(?:record|statistics|stats)|"
+    r"complete\s+major\s+league\s+(?:batting|pitching|record))",
+    re.IGNORECASE,
+)
+_STAT_TOTALS_ROW_RE = re.compile(
+    r"(?:maj\.?\s*lea\.?\s*totals|major\s+league\s+totals|career\s+(?:mlb\s+)?totals)",
     re.IGNORECASE,
 )
 _CARD_BANNER_LINE_RE = re.compile(
@@ -983,8 +994,33 @@ def _detect_duplicate_back_signals(
         if copyright_blocks >= 2:
             txt_markers.append("duplicate_copyright_block")
 
-        stat_hdr_lines = sum(1 for ln in dedup_lines if _STAT_HEADER_TEXT_RE.search(ln))
-        if stat_hdr_lines >= 2:
+        # Count separated stat table titles vs totals rows independently so a single card's
+        # top header ("MAJOR LEAGUE BATTING RECORD") + bottom totals ("MAJ. LEA. TOTALS")
+        # or a Minor+Major / Regular+Postseason two-block back never triggers a false positive.
+        title_line_idxs = [idx for idx, ln in enumerate(dedup_lines) if _STAT_TABLE_TITLE_RE.search(ln)]
+        totals_line_idxs = [idx for idx, ln in enumerate(dedup_lines) if _STAT_TOTALS_ROW_RE.search(ln)]
+
+        def _count_separated(idxs: list[int], min_gap: int = 2) -> int:
+            cnt = 0
+            prev_i = -99
+            for cur_i in idxs:
+                if cur_i - prev_i >= min_gap:
+                    cnt += 1
+                prev_i = cur_i
+            return cnt
+
+        boundary_idxs = [
+            idx
+            for idx, ln in enumerate(dedup_lines)
+            if _CMP_CODE_RE.search(ln) or _COPYRIGHT_LEGAL_RE.search(ln) or _CARD_BANNER_LINE_RE.search(ln)
+        ]
+        cross_boundary_stat = any(
+            min(t_i, s_i) < b_i < max(t_i, s_i)
+            for t_i in title_line_idxs
+            for s_i in totals_line_idxs
+            for b_i in boundary_idxs
+        )
+        if _count_separated(title_line_idxs) >= 2 or _count_separated(totals_line_idxs) >= 2 or cross_boundary_stat:
             txt_markers.append("duplicate_stat_table_headers")
         if len(_CARD_BANNER_LINE_RE.findall(clean_txt)) >= 2:
             txt_markers.append("duplicate_nameplate_banners")
@@ -1164,6 +1200,238 @@ def _detect_duplicate_back_signals(
     return txt_markers, cv_markers
 
 
+_ALLOWLIST_LOCK = threading.Lock()
+_ALLOWLIST_CACHE: dict[str, Any] = {"path": "", "mtime_ns": -1, "size": -1, "keys": set()}
+
+
+def _compute_fast_image_hash(path_obj: Any) -> str:
+    """Computes a fast `<1ms` SHA-1 fingerprint over file size + first 64KB + last 16KB."""
+    if not isinstance(path_obj, (str, Path)):
+        return ""
+    try:
+        p = Path(path_obj)
+        if not p.is_file():
+            return ""
+        st = p.stat()
+        h = hashlib.sha1()
+        h.update(str(st.st_size).encode("ascii"))
+        with open(p, "rb") as fh:
+            h.update(fh.read(65536))
+            if st.st_size > 65536:
+                fh.seek(max(0, st.st_size - 16384))
+                h.update(fh.read(16384))
+        return h.hexdigest()[:20]
+    except Exception:
+        return ""
+
+
+def _allowlist_keys_for_entry(
+    *,
+    batch_name: str = "",
+    front_file: str = "",
+    back_file: str = "",
+    source_key: str = "",
+    sku: str = "",
+    front_hash: str = "",
+    back_hash: str = "",
+) -> set[str]:
+    keys: set[str] = set()
+    bn = str(batch_name or "").strip().lower()
+    if bn.endswith("_restored"):
+        bn_base = bn[: -len("_restored")]
+    else:
+        bn_base = bn
+    for fn in (front_file, back_file, source_key):
+        s_fn = Path(str(fn or "")).name.strip().lower()
+        if not s_fn:
+            continue
+        keys.add(f"file:{s_fn}")
+        stem = Path(s_fn).stem.lower()
+        if stem:
+            keys.add(f"stem:{stem}")
+        if bn:
+            keys.add(f"bf:{bn}::{s_fn}")
+            keys.add(f"bs:{bn}::{stem}")
+        if bn_base and bn_base != bn:
+            keys.add(f"bf:{bn_base}::{s_fn}")
+            keys.add(f"bs:{bn_base}::{stem}")
+    sk = str(sku or "").strip().lower()
+    if sk:
+        keys.add(f"sku:{sk}")
+    for hv in (front_hash, back_hash):
+        hs = str(hv or "").strip().lower()
+        if hs:
+            keys.add(f"hash:{hs}")
+    return keys
+
+
+def _load_multifeed_allowlist_keys() -> set[str]:
+    try:
+        al_path = _cfg.get_live_multifeed_allowlist_path()
+    except Exception:
+        return set()
+    try:
+        st = al_path.stat()
+        mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        with _ALLOWLIST_LOCK:
+            _ALLOWLIST_CACHE.update({"path": str(al_path), "mtime_ns": -1, "size": -1, "keys": set()})
+        return set()
+
+    with _ALLOWLIST_LOCK:
+        if (
+            _ALLOWLIST_CACHE["path"] == str(al_path)
+            and _ALLOWLIST_CACHE["mtime_ns"] == mtime_ns
+            and _ALLOWLIST_CACHE["size"] == size
+        ):
+            return set(_ALLOWLIST_CACHE["keys"])
+
+    keys: set[str] = set()
+    try:
+        raw = json.loads(al_path.read_text(encoding="utf-8-sig"))
+        entries = raw.get("entries") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        for ent in entries or []:
+            if not isinstance(ent, dict):
+                continue
+            keys.update(
+                _allowlist_keys_for_entry(
+                    batch_name=str(ent.get("batch_name") or ""),
+                    front_file=str(ent.get("front_file") or ""),
+                    back_file=str(ent.get("back_file") or ""),
+                    source_key=str(ent.get("source_key") or ""),
+                    sku=str(ent.get("sku") or ""),
+                    front_hash=str(ent.get("front_hash") or ""),
+                    back_hash=str(ent.get("back_hash") or ""),
+                )
+            )
+    except Exception:
+        keys = set()
+
+    with _ALLOWLIST_LOCK:
+        _ALLOWLIST_CACHE.update({"path": str(al_path), "mtime_ns": mtime_ns, "size": size, "keys": keys})
+    return set(keys)
+
+
+def add_multifeed_allowlist_entries(
+    entries: Sequence[dict[str, Any]],
+    *,
+    reason: str = "user_restored",
+) -> int:
+    """Persists restored/ignored multifeed entries into `<CARDS_BASE_DIR>/Cache/Inventory/multifeed_ignore_allowlist.json`."""
+    if not entries:
+        return 0
+    try:
+        al_path = _cfg.get_live_multifeed_allowlist_path()
+    except Exception:
+        return 0
+    al_path.parent.mkdir(parents=True, exist_ok=True)
+    added = 0
+    with _ALLOWLIST_LOCK:
+        existing_entries: list[dict[str, Any]] = []
+        if al_path.is_file():
+            try:
+                raw = json.loads(al_path.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
+                    existing_entries = [e for e in raw["entries"] if isinstance(e, dict)]
+                elif isinstance(raw, list):
+                    existing_entries = [e for e in raw if isinstance(e, dict)]
+            except Exception:
+                existing_entries = []
+
+        seen_sigs = {
+            (
+                str(e.get("batch_name") or "").strip().lower(),
+                Path(str(e.get("front_file") or "")).name.lower(),
+                Path(str(e.get("back_file") or "")).name.lower(),
+                str(e.get("sku") or "").strip().lower(),
+            )
+            for e in existing_entries
+        }
+        now_s = datetime.now().isoformat(timespec="seconds")
+        for ent in entries:
+            if not isinstance(ent, dict):
+                continue
+            bn = str(ent.get("batch_name") or "").strip()
+            f_raw = ent.get("front_path") or ent.get("front_file") or ""
+            b_raw = ent.get("back_path") or ent.get("back_file") or ""
+            f_name = Path(str(f_raw)).name.strip() if str(f_raw or "").strip() else ""
+            b_name = Path(str(b_raw)).name.strip() if str(b_raw or "").strip() else ""
+            sk = str(ent.get("sku") or "").strip()
+            s_key = str(ent.get("source_key") or f_name).strip()
+            if not (f_name or b_name or s_key or sk):
+                continue
+            f_hash = str(ent.get("front_hash") or "").strip() or _compute_fast_image_hash(f_raw)
+            b_hash = str(ent.get("back_hash") or "").strip() or _compute_fast_image_hash(b_raw)
+            sig = (bn.lower(), f_name.lower(), b_name.lower(), sk.lower())
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            existing_entries.append(
+                {
+                    "batch_name": bn,
+                    "front_file": f_name,
+                    "back_file": b_name,
+                    "source_key": s_key,
+                    "sku": sk,
+                    "front_hash": f_hash,
+                    "back_hash": b_hash,
+                    "reason": str(ent.get("reason") or reason),
+                    "added_at": now_s,
+                }
+            )
+            added += 1
+
+        if added > 0:
+            payload = {"schema_version": 1, "entries": existing_entries}
+            tmp_p = al_path.with_suffix(".json.tmp")
+            tmp_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(str(tmp_p), str(al_path))
+            _ALLOWLIST_CACHE["mtime_ns"] = -1
+    return added
+
+
+def is_multifeed_allowlisted(
+    *,
+    batch_name: str = "",
+    front_path: Any = None,
+    back_path: Any = None,
+    source_key: str = "",
+    sku: str = "",
+) -> bool:
+    """Returns True if the card pair matches the global `multifeed_ignore_allowlist.json` or `.multifeed_whitelist.json`."""
+    if _is_whitelisted_restored_pair(front_path, back_path):
+        return True
+    keys = _load_multifeed_allowlist_keys()
+    if not keys:
+        return False
+    f_str = str(front_path) if isinstance(front_path, (str, Path)) else ""
+    b_str = str(back_path) if isinstance(back_path, (str, Path)) else ""
+    f_hash = _compute_fast_image_hash(front_path)
+    b_hash = _compute_fast_image_hash(back_path)
+    cand_keys = _allowlist_keys_for_entry(
+        batch_name=batch_name,
+        front_file=f_str,
+        back_file=b_str,
+        source_key=source_key,
+        sku=sku,
+        front_hash=f_hash,
+        back_hash=b_hash,
+    )
+    if batch_name:
+        bn = str(batch_name).strip().lower()
+        bn_base = bn[: -len("_restored")] if bn.endswith("_restored") else bn
+        scoped = {k for k in cand_keys if k.startswith(("bf:", "bs:", "sku:", "hash:"))}
+        if scoped & keys:
+            return True
+        # Also allow matching bare filename/stem when no batch was recorded on older entries
+        if (cand_keys & keys) and any(k.startswith(("file:", "stem:")) for k in (cand_keys & keys)):
+            return True
+        if bn_base != bn and ({f"bf:{bn_base}::{Path(f_str).name.lower()}"} & keys):
+            return True
+        return False
+    return bool(cand_keys & keys)
+
+
 def _is_whitelisted_restored_pair(front_obj: Any, back_obj: Any = None) -> bool:
     """Returns True if either file resides in a folder whose `.multifeed_whitelist.json` includes it."""
     for p_obj in (front_obj, back_obj):
@@ -1211,13 +1479,26 @@ def detect_multifeed_pair(
     *,
     back_ocr_text: Optional[str] = None,
     back_text: Optional[str] = None,
+    source_paths: Optional[Sequence[Any]] = None,
+    source_key: str = "",
+    batch_name: str = "",
+    sku: str = "",
+    ignore_multifeed: bool = False,
 ) -> dict[str, Any]:
     """
     Fast (`<2.5ms` CPU from hi-res JPEGs on disk) multi-signal pre-SKU multifeed detector.
     """
     t0 = time.perf_counter()
 
-    if _is_whitelisted_restored_pair(front_bgr, back_bgr):
+    sp_f = source_paths[0] if (source_paths and len(source_paths) > 0) else front_bgr
+    sp_b = source_paths[1] if (source_paths and len(source_paths) > 1) else back_bgr
+    if ignore_multifeed or is_multifeed_allowlisted(
+        batch_name=batch_name,
+        front_path=sp_f,
+        back_path=sp_b,
+        source_key=source_key,
+        sku=sku,
+    ):
         return {
             "is_multifeed": False,
             "confidence": 0.0,
@@ -1578,6 +1859,16 @@ def detect_multifeed_pair(
         if m_k not in dup_markers:
             dup_markers.append(m_k)
 
+    # Suppress `duplicate_stat_table_headers` when it is the ONLY marker and physical
+    # card geometry + interior seam detection show a clean single card.
+    if (
+        dup_markers == ["duplicate_stat_table_headers"]
+        and not geom_suspect
+        and not seam_detected
+        and seam_score < 0.30
+    ):
+        dup_markers = []
+
     if dup_markers:
         signals.append("duplicate_back_structure")
         reasons.append(f"Duplicate back structural markers ({', '.join(dup_markers)})")
@@ -1733,6 +2024,8 @@ __all__ = [
     "_to_fast_work_bgr",
     "_to_fast_work_gray",
     "add_files_to_multifeed_whitelist",
+    "add_multifeed_allowlist_entries",
     "detect_multifeed_pair",
+    "is_multifeed_allowlisted",
     "quarantine_or_delete_multifeed_files",
 ]

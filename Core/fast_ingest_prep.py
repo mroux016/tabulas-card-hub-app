@@ -593,6 +593,7 @@ def fast_prepare_card_pair_for_id(
     log_cb: Optional[Callable[[str], None]] = None,
     ocr_max_edge: int = OCR_MAX_LONG_EDGE,
     dino_max_edge: int = DINO_MAX_LONG_EDGE,
+    ignore_multifeed: bool = False,
 ) -> FastIngestPrepResult:
     """
     Stage-1 Fast ID preprocessor:
@@ -749,6 +750,10 @@ def fast_prepare_card_pair_for_id(
             b_up_work,
             batch_holder_hint=holder_type,
             back_ocr_text=ocr_blob_str,
+            source_paths=source_files,
+            batch_name=batch_name,
+            sku=sku,
+            ignore_multifeed=ignore_multifeed,
         )
         batch_geometry["multifeed_check"] = multifeed_res
     except Exception:

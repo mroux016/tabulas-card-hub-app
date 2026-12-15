@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -634,6 +635,11 @@ def _resolve_app_mode_file(mode_file: Optional[Path] = None) -> Path:
     return Path(APP_MODE_FILE)
 
 
+def get_live_multifeed_allowlist_path() -> Path:
+    """Returns `<CARDS_BASE_DIR>/Cache/Inventory/multifeed_ignore_allowlist.json` dynamically."""
+    return get_live_base_dir() / "Cache" / "Inventory" / "multifeed_ignore_allowlist.json"
+
+
 def _resolve_sandbox_data_dir(sandbox_root: Optional[Path] = None) -> Path:
     if sandbox_root is not None:
         return Path(sandbox_root)
@@ -841,6 +847,7 @@ BATCH_MANIFEST_COLUMNS = [
     "Label_Printed",
     "Print Label",
     "Manual_Override",
+    "Ignore_Multifeed",
 ]
 
 INVENTORY_COLUMNS = [
@@ -1842,6 +1849,45 @@ def _clear_readonly_attr(p: Path) -> None:
         pass
 
 
+def case_safe_rename_path(src: Path | str, dst: Path | str) -> bool:
+    """
+    Renames `src` -> `dst` safely on both POSIX and Windows NTFS, including case-only
+    renames (`foo.jpg` -> `Foo.jpg` or `set_a` -> `Set_A`) via a 2-step unique temp rename.
+    Returns True if `dst` exists with the requested exact name after the operation.
+    """
+    src_p = Path(src)
+    dst_p = Path(dst)
+    if not src_p.exists():
+        return False
+    try:
+        same_parent = src_p.parent.resolve() == dst_p.parent.resolve()
+    except Exception:
+        same_parent = str(src_p.parent).lower() == str(dst_p.parent).lower()
+
+    if same_parent and src_p.name == dst_p.name:
+        return True
+
+    is_nt_case_only = (
+        os.name == "nt"
+        and same_parent
+        and src_p.name.lower() == dst_p.name.lower()
+        and src_p.name != dst_p.name
+    )
+    if is_nt_case_only:
+        tmp_p = src_p.with_name(f"{src_p.name}.__case_{uuid.uuid4().hex[:8]}.tmp")
+        os.replace(str(src_p), str(tmp_p))
+        os.replace(str(tmp_p), str(dst_p))
+        try:
+            with os.scandir(dst_p.parent) as it:
+                return any(ent.name == dst_p.name for ent in it)
+        except OSError:
+            return dst_p.exists()
+
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(str(src_p), str(dst_p))
+    return dst_p.exists()
+
+
 def fast_atomic_move_dir_or_file(
     src: Path | str,
     dst: Path | str,
@@ -1866,7 +1912,11 @@ def fast_atomic_move_dir_or_file(
 
     try:
         if src_p.resolve() == dst_p.resolve():
-            return True, dst_p, ""
+            if os.name == "nt" and src_p.name != dst_p.name and src_p.parent.resolve() == dst_p.parent.resolve():
+                if case_safe_rename_path(src_p, dst_p):
+                    return True, dst_p, ""
+            elif src_p.name == dst_p.name:
+                return True, dst_p, ""
     except Exception:
         pass
 
@@ -1880,6 +1930,23 @@ def fast_atomic_move_dir_or_file(
 
     # 1. Fast same-volume O(1) rename via os.replace FIRST
     same_vol = _is_same_volume(src_p, final_dst)
+    is_nt_case_only = False
+    if os.name == "nt":
+        try:
+            is_nt_case_only = (
+                src_p.parent.resolve() == final_dst.parent.resolve()
+                and src_p.name.lower() == final_dst.name.lower()
+                and src_p.name != final_dst.name
+            )
+        except Exception:
+            is_nt_case_only = False
+    if is_nt_case_only:
+        try:
+            if case_safe_rename_path(src_p, final_dst):
+                return True, final_dst, ""
+        except OSError as exc:
+            return False, final_dst, str(exc)
+
     can_direct_replace = same_vol and (
         not final_dst.exists() or (src_is_file and not final_dst.is_dir())
     )

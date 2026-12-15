@@ -1187,6 +1187,7 @@ def save_neural_embeddings_cache(cache_obj: dict):
     global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS
     with _INDEX_LOCK:
         try:
+            merged_from_disk = False
             with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
                 if NEURAL_EMBEDDINGS_CACHE_FILE.exists():
                     try:
@@ -1198,6 +1199,7 @@ def save_neural_embeddings_cache(cache_obj: dict):
                                 merged_embs = dict(disk_data["embeddings"])
                                 merged_embs.update(cache_obj.get("embeddings", {}) or {})
                                 cache_obj["embeddings"] = merged_embs
+                                merged_from_disk = True
                     except Exception:
                         pass
                 cache_obj["schema"] = NEURAL_CACHE_SCHEMA_V25
@@ -1213,8 +1215,9 @@ def save_neural_embeddings_cache(cache_obj: dict):
                 _MEM_CACHE_GEN_TOKEN = _read_neural_cache_gen_token()
                 _MEM_EMBED_DIRTY_COUNT = 0
                 _MEM_EMBED_LAST_FLUSH_TS = time.monotonic()
-                _SET_MATRIX_CACHE.clear()
-                _PAR_GROUP_MATRIX_CACHE.clear()
+                if merged_from_disk:
+                    _SET_MATRIX_CACHE.clear()
+                    _PAR_GROUP_MATRIX_CACHE.clear()
         except Exception:
             pass
 

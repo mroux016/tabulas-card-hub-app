@@ -2175,6 +2175,24 @@ def reprocess_batch_from_scratch(payload: Optional[dict[str, Any]] = None) -> tu
             prior_meta = load_batch_items_metadata(b_dir)
             prior_card_count = len(prior_rows)
             if prior_rows:
+                try:
+                    from Core.multifeed_detector import add_multifeed_allowlist_entries
+
+                    ign_entries = [
+                        {
+                            "batch_name": canonical_batch_name,
+                            "front_file": str(r.get("Front_File") or ""),
+                            "back_file": str(r.get("Back_File") or ""),
+                            "source_key": str(r.get("Source_PDF") or ""),
+                            "sku": str(r.get("SKU") or ""),
+                        }
+                        for r in prior_rows
+                        if _parse_bool_flag(r.get("Ignore_Multifeed"))
+                    ]
+                    if ign_entries:
+                        add_multifeed_allowlist_entries(ign_entries, reason="ignore_multifeed_reprocess")
+                except Exception:
+                    pass
                 s0 = str(prior_rows[0].get("SKU") or "").strip()
                 if s0.isdigit():
                     prior_first_sku = s0

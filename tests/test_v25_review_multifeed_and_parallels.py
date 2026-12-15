@@ -806,7 +806,7 @@ def test_multifeed_quarantine_http_endpoints_list_image_restore_and_delete(tmp_p
         # Delete the remaining confirmed double-feed (`scan_030`)
         it3 = by_front["scan_030_F.jpg"]
         del_res = _post_json("/api/multifeeds/delete", {"ids": [it3["id"]]})
-        assert del_res == {"ok": True, "deleted_count": 1}
+        assert del_res == {"ok": True, "deleted_count": 1, "succeeded": 1, "failed": 0, "errors": []}
 
         listed_after = _get_json("/api/multifeeds/quarantined")
         assert listed_after == {"ok": True, "items": []}

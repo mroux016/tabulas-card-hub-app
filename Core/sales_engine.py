@@ -900,10 +900,42 @@ def generate_lot_and_set_recommendations(
     if inv_df is None or inv_df.empty:
         return pd.DataFrame(columns=cols)
 
-    if master_chk_df is None and CHECKLIST_PATH.exists():
-        try:
-            master_chk_df = pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False)
-        except Exception:
+    if master_chk_df is None:
+        # Load ONLY per-set CSVs from Set_Checklists/ for sets actually present in inv_df
+        # instead of blindly reading the entire multi-hundred-MB Master_Checklist.csv.
+        from Core.config import SET_CHECKLISTS_DIR, sanitize_filename_part
+
+        relevant_sets = {
+            str(s or "").strip()
+            for s in (inv_df["Set"].dropna().unique().tolist() if "Set" in inv_df.columns else [])
+            if str(s or "").strip() and str(s or "").strip().lower() != "unknown set"
+        }
+        per_set_frames: list[pd.DataFrame] = []
+        missing_sets: set[str] = set()
+        if relevant_sets and SET_CHECKLISTS_DIR.is_dir():
+            for rs in relevant_sets:
+                cand_p = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(rs)}.csv"
+                if not cand_p.is_file():
+                    rs_low = sanitize_filename_part(rs).lower()
+                    cand_p = next((p for p in SET_CHECKLISTS_DIR.glob("*.csv") if p.stem.lower() == rs_low), cand_p)
+                if cand_p.is_file():
+                    try:
+                        per_set_frames.append(pd.read_csv(cand_p, dtype=str, keep_default_na=False))
+                    except Exception:
+                        missing_sets.add(rs)
+                else:
+                    missing_sets.add(rs)
+        else:
+            missing_sets = relevant_sets
+
+        if missing_sets and CHECKLIST_PATH.exists():
+            try:
+                master_chk_df = pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False)
+            except Exception:
+                master_chk_df = pd.DataFrame()
+        elif per_set_frames:
+            master_chk_df = pd.concat(per_set_frames, ignore_index=True).fillna("")
+        else:
             master_chk_df = pd.DataFrame()
 
     card_lvl_df = build_card_level_inventory_df(inv_df, default_retain_qty=default_retain_qty)
@@ -2319,6 +2351,7 @@ def recalculate_sales_strategy_from_cache(
     cfg: Optional[dict] = None,
     save_inventory: bool = True,
     trigger_source: str = "manual",
+    include_lots: bool = True,
 ) -> dict:
     """
     Offline / cache-only Sales Strategy recalculator:
@@ -2347,7 +2380,7 @@ def recalculate_sales_strategy_from_cache(
         updated_inv = save_inventory_df(updated_inv)
 
     record_collection_value_snapshot(updated_inv, persist_to_disk=True)
-    lots_df = generate_lot_and_set_recommendations(updated_inv)
+    lots_df = generate_lot_and_set_recommendations(updated_inv) if include_lots else pd.DataFrame()
     strat_res = compute_expense_based_strategy_recommendations(updated_inv, cfg=cfg)
 
     return {

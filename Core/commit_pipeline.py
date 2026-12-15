@@ -394,6 +394,8 @@ def _materialize_card_image(
 
     try:
         if src_p.resolve() == dst_p.resolve() and rot_norm == 0:
+            if os.name == "nt" and src_p.name != dst_p.name and src_p.parent.resolve() == dst_p.parent.resolve():
+                return _cfg.case_safe_rename_path(src_p, dst_p)
             return True
     except Exception:
         pass
@@ -625,6 +627,13 @@ def run_phase2_from_manifest(
     except Exception as exc:
         return {"success": False, "error": f"Could not parse Phase 2 manifest: {exc}"}
 
+    manifest["status"] = "running"
+    manifest["stage"] = "Archiving committed batches & prototypes"
+    try:
+        _cfg.atomic_write_text(mp, json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+
     paths = _resolve_runtime_paths()
     env_paths = manifest.get("env_paths") if isinstance(manifest.get("env_paths"), dict) else {}
     eff_archive_scan_path = Path(env_paths.get("ARCHIVE_SCAN_PATH") or paths["archive_scan_path"])
@@ -795,12 +804,35 @@ def run_phase2_from_manifest(
     except Exception:
         pass
 
+    # Deferred Sales Strategy recalculation (when deferred from Phase 1)
+    sales_strategy_recalculated = False
+    if bool(manifest.get("recalculate_sales_strategy", False)):
+        try:
+            manifest["stage"] = "Recalculating sales strategy"
+            _cfg.atomic_write_text(mp, json.dumps(manifest, indent=2, default=str), encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            from Core.sales_engine import recalculate_sales_strategy_from_cache
+
+            ss_res = recalculate_sales_strategy_from_cache(
+                save_inventory=True,
+                trigger_source="auto_on_commit_phase2",
+                include_lots=False,
+            )
+            sales_strategy_recalculated = bool(ss_res and ss_res.get("success"))
+        except Exception as strat_err:
+            if log_cb:
+                log_cb(f"  [!] Warning: Phase 2 Sales Strategy recalculation skipped: {strat_err}")
+
     try:
         manifest["status"] = "completed"
+        manifest["stage"] = "Completed"
         manifest["completed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         manifest["archived"] = archived_ok
         manifest["prototypes_recorded"] = prototypes_recorded
         manifest["visual_refreshed"] = visual_refreshed
+        manifest["sales_strategy_recalculated"] = sales_strategy_recalculated
         _cfg.atomic_write_text(mp, json.dumps(manifest, indent=2, default=str), encoding="utf-8")
     except Exception:
         pass
@@ -814,6 +846,7 @@ def run_phase2_from_manifest(
         "archive_warning": archive_warning_str,
         "prototypes_recorded": prototypes_recorded,
         "visual_refreshed": visual_refreshed,
+        "sales_strategy_recalculated": sales_strategy_recalculated,
     }
 
 
@@ -1147,14 +1180,14 @@ def commit_batches(
     inv_source_by_sku: dict[str, str] = {}
     max_sku_num = int(_cfg.SKU_START) - 1
     if not prev_inv_df.empty and "SKU" in prev_inv_df.columns:
-        has_sb = "Source_Batch" in prev_inv_df.columns
-        for _, inv_r in prev_inv_df.iterrows():
-            s_v = str(inv_r.get("SKU") or "").strip()
+        skus_col = prev_inv_df["SKU"].astype(str).tolist()
+        sb_col = prev_inv_df["Source_Batch"].astype(str).tolist() if "Source_Batch" in prev_inv_df.columns else [""] * len(skus_col)
+        for raw_sk, raw_sb in zip(skus_col, sb_col):
+            s_v = raw_sk.strip()
             if not s_v:
                 continue
             existing_skus.add(s_v)
-            if has_sb:
-                inv_source_by_sku[s_v] = str(inv_r.get("Source_Batch") or "").strip()
+            inv_source_by_sku[s_v] = raw_sb.strip()
             if s_v.isdigit():
                 max_sku_num = max(max_sku_num, int(s_v))
 
@@ -1445,13 +1478,16 @@ def commit_batches(
                         else pd.concat([latest_inv_df, new_df], ignore_index=True).fillna("")
                     )
                     combined_df = _db.assign_missing_skus(combined_df)
-                    combined_df = _db.normalize_print_label_df(combined_df)
-                    # ONE single copy-number & file sync across all newly committed batches
+                    new_sku_set = {
+                        str(nr.get("SKU") or "").strip()
+                        for nr in all_new_rows
+                        if str(nr.get("SKU") or "").strip()
+                    }
                     synced_df, _ = _db.sync_inventory_copy_numbers_and_files(
                         combined_df,
                         previous_inv_df=latest_inv_df,
+                        scoped_skus=new_sku_set,
                     )
-                    synced_df = _db.normalize_print_label_df(synced_df)
                     _db.save_inventory_df(synced_df)
 
         # Keep persisted `.sku_counter.json` high-water mark strictly >= max committed SKU
@@ -1573,15 +1609,18 @@ def commit_batches(
         except Exception:
             pass
 
-    # Single end-of-commit Sales Strategy recalculation
+    # Single end-of-commit Sales Strategy recalculation (only synchronous when wait_phase2=True;
+    # otherwise deferred to detached Phase 2 worker so HTTP commit returns immediately).
     sales_strategy_res = None
-    if recalculate_sales_strategy and all_new_rows:
+    defer_sales_strategy_to_phase2 = bool(recalculate_sales_strategy and all_new_rows and not wait_phase2)
+    if recalculate_sales_strategy and all_new_rows and wait_phase2:
         try:
             from Core.sales_engine import recalculate_sales_strategy_from_cache
 
             sales_strategy_res = recalculate_sales_strategy_from_cache(
                 save_inventory=True,
                 trigger_source="auto_on_commit",
+                include_lots=False,
             )
         except Exception as strat_err:
             if log_cb:
@@ -1611,6 +1650,7 @@ def commit_batches(
                     skus=committed_skus_for_s3,
                     batch_name="Committed_Inventory",
                     db_path=paths["cache_system_dir"] / "global_scan_queue.sqlite3",
+                    inv_rows=all_new_rows,
                 )
                 if log_cb and int(stage3_grading_res.get("enqueued") or 0) > 0:
                     mode_s3 = (
@@ -1626,23 +1666,22 @@ def commit_batches(
                     log_cb(f"  [!] Warning: Post-Commit Stage-2 pre-grade trigger skipped: {s3_err}")
 
     # Build Phase 2 manifest (archive + prototypes + visual cache invalidation)
+    committed_sku_set_final = {str(r.get("SKU") or "").strip() for r in all_new_rows if str(r.get("SKU") or "").strip()}
     synced_by_sku: dict[str, dict] = {}
-    if isinstance(synced_df, pd.DataFrame) and not synced_df.empty and "SKU" in synced_df.columns:
-        for _, s_row in synced_df.iterrows():
-            s_key = str(s_row.get("SKU") or "").strip()
-            if s_key:
-                synced_by_sku[s_key] = {
-                    "set_name": _db.normalize_set_name(s_row.get("Set")),
-                    "subset_name": str(s_row.get("Subset") or "").strip(),
-                    "front_file": str(s_row.get("Front_File") or "").strip(),
-                    "back_file": str(s_row.get("Back_File") or "").strip(),
-                    "corners_file": str(s_row.get("Corners_File") or "").strip(),
-                }
+    for nr in all_new_rows:
+        s_key = str(nr.get("SKU") or "").strip()
+        if s_key and s_key in committed_sku_set_final:
+            synced_by_sku[s_key] = {
+                "set_name": _db.normalize_set_name(nr.get("Set")),
+                "subset_name": str(nr.get("Subset") or "").strip(),
+                "front_file": str(nr.get("Front_File") or "").strip(),
+                "back_file": str(nr.get("Back_File") or "").strip(),
+                "corners_file": str(nr.get("Corners_File") or "").strip(),
+            }
 
     paths["cache_system_dir"].mkdir(parents=True, exist_ok=True)
     ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     p2_manifest_path = paths["cache_system_dir"] / f"commit_phase2_{ts_tag}_{os.getpid()}.json"
-    committed_sku_set_final = {str(r.get("SKU") or "").strip() for r in all_new_rows if str(r.get("SKU") or "").strip()}
     commit_ids_out: list[str] = []
 
     phase2_batches: list[dict] = []
@@ -1745,6 +1784,7 @@ def commit_batches(
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "status": "pending",
         "move_images": bool(move_images),
+        "recalculate_sales_strategy": bool(defer_sales_strategy_to_phase2),
         "committed_sets": committed_sets_all,
         "batches": phase2_batches,
         "env_paths": {

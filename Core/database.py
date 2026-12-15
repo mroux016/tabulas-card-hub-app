@@ -50,6 +50,7 @@ from Core.config import (
     build_card_image_stem,
     canonical_set_key,
     canonical_subset_key,
+    case_safe_rename_path,
     ensure_directories,
     fast_atomic_move_dir_or_file,
     format_print_run,
@@ -609,6 +610,9 @@ def lookup_card_details(
     set_slice = master_df[master_df["Set"] == clean_set]
     if set_slice.empty and "Set" in master_df.columns:
         set_slice = master_df[master_df["Set"].map(normalize_set_name) == clean_set]
+    if set_slice.empty and "Set" in master_df.columns:
+        clean_set_cf = clean_set.casefold()
+        set_slice = master_df[master_df["Set"].map(lambda v: normalize_set_name(v).casefold() == clean_set_cf)]
     if set_slice.empty:
         return default_out
 
@@ -1673,8 +1677,10 @@ def resolve_template_reference_paths(
         if exact_f is not None and exact_b is not None:
             break
 
-    chosen_f = exact_f or exemplar_f
-    chosen_b = exact_b or (exemplar_b if exact_f is None else None)
+    base_canon = canonical_subset_key("Base", set_name)
+    allow_exemplar = target_sub_canon != base_canon
+    chosen_f = exact_f or (exemplar_f if allow_exemplar else None)
+    chosen_b = exact_b or (exemplar_b if (exact_f is None and allow_exemplar) else None)
     match_kind = "exact_card" if (exact_f is not None or exact_b is not None) else (
         "subset_exemplar" if (exemplar_f is not None or exemplar_b is not None) else "none"
     )
@@ -1693,18 +1699,165 @@ def resolve_template_reference_paths(
     }
 
 
+_COPY_SYNC_LOCK = threading.Lock()
+_COPY_SYNC_LAST_SIG: Any = None
+_COPY_SYNC_LAST_TS: float = 0.0
+
+
+def _compute_copy_sync_signature(df: pd.DataFrame) -> tuple[int, int]:
+    """Fast hash over identity & image-filename columns for Copy_Number single-flight cooldown."""
+    if df is None or df.empty:
+        return (0, 0)
+    cols = [
+        c for c in (
+            "SKU", "Set", "Subset", "Card Number", "Player",
+            "Is_Graded", "Grading_Company", "Graded_Grade", "Grade_Score",
+            "Front_File", "Back_File", "Corners_File",
+        )
+        if c in df.columns
+    ]
+    if not cols:
+        return (len(df), 0)
+    try:
+        h = int(pd.util.hash_pandas_object(df[cols].fillna("").astype(str), index=False).sum())
+    except Exception:
+        h = hash(tuple(df[cols].fillna("").astype(str).itertuples(index=False, name=None)))
+    return (len(df), h)
+
+
 def sync_inventory_copy_numbers_and_files(
     inv_df: pd.DataFrame,
     previous_inv_df: Optional[pd.DataFrame] = None,
+    *,
+    cooldown_sec: float = 30.0,
+    force: bool = False,
+    scoped_skus: Optional[Any] = None,
 ) -> tuple[pd.DataFrame, int]:
     """
     Recalculates sequential Copy_Number (1, 2, 3...) for every card in inv_df and
     automatically renames/moves linked _F.jpg, _B.jpg, and _C.jpg files inside _Cards/<Set>/.
+    Protected by single-flight + signature cooldown so duplicate back-to-back saves
+    (or non-identity edits) never stall the server across 11k+ SKUs.
+    When `scoped_skus` is provided, performs an O(K) scoped Copy_Number assignment
+    for only those SKUs without full-collection rglob("*") or cooldown skipping.
     """
+    global _COPY_SYNC_LAST_SIG, _COPY_SYNC_LAST_TS
     if inv_df is None or inv_df.empty:
         return inv_df, 0
 
     ensure_directories()
+    scoped_set = {str(s).strip() for s in (scoped_skus or []) if str(s).strip()}
+    if scoped_set:
+        from Core.config import canonical_subset_key, norm as _cfg_norm
+
+        out = assign_missing_skus(inv_df.fillna("").copy())
+        n_rows = len(out)
+        skus = [str(x).strip() for x in (out["SKU"].tolist() if "SKU" in out.columns else [""] * n_rows)]
+        sets = out["Set"].tolist() if "Set" in out.columns else [""] * n_rows
+        subs = out["Subset"].tolist() if "Subset" in out.columns else ["Base"] * n_rows
+        cns = out["Card Number"].tolist() if "Card Number" in out.columns else [""] * n_rows
+        plrs = out["Player"].tolist() if "Player" in out.columns else [""] * n_rows
+        isgr = out["Is_Graded"].tolist() if "Is_Graded" in out.columns else [""] * n_rows
+        gcmp = out["Grading_Company"].tolist() if "Grading_Company" in out.columns else [""] * n_rows
+        ggrd = out["Graded_Grade"].tolist() if "Graded_Grade" in out.columns else [""] * n_rows
+        copies = [str(x) for x in (out["Copy_Number"].tolist() if "Copy_Number" in out.columns else [""] * n_rows)]
+
+        def _row_dkey(idx: int) -> tuple[str, str, str, str, str]:
+            ns = normalize_set_name(sets[idx] or "")
+            sub_k = canonical_subset_key(str(subs[idx] or "Base"), ns)
+            cn_k = _cfg_norm(str(cns[idx] or "").lstrip("#"))
+            pl_k = _cfg_norm(str(plrs[idx] or ""))
+            is_g = str(isgr[idx] or "").strip().lower() == "true"
+            gr_k = (
+                f"{str(gcmp[idx] or '').strip().upper()}:{str(ggrd[idx] or '').strip().upper()}"
+                if is_g
+                else "RAW"
+            )
+            return (ns, sub_k, cn_k, pl_k, gr_k)
+
+        scoped_indices: list[int] = []
+        scoped_keys: dict[int, tuple[str, str, str, str, str]] = {}
+        touched_counts: dict[tuple[str, str, str, str, str], int] = {}
+        for idx, sku_val in enumerate(skus):
+            if sku_val in scoped_set:
+                dk = _row_dkey(idx)
+                scoped_indices.append(idx)
+                scoped_keys[idx] = dk
+                touched_counts.setdefault(dk, 0)
+
+        if touched_counts:
+            for idx, sku_val in enumerate(skus):
+                if sku_val not in scoped_set:
+                    dk = _row_dkey(idx)
+                    if dk in touched_counts:
+                        touched_counts[dk] += 1
+            for idx in scoped_indices:
+                dk = scoped_keys[idx]
+                touched_counts[dk] += 1
+                copies[idx] = str(touched_counts[dk])
+            out["Copy_Number"] = copies
+
+        out = normalize_print_label_df(out)
+        return out, 0
+
+    with _COPY_SYNC_LOCK:
+        cur_sig = _compute_copy_sync_signature(inv_df)
+        now_m = time.monotonic()
+        if (
+            not force
+            and _COPY_SYNC_LAST_SIG is not None
+            and cur_sig == _COPY_SYNC_LAST_SIG
+            and (now_m - _COPY_SYNC_LAST_TS) < float(cooldown_sec)
+        ):
+            return inv_df, 0
+
+        if not force and previous_inv_df is not None and not previous_inv_df.empty:
+            if _compute_copy_sync_signature(previous_inv_df) == cur_sig:
+                _COPY_SYNC_LAST_SIG = cur_sig
+                _COPY_SYNC_LAST_TS = now_m
+                return inv_df, 0
+
+        bg_rid = ""
+        try:
+            from Core.maintenance_scheduler import register_background_task, finish_background_task
+
+            bg_rid = register_background_task(
+                task_id="sync_copy_numbers",
+                job_type="sync_copy_numbers",
+                title=f"Syncing Copy_Number ({len(inv_df):,} SKUs)",
+                icon="🔢",
+                trigger="background",
+                detail=f"Syncing Copy_Number & verifying filenames across {len(inv_df):,} SKU(s)...",
+            )
+        except Exception:
+            bg_rid = ""
+        try:
+            res_df, renamed_cnt = _sync_inventory_copy_numbers_and_files_inner(inv_df, previous_inv_df=previous_inv_df)
+            _COPY_SYNC_LAST_SIG = _compute_copy_sync_signature(res_df)
+            _COPY_SYNC_LAST_TS = time.monotonic()
+            if bg_rid:
+                try:
+                    finish_background_task(
+                        bg_rid,
+                        status="COMPLETED",
+                        detail=f"Synced {len(res_df):,} SKU(s), {renamed_cnt} renamed.",
+                    )
+                except Exception:
+                    pass
+            return res_df, renamed_cnt
+        except Exception as exc:
+            if bg_rid:
+                try:
+                    finish_background_task(bg_rid, status="FAILED", error_msg=str(exc))
+                except Exception:
+                    pass
+            raise
+
+
+def _sync_inventory_copy_numbers_and_files_inner(
+    inv_df: pd.DataFrame,
+    previous_inv_df: Optional[pd.DataFrame] = None,
+) -> tuple[pd.DataFrame, int]:
     out = assign_missing_skus(inv_df.fillna("").copy())
 
     prev_by_sku = {}
@@ -1812,9 +1965,23 @@ def sync_inventory_copy_numbers_and_files(
                 if not _file_allowed_for_sku(src_path.name, sku_str):
                     continue
                 target_set_dir.mkdir(parents=True, exist_ok=True)
+                if os.name == "nt" and target_set_dir.name != src_path.parent.name and target_set_dir.name.lower() == src_path.parent.name.lower():
+                    try:
+                        case_safe_rename_path(src_path.parent, target_set_dir)
+                    except OSError:
+                        pass
                 dst_path = target_set_dir / new_fname
-                if src_path.resolve() != dst_path.resolve():
-                    if _safe_move_file(src_path, dst_path):
+                needs_move = (src_path.resolve() != dst_path.resolve()) or (src_path.name != dst_path.name)
+                if needs_move:
+                    moved_ok = False
+                    if os.name == "nt" and src_path.parent.resolve() == dst_path.parent.resolve() and src_path.name.lower() == dst_path.name.lower():
+                        try:
+                            moved_ok = case_safe_rename_path(src_path, dst_path)
+                        except OSError:
+                            moved_ok = False
+                    else:
+                        moved_ok = _safe_move_file(src_path, dst_path)
+                    if moved_ok:
                         sku_file_index[(sku_str, side_tag)] = dst_path
                         card_renamed = True
                         if side_tag in ("F", "B"):
@@ -2331,10 +2498,18 @@ def apply_manifest_overrides_and_rename(
         for s_k, grp in master_df.groupby(master_df["Set"].map(normalize_set_name), sort=False):
             set_slices_cache[str(s_k)] = grp
 
-    override_cols = [c for c in df.columns if "override" in c.lower()]
-    if not override_cols:
+    _BOOL_OVERRIDE_LITERALS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
+    _PROTECTED_BOOL_OVERRIDE_COLS = frozenset({"centering_manual_override"})
+    override_cols = [
+        c for c in df.columns
+        if "override" in c.lower()
+        and c.strip().lower() not in _PROTECTED_BOOL_OVERRIDE_COLS
+        and not c.strip().lower().endswith("_manual_override")
+    ]
+    if "Manual_Override" not in df.columns:
         df["Manual_Override"] = ""
-        override_cols = ["Manual_Override"]
+        if "Manual_Override" not in override_cols:
+            override_cols.append("Manual_Override")
 
     df = assign_missing_skus(df)
 
@@ -2358,7 +2533,7 @@ def apply_manifest_overrides_and_rename(
         manual_val = ""
         for oc in override_cols:
             val = str(row.get(oc, "")).strip()
-            if val:
+            if val and val.lower() not in _BOOL_OVERRIDE_LITERALS:
                 manual_val = val
                 break
 
@@ -2377,6 +2552,11 @@ def apply_manifest_overrides_and_rename(
             override_applied_count += 1
         else:
             final_sub, _ = resolve_manual_override_subset(current_sub, valid_subsets, set_name)
+
+        if str(final_sub or "").strip().lower() in _BOOL_OVERRIDE_LITERALS:
+            safe_cur = current_sub if str(current_sub or "").strip().lower() not in _BOOL_OVERRIDE_LITERALS else "Base"
+            print(f"  [!] Guarded against boolean literal Subset '{final_sub}' on SKU {sku_str}; keeping '{safe_cur}'.")
+            final_sub = safe_cur
 
         if final_sub == current_sub:
             final_details = details
@@ -2403,6 +2583,8 @@ def apply_manifest_overrides_and_rename(
         df.at[row_idx, "Attributes"] = attr_final
 
         for oc in override_cols:
+            if oc == "Manual_Override" and str(row.get(oc, "")).strip().lower() in _BOOL_OVERRIDE_LITERALS:
+                continue
             df.at[row_idx, oc] = ""
 
         card_stem = build_card_image_stem(set_name, final_sub, cnum_final, player_final)
@@ -2465,7 +2647,12 @@ def apply_manifest_overrides_and_rename(
     except Exception:
         pass
 
-    cols_to_drop = [c for c in override_cols if c != "Manual_Override"]
+    cols_to_drop = [
+        c for c in override_cols
+        if c != "Manual_Override"
+        and c.strip().lower() not in _PROTECTED_BOOL_OVERRIDE_COLS
+        and not c.strip().lower().endswith("_manual_override")
+    ]
     if cols_to_drop:
         df.drop(columns=cols_to_drop, inplace=True)
     if "Manual_Override" in df.columns:

@@ -42,10 +42,7 @@ except ImportError:
 try:
     import pymupdf  # type: ignore
 except ImportError:
-    try:
-        import fitz as pymupdf  # type: ignore
-    except ImportError:
-        pymupdf = None
+    pymupdf = None
 
 __version__ = "0.29.0-beta.11"
 

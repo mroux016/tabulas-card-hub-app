@@ -22,6 +22,7 @@ from Core.config import (
     build_card_image_filenames,
     canonical_set_key,
     canonical_subset_key,
+    case_safe_rename_path,
     clean_valid_tcdb_cid,
     extract_checklist_row_cid,
     format_print_run,
@@ -325,10 +326,15 @@ def _fast_lookup_card_details(
         attrs_c = set_chk_df["Attributes"].tolist() if "Attributes" in set_chk_df.columns else []
         fams_c = set_chk_df["Subset_Family"].tolist() if "Subset_Family" in set_chk_df.columns else [""] * len(sets_c)
         tiers_c = set_chk_df["Subset_Tier"].tolist() if "Subset_Tier" in set_chk_df.columns else [""] * len(sets_c)
+        clean_set_cf = clean_set.casefold()
         for s_v, cn_v, sub_v, par_v, p_v, t_v, pr_v, a_v, fam_v, tier_v in zip(
             sets_c, cns_c, subs_c, pars_c, plrs_c, tms_c, prs_c, attrs_c, fams_c, tiers_c
         ):
-            if str(s_v or "").strip() != clean_set and normalize_set_name(s_v) != clean_set:
+            if (
+                str(s_v or "").strip() != clean_set
+                and normalize_set_name(s_v) != clean_set
+                and normalize_set_name(s_v).casefold() != clean_set_cf
+            ):
                 continue
             cn_s = str(cn_v or "").strip().lstrip("#")
             sub_s = str(sub_v or "Base").strip() or "Base"
@@ -812,7 +818,12 @@ def _fast_deferred_batch_update_inner(
     override_applied_count = 0
     renamed_count = 0
 
-    override_cols = [c for c in fieldnames if "override" in c.lower()]
+    override_cols = [
+        c for c in fieldnames
+        if "override" in c.lower()
+        and c.strip().lower() != "centering_manual_override"
+        and not c.strip().lower().endswith("_manual_override")
+    ]
     if "Manual_Override" not in fieldnames:
         fieldnames.append("Manual_Override")
         override_cols.append("Manual_Override")
@@ -1053,7 +1064,7 @@ def _fast_deferred_batch_update_inner(
         new_plr_after = str(row.get("Player") or "").strip().lower()
         new_pr_after = format_print_run(row.get("Print_Run") or row.get("Print Run") or "")
         row_identity_changed_now = (
-            new_set_after.lower() != prev_set_before.lower()
+            new_set_after != prev_set_before
             or canonical_subset_key(new_sub_after, new_set_after) != canonical_subset_key(prev_sub_before, prev_set_before)
             or new_cnum_after != prev_cnum_before
             or new_plr_after != prev_plr_before
@@ -1588,19 +1599,16 @@ def _is_under_any_root(path_obj: Path, allowed_roots: list[Path]) -> bool:
 
 def rasterize_pdf_page_bytes(pdf_path: Path, page_index: int = 0, dpi: int = 200) -> tuple[bytes, str]:
     """Rasterize a single page of a PDF scan to JPEG bytes on demand using PyMuPDF."""
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        import fitz  # type: ignore
+    import pymupdf
 
-    doc = fitz.open(str(pdf_path))
+    doc = pymupdf.open(str(pdf_path))
     try:
         if doc.page_count <= 0:
             raise ValueError(f"PDF has no pages: {pdf_path.name}")
         idx = max(0, min(doc.page_count - 1, int(page_index or 0)))
         page = doc.load_page(idx)
         zoom = float(dpi) / 72.0
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         return pix.tobytes("jpeg"), "image/jpeg"
     finally:
         doc.close()
@@ -4453,17 +4461,19 @@ def _sync_member_filenames_preserving_own_assets(
         if old_fn and new_fn and old_fn != new_fn:
             src_p = b_dir / old_fn
             dst_p = b_dir / new_fn
-            if src_p.is_file() and not dst_p.exists():
+            is_case_only = old_fn.lower() == new_fn.lower()
+            if src_p.is_file() and (is_case_only or not dst_p.exists()):
                 try:
-                    os.replace(str(src_p), str(dst_p))
+                    case_safe_rename_path(src_p, dst_p)
                 except OSError:
                     pass
     if old_c and new_cf and old_c != new_cf:
         src_c = b_dir / old_c
         dst_c = b_dir / new_cf
-        if src_c.is_file() and not dst_c.exists():
+        is_case_only_c = old_c.lower() == new_cf.lower()
+        if src_c.is_file() and (is_case_only_c or not dst_c.exists()):
             try:
-                os.replace(str(src_c), str(dst_c))
+                case_safe_rename_path(src_c, dst_c)
                 row["Corners_File"] = new_cf
             except OSError:
                 pass
@@ -5141,6 +5151,327 @@ def merge_batch_stack_skus(
     }
 
 
+def stack_selected_batch_cards(
+    batches_dir: Path,
+    b_name: str,
+    skus: Sequence[str],
+    *,
+    target_leader_sku: str = "",
+    expand_selected_stacks: bool = True,
+    db_path: Optional[Path] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Atomically stacks selected SKUs / stacks in `<batches_dir>/<b_name>` under `_batch_manifest_atomic_lock`:
+      - Combines 2+ existing stacks into 1 (`mode="merge_stacks"`)
+      - Creates a new stack from 2+ single cards (`mode="create_stack"`)
+      - Adds selected single cards into a selected stack (`mode="add_to_stack"`)
+      - Handles mixed selections (`mode="mixed"`)
+    Preserves each card's unique `SKU`, `Scan_Order`, `_F`/`_B`/`_C` image assets, and grades/centering.
+    """
+    from Core.copy_stacker import (
+        STACK_PROPAGATED_IDENTITY_FIELDS,
+        identity_matches_exclusion,
+        make_stack_id,
+    )
+
+    batches_root = Path(batches_dir).resolve()
+    clean_b = str(b_name or "").strip()
+    b_dir = (batches_root / clean_b).resolve()
+    req_skus = list(dict.fromkeys(str(s).strip() for s in (skus or []) if str(s or "").strip()))
+    explicit_leader = str(target_leader_sku or "").strip()
+
+    if not clean_b or not req_skus or not b_dir.is_relative_to(batches_root) or not b_dir.is_dir():
+        return 400, {"ok": False, "success": False, "error": "Valid batch_name and skus list are required."}
+
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Manifest not found for batch: {clean_b}"}
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    with _batch_manifest_atomic_lock(b_dir):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        fieldnames = _ensure_stack_columns_in_fieldnames(fieldnames)
+        if "Stack_Detached" not in fieldnames:
+            fieldnames.append("Stack_Detached")
+        items_meta = load_batch_items_metadata(b_dir)
+
+        row_idx_by_sku: dict[str, int] = {}
+        rows_by_sku: dict[str, dict[str, str]] = {}
+        for i_r, r in enumerate(rows):
+            sk = str(r.get("SKU") or "").strip()
+            if sk:
+                row_idx_by_sku[sk] = i_r
+                rows_by_sku[sk] = r
+
+        missing_skus = [s for s in req_skus if s not in rows_by_sku]
+        if missing_skus:
+            return 404, {"ok": False, "success": False, "error": f"SKU(s) not found in '{clean_b}': {', '.join(missing_skus)}"}
+
+        if explicit_leader and explicit_leader not in rows_by_sku:
+            return 404, {"ok": False, "success": False, "error": f"Target leader SKU '{explicit_leader}' not found in '{clean_b}'"}
+
+        # Map existing Stack_ID -> ordered member SKUs
+        stack_members_by_id: dict[str, list[str]] = {}
+        sku_stack_id: dict[str, str] = {}
+        for i_r, r in enumerate(rows):
+            sk = str(r.get("SKU") or "").strip()
+            if not sk:
+                continue
+            sid = _guided_stack_id(r, items_meta.get(sk))
+            if sid:
+                sku_stack_id[sk] = sid
+                stack_members_by_id.setdefault(sid, []).append(sk)
+
+        # Expand selected stack leaders when expand_selected_stacks=True
+        combined_skus: list[str] = []
+        seen_comb: set[str] = set()
+        selected_multi_sids: list[str] = []
+        selected_single_skus: list[str] = []
+        seen_multi_sid_set: set[str] = set()
+
+        for sk in req_skus:
+            sid = sku_stack_id.get(sk, "")
+            members = stack_members_by_id.get(sid, []) if sid else []
+            role_now = str(rows_by_sku[sk].get("Stack_Role") or (items_meta.get(sk) or {}).get("stack_role") or "leader").strip().lower()
+            is_multi_stack = len(members) > 1
+            if is_multi_stack and (expand_selected_stacks and role_now == "leader" or set(members).issubset(set(req_skus))):
+                if sid not in seen_multi_sid_set:
+                    seen_multi_sid_set.add(sid)
+                    selected_multi_sids.append(sid)
+                for m_sk in members:
+                    if m_sk not in seen_comb:
+                        seen_comb.add(m_sk)
+                        combined_skus.append(m_sk)
+            else:
+                if is_multi_stack and sid in seen_multi_sid_set:
+                    continue
+                if sk not in seen_comb:
+                    seen_comb.add(sk)
+                    combined_skus.append(sk)
+                    selected_single_skus.append(sk)
+
+        if len(combined_skus) < 2:
+            return 400, {"ok": False, "success": False, "error": "Select at least 2 cards or stacks to stack together."}
+
+        distinct_sids_in_combined = {sku_stack_id.get(sk, "") for sk in combined_skus if sku_stack_id.get(sk, "")}
+        if len(distinct_sids_in_combined) == 1:
+            only_sid = next(iter(distinct_sids_in_combined))
+            if len(stack_members_by_id.get(only_sid, [])) == len(combined_skus) and all(
+                sku_stack_id.get(sk) == only_sid for sk in combined_skus
+            ):
+                return 400, {"ok": False, "success": False, "error": "Selected cards are already in the same stack."}
+
+        # Determine mode
+        if len(selected_multi_sids) >= 2 and not selected_single_skus:
+            mode = "merge_stacks"
+        elif len(selected_multi_sids) == 1 and selected_single_skus:
+            mode = "add_to_stack"
+        elif not selected_multi_sids:
+            mode = "create_stack"
+        else:
+            mode = "mixed"
+
+        def _is_confirmed_rank(sk: str) -> tuple[int, int, tuple]:
+            r_d = rows_by_sku[sk]
+            m_d = items_meta.get(sk)
+            is_unk = is_unknown_or_unmatched_card_row(r_d, m_d)
+            needs_rev = str(r_d.get("Needs_Review") or "").strip().lower() == "true"
+            return (
+                0 if not is_unk else 1,
+                0 if not needs_rev else 1,
+                _row_scan_order_tuple(r_d, row_idx_by_sku[sk]),
+            )
+
+        # Deterministic leader & target_stack_id
+        if explicit_leader and explicit_leader in combined_skus:
+            leader_sku = explicit_leader
+            ex_sid = sku_stack_id.get(leader_sku, "")
+            target_stack_id = ex_sid if (ex_sid and len(stack_members_by_id.get(ex_sid, [])) > 1) else make_stack_id(clean_b, leader_sku)
+        elif selected_multi_sids:
+            def _stack_rank(sid: str) -> tuple[int, tuple]:
+                mems = stack_members_by_id.get(sid, [])
+                best_mem = min(mems, key=_is_confirmed_rank)
+                return (-len(mems), _is_confirmed_rank(best_mem))
+
+            win_sid = min(selected_multi_sids, key=_stack_rank)
+            target_stack_id = win_sid
+            win_mems = stack_members_by_id.get(win_sid, [])
+            leader_cand = next(
+                (m for m in win_mems if str(rows_by_sku[m].get("Stack_Role") or "").strip().lower() == "leader"),
+                win_mems[0],
+            )
+            leader_sku = leader_cand
+        else:
+            leader_sku = min(combined_skus, key=_is_confirmed_rank)
+            ex_sid = sku_stack_id.get(leader_sku, "")
+            target_stack_id = ex_sid or make_stack_id(clean_b, leader_sku)
+
+        leader_row = rows_by_sku[leader_sku]
+        m_leader = items_meta.setdefault(leader_sku, {"sku": leader_sku, "batch_name": clean_b})
+        leader_row["Stack_ID"] = target_stack_id
+        leader_row["Stack_Role"] = "leader"
+        leader_row["Stack_Detached"] = "False"
+        m_leader["stack_id"] = target_stack_id
+        m_leader["stack_role"] = "leader"
+        m_leader["stack_updated_at"] = now_iso
+        m_leader.pop("stack_detached", None)
+        m_leader.pop("kicked_out_of_stack", None)
+        m_leader.pop("detached_from_identity", None)
+        m_leader["stack_discrepancy"] = False
+        m_leader.pop("stack_discrepancy_score", None)
+
+        leader_ident = {
+            "Set": str(leader_row.get("Set") or ""),
+            "Subset_Parallel": str(leader_row.get("Subset_Parallel") or "Base"),
+            "Card_Number": str(leader_row.get("Card_Number") or ""),
+            "Player": str(leader_row.get("Player") or ""),
+        }
+
+        vacated_stack_ids: set[str] = set()
+        absorbed_stack_ids: list[str] = []
+        touched_skus: set[str] = {leader_sku}
+
+        # Include any pre-existing members of target_stack_id that weren't in combined_skus
+        for ex_m in stack_members_by_id.get(target_stack_id, []):
+            if ex_m not in seen_comb:
+                seen_comb.add(ex_m)
+                combined_skus.append(ex_m)
+
+        for ms in combined_skus:
+            if ms == leader_sku:
+                continue
+            mr = rows_by_sku[ms]
+            mm = items_meta.setdefault(ms, {"sku": ms, "batch_name": clean_b})
+            prev_sid = sku_stack_id.get(ms, "")
+            if prev_sid and prev_sid != target_stack_id:
+                vacated_stack_ids.add(prev_sid)
+                if prev_sid not in absorbed_stack_ids and len(stack_members_by_id.get(prev_sid, [])) > 1:
+                    absorbed_stack_ids.append(prev_sid)
+
+            prev_id_sig = (
+                str(mr.get("Set") or ""),
+                str(mr.get("Subset_Parallel") or "Base"),
+                str(mr.get("Card_Number") or ""),
+                str(mr.get("Player") or ""),
+            )
+            mr["Stack_ID"] = target_stack_id
+            mr["Stack_Role"] = "member"
+            mr["Stack_Detached"] = "False"
+            mm["stack_id"] = target_stack_id
+            mm["stack_role"] = "member"
+            mm["stack_updated_at"] = now_iso
+            mm.pop("stack_detached", None)
+            mm.pop("kicked_out_of_stack", None)
+            mm.pop("detached_from_identity", None)
+            mm["stack_discrepancy"] = False
+            mm.pop("stack_discrepancy_score", None)
+
+            # Prune leader identity from Excluded_Identities so restack won't split them apart
+            raw_excl = str(mr.get("Excluded_Identities") or "").strip()
+            if raw_excl:
+                try:
+                    excl_arr = json.loads(raw_excl)
+                    if isinstance(excl_arr, list):
+                        kept_excl = [
+                            ex for ex in excl_arr
+                            if isinstance(ex, dict) and not identity_matches_exclusion(leader_ident, [ex])
+                        ]
+                        mr["Excluded_Identities"] = json.dumps(kept_excl, ensure_ascii=False) if kept_excl else ""
+                        mm["excluded_identities"] = kept_excl
+                except Exception:
+                    pass
+
+            for id_col in STACK_PROPAGATED_IDENTITY_FIELDS:
+                if id_col == "Excluded_Identities":
+                    continue
+                if id_col in leader_row or id_col in fieldnames:
+                    mr[id_col] = str(leader_row.get(id_col, "") or "")
+
+            new_id_sig = (
+                str(mr.get("Set") or ""),
+                str(mr.get("Subset_Parallel") or "Base"),
+                str(mr.get("Card_Number") or ""),
+                str(mr.get("Player") or ""),
+            )
+            if new_id_sig != prev_id_sig:
+                _sync_member_filenames_preserving_own_assets(
+                    b_dir,
+                    mr,
+                    mm,
+                    set_name=str(leader_row.get("Set") or ""),
+                    subset_name=str(leader_row.get("Subset_Parallel") or "Base"),
+                    card_number=str(leader_row.get("Card_Number") or "0").lstrip("#"),
+                    player_name=str(leader_row.get("Player") or "Unknown Player"),
+                )
+            touched_skus.add(ms)
+
+        # Sequence target stack deterministically (leader=1, members=2..N by Scan_Order)
+        target_members_ordered = sorted(
+            [s for s in combined_skus if s != leader_sku],
+            key=lambda s: _row_scan_order_tuple(rows_by_sku[s], row_idx_by_sku[s]),
+        )
+        new_stack_cnt = 1 + len(target_members_ordered)
+        leader_row["Stack_Count"] = str(new_stack_cnt)
+        leader_row["Stack_Seq"] = "1"
+        m_leader["stack_count"] = new_stack_cnt
+        m_leader["stack_seq"] = 1
+
+        for seq_idx, tms in enumerate(target_members_ordered, start=2):
+            tmr = rows_by_sku[tms]
+            tmm = items_meta.setdefault(tms, {"sku": tms, "batch_name": clean_b})
+            tmr["Stack_ID"] = target_stack_id
+            tmr["Stack_Role"] = "member"
+            tmr["Stack_Count"] = str(new_stack_cnt)
+            tmr["Stack_Seq"] = str(seq_idx)
+            tmm["stack_id"] = target_stack_id
+            tmm["stack_role"] = "member"
+            tmm["stack_count"] = new_stack_cnt
+            tmm["stack_seq"] = seq_idx
+            touched_skus.add(tms)
+
+        # Rebalance any vacated former stacks
+        for old_sid in vacated_stack_ids:
+            rem_old = sorted(
+                [
+                    (idx_r, r)
+                    for idx_r, r in enumerate(rows)
+                    if str(r.get("Stack_ID") or "").strip() == old_sid
+                ],
+                key=lambda pair: _row_scan_order_tuple(pair[1], pair[0]),
+            )
+            for seq_o, (_, orow) in enumerate(rem_old, start=1):
+                osku = str(orow.get("SKU") or "").strip()
+                orole = "leader" if seq_o == 1 else "member"
+                orow["Stack_Role"] = orole
+                orow["Stack_Count"] = str(len(rem_old))
+                orow["Stack_Seq"] = str(seq_o)
+                om = items_meta.setdefault(osku, {"sku": osku, "batch_name": clean_b})
+                om["stack_role"] = orole
+                om["stack_count"] = len(rem_old)
+                om["stack_seq"] = seq_o
+                touched_skus.add(osku)
+
+        write_manifest_csv_rows(man_p, fieldnames, rows)
+        save_batch_items_metadata(b_dir, items_meta)
+        _sync_sqlite_stack_rows(clean_b, rows_by_sku, items_meta, sorted(touched_skus), db_path=db_path)
+
+    out_cards = [hydrate_card_dict(r, clean_b, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
+    enrich_batch_cards_for_guided_review(b_dir, clean_b, out_cards, items_meta, include_subset_options=False)
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": clean_b,
+        "stack_id": target_stack_id,
+        "leader_sku": leader_sku,
+        "stack_count": new_stack_cnt,
+        "member_skus": [leader_sku] + target_members_ordered,
+        "absorbed_stack_ids": absorbed_stack_ids,
+        "mode": mode,
+        "cards": out_cards,
+    }
+
+
 def restack_batch_skus(
     batches_dir: Path,
     b_name: str,
@@ -5574,6 +5905,10 @@ def park_batch_cards(
                 if not src_f.is_file():
                     return False
                 if src_f.resolve() == dst_f.resolve():
+                    if os.name == "nt" and src_f.name != dst_f.name and src_f.parent.resolve() == dst_f.parent.resolve():
+                        if case_safe_rename_path(src_f, dst_f):
+                            moved_files_count += 1
+                            return True
                     return True
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
                 if move:
@@ -6190,6 +6525,8 @@ def cardsight_identify_batch_skus(
 # ==============================================================================
 # v0.28.0-beta.2 — <5ms SET LIBRARY PARALLEL PREVIEW & <15ms FAST DEEP-DIVE SAVE
 # ==============================================================================
+from collections import OrderedDict
+
 _SET_LIB_ROOT_MAP_LOCK = threading.Lock()
 _SET_LIB_ROOT_MAP_CACHE: dict[tuple[str, int], dict[str, Path]] = {}
 
@@ -6198,7 +6535,28 @@ _SET_LIB_PARALLEL_IDX_CACHE: dict[tuple[str, int], list[dict[str, Any]]] = {}
 _SET_LIB_GROUPED_CARD_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
 
 _IMG_PIXEL_AREA_LOCK = threading.Lock()
-_IMG_PIXEL_AREA_CACHE: dict[tuple[str, int, int], int] = {}
+_IMG_PIXEL_AREA_CACHE: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+
+_SINGLEFLIGHT_GUARD_LOCK = threading.Lock()
+_SINGLEFLIGHT_LOCKS: dict[Any, threading.Lock] = {}
+
+_CARD_PARALLELS_MAP_LOCK = threading.Lock()
+_CARD_PARALLELS_MAP_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+
+
+def _get_singleflight_lock(namespace: str, key: Any) -> threading.Lock:
+    lk_key = (namespace, key)
+    with _SINGLEFLIGHT_GUARD_LOCK:
+        lk = _SINGLEFLIGHT_LOCKS.get(lk_key)
+        if lk is None:
+            if len(_SINGLEFLIGHT_LOCKS) > 512:
+                # Prune unlocked entries to keep dict bounded
+                for k_old in list(_SINGLEFLIGHT_LOCKS.keys())[:256]:
+                    if not _SINGLEFLIGHT_LOCKS[k_old].locked():
+                        _SINGLEFLIGHT_LOCKS.pop(k_old, None)
+            lk = threading.Lock()
+            _SINGLEFLIGHT_LOCKS[lk_key] = lk
+        return lk
 
 _LEGACY_TEMPLATE_FILENAME_RE = re.compile(
     r"^(.+?)_\[([^\]]+)\]_#?([^_\[\]]+)_(.+?)(?:_\[([^\]]+)\])?_([FBC])\.(?:jpe?g|png|webp)$",
@@ -6574,41 +6932,47 @@ def get_set_checklist_cid_index(
                 if hit is not None:
                     _SET_CHECKLIST_CID_CACHE.move_to_end(ck)
                     return hit
-            rows_parsed: list[dict[str, str]] = []
-            try:
-                with open(set_csv, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
-                    for row in csv.DictReader(f):
-                        if not isinstance(row, dict):
-                            continue
-                        cn_v = str(row.get("Card Number") or row.get("Card_Number") or "").strip().lstrip("#")
-                        if not cn_v:
-                            continue
-                        rows_parsed.append(
-                            {
-                                "set": str(row.get("Set") or set_clean),
-                                "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
-                                "parallel": str(row.get("Parallel") or ""),
-                                "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
-                                "attributes": str(row.get("Attributes") or ""),
-                                "subset_family": str(row.get("Subset_Family") or ""),
-                                "subset_tier": str(row.get("Subset_Tier") or ""),
-                                "card_number": cn_v,
-                                "player": str(row.get("Player") or ""),
-                                "cid": extract_checklist_row_cid(row),
-                            }
-                        )
-            except Exception:
-                rows_parsed = []
-            built = _build_cid_index_from_raw_rows(set_clean, rows_parsed)
-            with _SET_CHECKLIST_CID_LOCK:
-                stale = [k for k in _SET_CHECKLIST_CID_CACHE if k[0] == target_s_key and k[1] == ck[1] and k != ck]
-                for sk_d in stale:
-                    _SET_CHECKLIST_CID_CACHE.pop(sk_d, None)
-                _SET_CHECKLIST_CID_CACHE[ck] = built
-                _SET_CHECKLIST_CID_CACHE.move_to_end(ck)
-                while len(_SET_CHECKLIST_CID_CACHE) > 64:
-                    _SET_CHECKLIST_CID_CACHE.popitem(last=False)
-            return built
+            with _get_singleflight_lock("cid_csv", ck):
+                with _SET_CHECKLIST_CID_LOCK:
+                    hit = _SET_CHECKLIST_CID_CACHE.get(ck)
+                    if hit is not None:
+                        _SET_CHECKLIST_CID_CACHE.move_to_end(ck)
+                        return hit
+                rows_parsed: list[dict[str, str]] = []
+                try:
+                    with open(set_csv, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                        for row in csv.DictReader(f):
+                            if not isinstance(row, dict):
+                                continue
+                            cn_v = str(row.get("Card Number") or row.get("Card_Number") or "").strip().lstrip("#")
+                            if not cn_v:
+                                continue
+                            rows_parsed.append(
+                                {
+                                    "set": str(row.get("Set") or set_clean),
+                                    "subset": str(row.get("Subset") or row.get("Subset_Parallel") or "Base"),
+                                    "parallel": str(row.get("Parallel") or ""),
+                                    "print_run": str(row.get("Print Run") or row.get("Print_Run") or ""),
+                                    "attributes": str(row.get("Attributes") or ""),
+                                    "subset_family": str(row.get("Subset_Family") or ""),
+                                    "subset_tier": str(row.get("Subset_Tier") or ""),
+                                    "card_number": cn_v,
+                                    "player": str(row.get("Player") or ""),
+                                    "cid": extract_checklist_row_cid(row),
+                                }
+                            )
+                except Exception:
+                    rows_parsed = []
+                built = _build_cid_index_from_raw_rows(set_clean, rows_parsed)
+                with _SET_CHECKLIST_CID_LOCK:
+                    stale = [k for k in _SET_CHECKLIST_CID_CACHE if k[0] == target_s_key and k[1] == ck[1] and k != ck]
+                    for sk_d in stale:
+                        _SET_CHECKLIST_CID_CACHE.pop(sk_d, None)
+                    _SET_CHECKLIST_CID_CACHE[ck] = built
+                    _SET_CHECKLIST_CID_CACHE.move_to_end(ck)
+                    while len(_SET_CHECKLIST_CID_CACHE) > 64:
+                        _SET_CHECKLIST_CID_CACHE.popitem(last=False)
+                return built
 
     # 2. Master_Checklist.csv (single-flight per-set LRU cache; never materializes all sets at once)
     if eff_chk.is_file():
@@ -6817,70 +7181,76 @@ def _index_set_library_folder_for_preview(base_dir: Path, s_dir: Path) -> list[d
         if cached is not None:
             return cached
 
-    rel_prefix = s_dir.relative_to(base_dir).as_posix()
-    entries: list[dict[str, Any]] = []
-    valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
-    try:
-        with os.scandir(s_dir) as it:
-            for ent in it:
-                if not ent.is_file():
-                    continue
-                fname = ent.name
-                suf = os.path.splitext(fname)[1].lower()
-                if suf not in valid_exts:
-                    continue
-                parsed = _parse_set_library_filename_any(fname)
-                if not parsed:
-                    continue
-                side_c = str(parsed.get("side") or "").upper()
-                if side_c not in ("F", "B"):
-                    continue
-                try:
-                    st_f = ent.stat()
-                    b_size = int(st_f.st_size)
-                    f_mtime = int(st_f.st_mtime_ns)
-                except OSError:
-                    b_size = 0
-                    f_mtime = 0
-                cnum_s = str(parsed.get("card_number") or "").lstrip("#").strip()
-                cid_clean = clean_valid_tcdb_cid(parsed.get("cid") or "")
-                entries.append(
-                    {
-                        "abs_path": ent.path,
-                        "rel_posix": f"{rel_prefix}/{fname}" if rel_prefix and rel_prefix != "." else fname,
-                        "name": fname,
-                        "subset": str(parsed.get("subset") or "Base"),
-                        "subset_bracket": str(parsed.get("subset_bracket") or parsed.get("subset") or ""),
-                        "card_number": cnum_s,
-                        "cnum_norm": norm(cnum_s),
-                        "player": str(parsed.get("player") or "").strip(),
-                        "id_tag": str(parsed.get("id_tag") or ""),
-                        "cid": cid_clean,
-                        "side": side_c,
-                        "byte_size": b_size,
-                        "mtime_ns": f_mtime,
-                    }
-                )
-    except OSError:
-        return []
+    with _get_singleflight_lock("idx_preview", ck):
+        with _SET_LIB_PARALLEL_IDX_LOCK:
+            cached = _SET_LIB_PARALLEL_IDX_CACHE.get(ck)
+            if cached is not None:
+                return cached
+        rel_prefix = s_dir.relative_to(base_dir).as_posix()
+        entries: list[dict[str, Any]] = []
+        valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        try:
+            with os.scandir(s_dir) as it:
+                for ent in it:
+                    if not ent.is_file():
+                        continue
+                    fname = ent.name
+                    suf = os.path.splitext(fname)[1].lower()
+                    if suf not in valid_exts:
+                        continue
+                    parsed = _parse_set_library_filename_any(fname)
+                    if not parsed:
+                        continue
+                    side_c = str(parsed.get("side") or "").upper()
+                    if side_c not in ("F", "B"):
+                        continue
+                    try:
+                        st_f = ent.stat()
+                        b_size = int(st_f.st_size)
+                        f_mtime = int(st_f.st_mtime_ns)
+                    except OSError:
+                        b_size = 0
+                        f_mtime = 0
+                    cnum_s = str(parsed.get("card_number") or "").lstrip("#").strip()
+                    cid_clean = clean_valid_tcdb_cid(parsed.get("cid") or "")
+                    entries.append(
+                        {
+                            "abs_path": ent.path,
+                            "rel_posix": f"{rel_prefix}/{fname}" if rel_prefix and rel_prefix != "." else fname,
+                            "name": fname,
+                            "subset": str(parsed.get("subset") or "Base"),
+                            "subset_bracket": str(parsed.get("subset_bracket") or parsed.get("subset") or ""),
+                            "card_number": cnum_s,
+                            "cnum_norm": norm(cnum_s),
+                            "player": str(parsed.get("player") or "").strip(),
+                            "id_tag": str(parsed.get("id_tag") or ""),
+                            "cid": cid_clean,
+                            "side": side_c,
+                            "byte_size": b_size,
+                            "mtime_ns": f_mtime,
+                        }
+                    )
+        except OSError:
+            return []
 
-    entries.sort(key=lambda e: e["name"])
-    with _SET_LIB_PARALLEL_IDX_LOCK:
-        stale = [k for k in _SET_LIB_PARALLEL_IDX_CACHE if k[0] == ck[0] and k != ck]
-        for sk_del in stale:
-            _SET_LIB_PARALLEL_IDX_CACHE.pop(sk_del, None)
-        if len(_SET_LIB_PARALLEL_IDX_CACHE) > 256:
-            _SET_LIB_PARALLEL_IDX_CACHE.clear()
-        _SET_LIB_PARALLEL_IDX_CACHE[ck] = entries
-    return entries
+        entries.sort(key=lambda e: e["name"])
+        with _SET_LIB_PARALLEL_IDX_LOCK:
+            stale = [k for k in _SET_LIB_PARALLEL_IDX_CACHE if k[0] == ck[0] and k != ck]
+            for sk_del in stale:
+                _SET_LIB_PARALLEL_IDX_CACHE.pop(sk_del, None)
+            if len(_SET_LIB_PARALLEL_IDX_CACHE) > 256:
+                _SET_LIB_PARALLEL_IDX_CACHE.clear()
+            _SET_LIB_PARALLEL_IDX_CACHE[ck] = entries
+        return entries
 
 
 def _get_cached_image_pixel_area(abs_path: str, mtime_ns: int, byte_size: int) -> int:
     key = (abs_path, mtime_ns, byte_size)
     with _IMG_PIXEL_AREA_LOCK:
         hit = _IMG_PIXEL_AREA_CACHE.get(key)
-    if hit is not None:
-        return hit
+        if hit is not None:
+            _IMG_PIXEL_AREA_CACHE.move_to_end(key)
+            return hit
     area = 0
     try:
         from PIL import Image
@@ -6890,9 +7260,10 @@ def _get_cached_image_pixel_area(abs_path: str, mtime_ns: int, byte_size: int) -
     except Exception:
         area = 0
     with _IMG_PIXEL_AREA_LOCK:
-        if len(_IMG_PIXEL_AREA_CACHE) > 4096:
-            _IMG_PIXEL_AREA_CACHE.clear()
         _IMG_PIXEL_AREA_CACHE[key] = area
+        _IMG_PIXEL_AREA_CACHE.move_to_end(key)
+        while len(_IMG_PIXEL_AREA_CACHE) > 4096:
+            _IMG_PIXEL_AREA_CACHE.popitem(last=False)
     return area
 
 
@@ -6929,73 +7300,78 @@ def _get_grouped_set_library_index_cached(base_dir: Path, s_dir: Path) -> dict[s
         if hit is not None:
             return hit
 
-    entries = _index_set_library_folder_for_preview(base_dir, s_dir)
-    by_cid: dict[str, dict[str, dict[str, Any]]] = {}
-    by_cnum: dict[str, list[dict[str, Any]]] = {}
-    by_rel: dict[str, dict[str, Any]] = {}
-    fronts_by_sub: dict[str, dict[str, Any]] = {}
-    backs_by_sub_cn: dict[tuple[str, str], dict[str, Any]] = {}
-    rel_set: set[str] = set()
+    with _get_singleflight_lock("grouped_idx", ck):
+        with _SET_LIB_PARALLEL_IDX_LOCK:
+            hit = _SET_LIB_GROUPED_CARD_CACHE.get(ck)
+            if hit is not None:
+                return hit
+        entries = _index_set_library_folder_for_preview(base_dir, s_dir)
+        by_cid: dict[str, dict[str, dict[str, Any]]] = {}
+        by_cnum: dict[str, list[dict[str, Any]]] = {}
+        by_rel: dict[str, dict[str, Any]] = {}
+        fronts_by_sub: dict[str, dict[str, Any]] = {}
+        backs_by_sub_cn: dict[tuple[str, str], dict[str, Any]] = {}
+        rel_set: set[str] = set()
 
-    for it in entries:
-        rel_p = it["rel_posix"]
-        rel_set.add(rel_p)
-        by_rel[rel_p] = it
-        cid_c = str(it.get("cid") or "")
-        side_c = it["side"]
-        if cid_c:
-            pair = by_cid.setdefault(cid_c, {})
-            prev_c = pair.get(side_c)
-            if prev_c is None or int(it["byte_size"]) > int(prev_c["byte_size"]):
-                pair[side_c] = it
-        cn_n = it["cnum_norm"]
-        sub_s = it["subset"]
-        if cn_n:
-            by_cnum.setdefault(cn_n, []).append(it)
-        if side_c == "F":
-            cur_best = fronts_by_sub.get(sub_s)
-            if cur_best is None or int(it["byte_size"]) > int(cur_best["byte_size"]):
-                fronts_by_sub[sub_s] = it
-        elif side_c == "B" and cn_n:
-            bk = (sub_s, cn_n)
-            cur_b = backs_by_sub_cn.get(bk)
-            if cur_b is None or int(it["byte_size"]) > int(cur_b["byte_size"]):
-                backs_by_sub_cn[bk] = it
+        for it in entries:
+            rel_p = it["rel_posix"]
+            rel_set.add(rel_p)
+            by_rel[rel_p] = it
+            cid_c = str(it.get("cid") or "")
+            side_c = it["side"]
+            if cid_c:
+                pair = by_cid.setdefault(cid_c, {})
+                prev_c = pair.get(side_c)
+                if prev_c is None or int(it["byte_size"]) > int(prev_c["byte_size"]):
+                    pair[side_c] = it
+            cn_n = it["cnum_norm"]
+            sub_s = it["subset"]
+            if cn_n:
+                by_cnum.setdefault(cn_n, []).append(it)
+            if side_c == "F":
+                cur_best = fronts_by_sub.get(sub_s)
+                if cur_best is None or int(it["byte_size"]) > int(cur_best["byte_size"]):
+                    fronts_by_sub[sub_s] = it
+            elif side_c == "B" and cn_n:
+                bk = (sub_s, cn_n)
+                cur_b = backs_by_sub_cn.get(bk)
+                if cur_b is None or int(it["byte_size"]) > int(cur_b["byte_size"]):
+                    backs_by_sub_cn[bk] = it
 
-    best_sibling_by_subset: dict[str, dict[str, Any]] = {}
-    for sub_s, best_f in fronts_by_sub.items():
-        sib_b = backs_by_sub_cn.get((sub_s, best_f["cnum_norm"]))
-        sib_num = str(best_f.get("card_number") or "").lstrip("#").strip() or "?"
-        sib_plr = str(best_f.get("player") or "").strip()
-        best_sibling_by_subset[sub_s] = {
-            "front_url": _to_static_template_url(best_f["rel_posix"]),
-            "back_url": _to_static_template_url(sib_b["rel_posix"]) if sib_b is not None else "",
-            "front_rel": best_f["rel_posix"],
-            "back_rel": sib_b["rel_posix"] if sib_b is not None else "",
-            "exact_card_match": False,
-            "match_type": "parallel_sample",
-            "sample_card_number": sib_num,
-            "sample_player": sib_plr,
-            "sample_label": f"Parallel Sample (#{sib_num} {sib_plr})".strip() if sib_plr else f"Parallel Sample (#{sib_num})",
+        best_sibling_by_subset: dict[str, dict[str, Any]] = {}
+        for sub_s, best_f in fronts_by_sub.items():
+            sib_b = backs_by_sub_cn.get((sub_s, best_f["cnum_norm"]))
+            sib_num = str(best_f.get("card_number") or "").lstrip("#").strip() or "?"
+            sib_plr = str(best_f.get("player") or "").strip()
+            best_sibling_by_subset[sub_s] = {
+                "front_url": _to_static_template_url(best_f["rel_posix"]),
+                "back_url": _to_static_template_url(sib_b["rel_posix"]) if sib_b is not None else "",
+                "front_rel": best_f["rel_posix"],
+                "back_rel": sib_b["rel_posix"] if sib_b is not None else "",
+                "exact_card_match": False,
+                "match_type": "parallel_sample",
+                "sample_card_number": sib_num,
+                "sample_player": sib_plr,
+                "sample_label": f"Parallel Sample (#{sib_num} {sib_plr})".strip() if sib_plr else f"Parallel Sample (#{sib_num})",
+            }
+
+        grouped = {
+            "entries": entries,
+            "by_cid": by_cid,
+            "by_cnum": by_cnum,
+            "by_rel": by_rel,
+            "best_sibling_by_subset": best_sibling_by_subset,
+            "distinct_subsets": sorted(fronts_by_sub.keys()),
+            "rel_set": rel_set,
         }
-
-    grouped = {
-        "entries": entries,
-        "by_cid": by_cid,
-        "by_cnum": by_cnum,
-        "by_rel": by_rel,
-        "best_sibling_by_subset": best_sibling_by_subset,
-        "distinct_subsets": sorted(fronts_by_sub.keys()),
-        "rel_set": rel_set,
-    }
-    with _SET_LIB_PARALLEL_IDX_LOCK:
-        stale = [k for k in _SET_LIB_GROUPED_CARD_CACHE if k[0] == ck[0] and k != ck]
-        for sk_del in stale:
-            _SET_LIB_GROUPED_CARD_CACHE.pop(sk_del, None)
-        if len(_SET_LIB_GROUPED_CARD_CACHE) > 256:
-            _SET_LIB_GROUPED_CARD_CACHE.clear()
-        _SET_LIB_GROUPED_CARD_CACHE[ck] = grouped
-    return grouped
+        with _SET_LIB_PARALLEL_IDX_LOCK:
+            stale = [k for k in _SET_LIB_GROUPED_CARD_CACHE if k[0] == ck[0] and k != ck]
+            for sk_del in stale:
+                _SET_LIB_GROUPED_CARD_CACHE.pop(sk_del, None)
+            if len(_SET_LIB_GROUPED_CARD_CACHE) > 256:
+                _SET_LIB_GROUPED_CARD_CACHE.clear()
+            _SET_LIB_GROUPED_CARD_CACHE[ck] = grouped
+        return grouped
 
 
 def _entry_belongs_to_other_subset_by_cid(
@@ -7202,7 +7578,33 @@ def _resolve_card_parallel_strict(
             "base_back_url": base_b_url,
         }
 
-    # Rule 3: Honest Fallback — real downloaded sibling of THIS exact `(Set, Subset_Parallel)`
+    # Rule 3: Honest Fallback — real downloaded sibling of THIS exact `(Set, Subset_Parallel)`.
+    # NEVER substitute an unrelated Base card when Base is missing, and NEVER substitute an unrelated
+    # card when the checklist proves `(target_sub_canon, target_cnum_norm)` does not exist in this set.
+    base_canon = canonical_subset_key("Base", set_clean)
+    has_row_sub_cnum = cid_idx.get("has_row_sub_cnum") or set()
+    subsets_by_cnum = cid_idx.get("subsets_by_cnum") or {}
+    cnum_known_in_chk = bool(target_cnum_norm and target_cnum_norm in subsets_by_cnum)
+    pair_exists_in_chk = bool(not target_cnum_norm or cid_idx.get("empty") or (target_sub_canon, target_cnum_norm) in has_row_sub_cnum)
+
+    if target_sub_canon == base_canon or (cnum_known_in_chk and not pair_exists_in_chk):
+        has_base = bool(base_f_url or base_b_url)
+        return {
+            "front_url": "",
+            "back_url": "",
+            "front_rel": "",
+            "back_rel": "",
+            "cid": "",
+            "cid_tag": "",
+            "exact_card_match": False,
+            "match_type": "base_fallback" if (has_base and target_sub_canon != base_canon) else "none",
+            "sample_card_number": "",
+            "sample_player": "",
+            "sample_label": "",
+            "base_front_url": base_f_url,
+            "base_back_url": base_b_url,
+        }
+
     by_cid = grouped.get("by_cid") or {}
     sib_candidates: list[tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str, str]] = []
     cid_rows_for_sub = (cid_idx.get("cids_by_subset") or {}).get(target_sub_canon) or []
@@ -7261,19 +7663,12 @@ def _resolve_card_parallel_strict(
             sib_candidates.append((sf, sb, sib_num, sib_plr, str(sf.get("cid") or "")))
 
     if sib_candidates:
-        check_px_sib = len(sib_candidates) > 1
-
-        def _sib_rank(cand: tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str, str]) -> tuple[int, int, int, int]:
+        def _sib_rank(cand: tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str, str]) -> tuple[int, int, int]:
             sf, sb, _, _, _ = cand
             has_f = 1 if sf is not None else 0
-            px = (
-                _get_cached_image_pixel_area(sf["abs_path"], sf["mtime_ns"], sf["byte_size"])
-                if (check_px_sib and sf is not None)
-                else 0
-            )
             has_b = 1 if sb is not None else 0
             b_sz = int((sf or sb)["byte_size"]) if (sf or sb) is not None else 0
-            return (has_f, px, has_b, b_sz)
+            return (has_f, has_b, b_sz)
 
         best_sf, best_sb, sib_num, sib_plr, sib_cid = max(sib_candidates, key=_sib_rank)
         sib_num_disp = sib_num or "?"
@@ -7434,7 +7829,27 @@ def resolve_card_parallels_map(
     cid_idx = get_set_checklist_cid_index(set_clean)
     target_cnum_norm = norm(clean_cn)
 
-    # Collect all canonical candidate subset names cleanly (CID-mapped FIRST to avoid 42-char truncation noise)
+    try:
+        dir_mt_ns = int(s_dir.stat().st_mtime_ns)
+    except OSError:
+        dir_mt_ns = 0
+    extra_sig = tuple(sorted(str(x or "").strip().lower() for x in (extra_subsets or []) if str(x or "").strip()))
+    map_ck = (
+        os.path.normcase(str(s_dir.resolve())),
+        dir_mt_ns,
+        target_cnum_norm,
+        len(cid_idx.get("subsets") or []),
+        extra_sig,
+    )
+    with _CARD_PARALLELS_MAP_LOCK:
+        cached_map = _CARD_PARALLELS_MAP_CACHE.get(map_ck)
+        if cached_map is not None:
+            _CARD_PARALLELS_MAP_CACHE.move_to_end(map_ck)
+            return cached_map
+
+    # Collect canonical candidate subset names:
+    # When the card number exists in the checklist, scope to that card's checklist subsets (+ extra_subsets)
+    # instead of scanning all 300+ unrelated subsets in the set.
     candidate_subsets: list[str] = []
     seen_sub_low: set[str] = set()
 
@@ -7447,25 +7862,29 @@ def resolve_card_parallels_map(
             seen_sub_low.add(kl)
             candidate_subsets.append(s_c)
 
-    if target_cnum_norm:
-        for s_c in (cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or []:
+    cnum_subs = (cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or [] if target_cnum_norm else []
+    if cnum_subs:
+        for s_c in cnum_subs:
             _add_sub(s_c)
-    for s_c in (cid_idx.get("subsets") or []):
-        _add_sub(s_c)
-    for s_c in ram_chk_subs:
-        _add_sub(s_c)
-    for s_c in (extra_subsets or []):
-        _add_sub(s_c)
+        for s_c in (extra_subsets or []):
+            _add_sub(s_c)
+    else:
+        for s_c in (cid_idx.get("subsets") or []):
+            _add_sub(s_c)
+        for s_c in ram_chk_subs:
+            _add_sub(s_c)
+        for s_c in (extra_subsets or []):
+            _add_sub(s_c)
 
-    row_by_cid = cid_idx.get("row_by_cid") or {}
-    for it in grouped.get("entries") or []:
-        ent_cid = str(it.get("cid") or "")
-        if ent_cid and ent_cid in row_by_cid:
-            _add_sub(row_by_cid[ent_cid].get("subset"))
-        else:
-            raw_br = str(it.get("subset_bracket") or it.get("subset") or "")
-            if len(raw_br) < 40 or cid_idx.get("empty"):
-                _add_sub(it.get("subset"))
+        row_by_cid = cid_idx.get("row_by_cid") or {}
+        for it in grouped.get("entries") or []:
+            ent_cid = str(it.get("cid") or "")
+            if ent_cid and ent_cid in row_by_cid:
+                _add_sub(row_by_cid[ent_cid].get("subset"))
+            else:
+                raw_br = str(it.get("subset_bracket") or it.get("subset") or "")
+                if len(raw_br) < 40 or cid_idx.get("empty"):
+                    _add_sub(it.get("subset"))
 
     # Cache base URLs by resolved base_sub_name so we don't recompute per parallel
     base_url_cache: dict[str, tuple[str, str]] = {}
@@ -7529,7 +7948,7 @@ def resolve_card_parallels_map(
             if nk and nk not in combined_map:
                 combined_map[nk] = val_d
 
-    return {
+    out_map = {
         "ok": True,
         "success": True,
         "set_name": set_clean,
@@ -7539,6 +7958,12 @@ def resolve_card_parallels_map(
         "normalized": normalized_map,
         "map": combined_map,
     }
+    with _CARD_PARALLELS_MAP_LOCK:
+        _CARD_PARALLELS_MAP_CACHE[map_ck] = out_map
+        _CARD_PARALLELS_MAP_CACHE.move_to_end(map_ck)
+        while len(_CARD_PARALLELS_MAP_CACHE) > 512:
+            _CARD_PARALLELS_MAP_CACHE.popitem(last=False)
+    return out_map
 
 
 _SN_SERIAL_CUE_RE = re.compile(
@@ -8112,6 +8537,7 @@ def enrich_batch_cards_for_guided_review(
     grouped_by_set: dict[str, Optional[dict[str, Any]]] = {}
     cid_idx_by_set: dict[str, dict[str, Any]] = {}
     b_enc = _url_quote(str(b_name or b_dir.name), safe="")
+    batch_mtimes_low = {k.lower(): v for k, v in batch_mtimes.items()} if os.name == "nt" else {}
 
     for card in cards:
         sku_s = str(card.get("SKU") or "").strip()
@@ -8144,7 +8570,7 @@ def enrich_batch_cards_for_guided_review(
             if not p_mt and file_nm:
                 st = Path(file_nm).stem
                 p_mt = prev_mtimes.get(f"{st}_preview.webp", 0) or batch_mtimes.get(f"{st}_preview.webp", 0)
-            full_mt = batch_mtimes.get(file_nm, 0) if file_nm else 0
+            full_mt = batch_mtimes.get(file_nm, 0) or (batch_mtimes_low.get(file_nm.lower(), 0) if os.name == "nt" else 0) if file_nm else 0
             comb_mt = max(p_mt, full_mt)
             v_qs = f"?v={comb_mt}" if comb_mt > 0 else ""
             if file_nm:
@@ -8158,7 +8584,7 @@ def enrich_batch_cards_for_guided_review(
 
         f_mt, scan_f_url = _resolve_side_mtime_and_url("F", f_file)
         b_mt, scan_b_url = _resolve_side_mtime_and_url("B", b_file)
-        c_mt = batch_mtimes.get(c_file, 0) if c_file else 0
+        c_mt = (batch_mtimes.get(c_file, 0) or (batch_mtimes_low.get(c_file.lower(), 0) if os.name == "nt" else 0)) if c_file else 0
         c_v_qs = f"?v={c_mt}" if c_mt > 0 else ""
         corners_url = f"/static/batches/{b_enc}/{_url_quote(c_file, safe='')}{c_v_qs}" if (c_file and c_mt > 0) else ""
 
@@ -8896,6 +9322,20 @@ def _spawn_async_deep_dive_regrade_task(
     sku_lock = _get_deep_dive_sku_lock(lock_key)
 
     def _worker() -> None:
+        bg_rid = ""
+        try:
+            from Core.maintenance_scheduler import register_background_task, finish_background_task
+
+            bg_rid = register_background_task(
+                task_id=f"deep_dive_regrade_{sku}",
+                job_type="deep_dive_regrade",
+                title=f"Deep-Dive Re-Grade ({sku})",
+                icon="🔬",
+                trigger="background",
+                detail=f"Re-rendering & grading {sku}...",
+            )
+        except Exception:
+            bg_rid = ""
         try:
             with sku_lock:
                 from PIL import Image
@@ -9041,6 +9481,11 @@ def _spawn_async_deep_dive_regrade_task(
                                         rws[r_i]["Corners_File"] = eff_c_path.name
                                     _write_inventory_csv_fast(inv_p, fns, rws, idx_m)
         finally:
+            if bg_rid:
+                try:
+                    finish_background_task(bg_rid, status="COMPLETED", detail=f"Finished re-grade for {sku}")
+                except Exception:
+                    pass
             with _DEEP_DIVE_IDLE_COND:
                 _ACTIVE_DEEP_DIVE_THREADS.discard(threading.current_thread())
                 _DEEP_DIVE_IDLE_COND.notify_all()
@@ -10588,9 +11033,10 @@ def guided_undo(batches_dir: Path | str, b_name: Optional[str] = None, *, db_pat
                 old_fn = str(prev.get(col) or "").strip()
                 if cur_fn and old_fn and cur_fn != old_fn:
                     src_p, dst_p = best_dir / cur_fn, best_dir / old_fn
+                    is_case_only_u = cur_fn.lower() == old_fn.lower()
                     try:
-                        if src_p.is_file() and not dst_p.exists():
-                            os.replace(str(src_p), str(dst_p))
+                        if src_p.is_file() and (is_case_only_u or not dst_p.exists()):
+                            case_safe_rename_path(src_p, dst_p)
                     except OSError:
                         pass
             rows[i] = {k: prev.get(k, "") for k in merged_fields}
@@ -10809,9 +11255,21 @@ def bulk_update_batch_cards(
                 row["Front_File"] = new_f
                 row["Back_File"] = new_b
                 row["Corners_File"] = new_c
+                renamed_materialized = False
+                for o_fn, n_fn in ((old_f, new_f), (old_b, new_b), (old_c, new_c)):
+                    if o_fn and n_fn and o_fn != n_fn:
+                        src_mat = b_dir / o_fn
+                        dst_mat = b_dir / n_fn
+                        is_case_mat = o_fn.lower() == n_fn.lower()
+                        if src_mat.is_file() and (is_case_mat or not dst_mat.exists()):
+                            try:
+                                if case_safe_rename_path(src_mat, dst_mat):
+                                    renamed_materialized = True
+                            except OSError:
+                                pass
                 m_e["deferred_front_file"] = new_f
                 m_e["deferred_back_file"] = new_b
-                m_e["pending_rename"] = True
+                m_e["pending_rename"] = not renamed_materialized
                 if (old_f, old_b, old_c) != (new_f, new_b, new_c):
                     renamed_count += 1
 
@@ -10819,6 +11277,7 @@ def bulk_update_batch_cards(
 
         write_manifest_csv_rows(man_p, fieldnames, rows)
         save_batch_items_metadata(b_dir, items_meta)
+        _guided_sqlite_sync_safe(b_name, rows, items_meta, updated_skus, None)
 
     out_cards = [hydrate_card_dict(r, b_name, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
     enrich_batch_cards_for_guided_review(b_dir, b_name, out_cards, items_meta, include_subset_options=False)

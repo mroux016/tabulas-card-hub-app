@@ -923,7 +923,7 @@ def handle_undo_memory_http_request(
             merged_rules = dict(current_rules) if isinstance(current_rules, dict) else {}
             if "auto_clean_on_rebuild" in body or "autoCleanOnRebuild" in body:
                 raw_ac = body.get("auto_clean_on_rebuild") if "auto_clean_on_rebuild" in body else body.get("autoCleanOnRebuild")
-                merged_rules["auto_clean_on_rebuild"] = _parse_bool(raw_ac, default=True)
+                merged_rules["auto_clean_on_rebuild"] = _parse_bool(raw_ac, default=False)
             if isinstance(body.get("categories"), dict):
                 prev_cats = dict(merged_rules.get("categories") or {})
                 for k, v in body["categories"].items():

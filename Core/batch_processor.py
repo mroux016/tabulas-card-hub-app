@@ -185,6 +185,7 @@ class ScanCardUnit:
     numeric_index: Optional[int] = None
     single_sided: bool = False
     has_explicit_fb_marker: bool = False
+    multifeed_whitelisted: bool = False
 
 
 @dataclass
@@ -929,10 +930,20 @@ def run_front_presweep(
             if should_stop_cb is not None and should_stop_cb():
                 if log_cb:
                     log_cb("  ⏭️ [Pre-Sweep] Skipped (stop requested).")
+                if out_dir is not None:
+                    try:
+                        atomic_write_json(Path(out_dir) / FRONT_PRESWEEP_SIDECAR, {"schema_version": 1, "skipped": True, "reason": "stop_requested", "by_source_key": {}, "by_front_name": {}})
+                    except Exception:
+                        pass
                 return {}
             if (time.perf_counter() - t0) > float(time_budget_s):
                 if log_cb:
                     log_cb(f"  ⏭️ [Pre-Sweep] Skipped (time budget {time_budget_s:.0f}s exceeded).")
+                if out_dir is not None:
+                    try:
+                        atomic_write_json(Path(out_dir) / FRONT_PRESWEEP_SIDECAR, {"schema_version": 1, "skipped": True, "reason": "time_budget_exceeded", "by_source_key": {}, "by_front_name": {}})
+                    except Exception:
+                        pass
                 return {}
             chunk = eff_units[c0 : c0 + FRONT_PRESWEEP_CHUNK]
             imgs = [loader(u) for u in chunk]
@@ -942,6 +953,11 @@ def run_front_presweep(
             elif str(backend) != backend_used:
                 if log_cb:
                     log_cb("  ⏭️ [Pre-Sweep] Skipped (embedding backend changed mid-sweep).")
+                if out_dir is not None:
+                    try:
+                        atomic_write_json(Path(out_dir) / FRONT_PRESWEEP_SIDECAR, {"schema_version": 1, "skipped": True, "reason": "backend_changed", "by_source_key": {}, "by_front_name": {}})
+                    except Exception:
+                        pass
                 return {}
             vectors.extend(list(vecs)[: len(chunk)] + [None] * max(0, len(chunk) - len(list(vecs))))
             if log_cb:
@@ -980,6 +996,11 @@ def run_front_presweep(
         if log_cb:
             try:
                 log_cb(f"  ⚠️ [Pre-Sweep] Skipped (non-fatal): {ps_err}")
+            except Exception:
+                pass
+        if out_dir is not None:
+            try:
+                atomic_write_json(Path(out_dir) / FRONT_PRESWEEP_SIDECAR, {"schema_version": 1, "skipped": True, "reason": f"error:{ps_err}", "by_source_key": {}, "by_front_name": {}})
             except Exception:
                 pass
         return {}
@@ -1977,6 +1998,7 @@ def process_scan_batch(
     from Core.market_engine import _load_pricing_strategy_settings
     from Core.multifeed_detector import (
         detect_multifeed_pair,
+        is_multifeed_allowlisted,
         quarantine_or_delete_multifeed_files,
     )
     from Core.neural_vision import flush_neural_embeddings_if_dirty
@@ -2198,6 +2220,7 @@ def _process_batch_v2_locked(
     from Core.market_engine import _load_pricing_strategy_settings
     from Core.multifeed_detector import (
         detect_multifeed_pair,
+        is_multifeed_allowlisted,
         quarantine_or_delete_multifeed_files,
     )
     from Core.neural_vision import flush_neural_embeddings_if_dirty
@@ -2375,7 +2398,7 @@ def _process_batch_v2_locked(
                 f"({len(active_root_df):,}/{len(root_df):,} root checklist row(s) compiled once in {batch_scope_setup_s*1000.0:.1f}ms)."
             )
 
-    next_sku_i = get_next_sku_int()
+    next_sku_i = 0 if _slice_mode else get_next_sku_int()
     copy_tracker: dict[str, int] = defaultdict(int)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     dpi_val = int(RUNTIME_CONFIG.get("scanner_dpi", 600))
@@ -2520,6 +2543,8 @@ def _process_batch_v2_locked(
                         "front_rel": str(cv_d.get("front_rel") or ""),
                         "back_rel": str(cv_d.get("back_rel") or ""),
                     }
+                    if isinstance(_worker_batch_memory, dict) and len(_worker_batch_memory) < 256:
+                        _worker_batch_memory[mk_tup] = batch_visual_memory[mk_tup]
     processed_unit_map: dict[str, str] = {}
     batch_geometry_manifest: dict[str, dict] = {}
     batch_items_metadata: dict[str, dict] = {}
@@ -2720,7 +2745,9 @@ def _process_batch_v2_locked(
 
     # v0.29.0-beta.9: Front-only pre-sweep (tentative `pre_cluster_id`s; never reorders scan order; fail-safe)
     presweep_sidecar: dict[str, Any] = {}
-    if total_units > 0:
+    _ps_mem_key = ("__presweep_checked__", str(batch_name or ""))
+    _ps_already_checked = isinstance(_worker_batch_memory, dict) and bool(_worker_batch_memory.get(_ps_mem_key))
+    if total_units > 0 and not (_slice_mode and _ps_already_checked):
         try:
             if _slice_mode:
                 presweep_sidecar = ensure_front_presweep_for_batch(
@@ -2729,6 +2756,8 @@ def _process_batch_v2_locked(
                     log_cb=log_cb,
                     should_stop_cb=should_stop_cb,
                 )
+                if isinstance(_worker_batch_memory, dict):
+                    _worker_batch_memory[_ps_mem_key] = True
             else:
                 presweep_sidecar = ensure_front_presweep_for_batch(
                     out_dir,
@@ -2736,6 +2765,11 @@ def _process_batch_v2_locked(
                     log_cb=log_cb,
                     should_stop_cb=should_stop_cb,
                 )
+        except Exception:
+            presweep_sidecar = {}
+    elif _slice_mode and _ps_already_checked:
+        try:
+            presweep_sidecar = load_front_presweep_sidecar(out_dir)
         except Exception:
             presweep_sidecar = {}
 
@@ -3061,9 +3095,17 @@ def _process_batch_v2_locked(
                 return True
 
             # 2c. Fast (<5ms) Pre-OCR / Pre-SKU Multifeed Check before spending OCR/DINOv2 time or allocating SKUs
+            _cur_pre_sku = str((cur_slice_meta or {}).get("preassigned_sku") or "").strip()
             _unit_mf_whitelisted = bool(
                 (cur_slice_meta or {}).get("multifeed_whitelisted")
                 or getattr(unit, "multifeed_whitelisted", False)
+                or is_multifeed_allowlisted(
+                    batch_name=batch_name,
+                    front_path=unit.front_path,
+                    back_path=unit.back_path,
+                    source_key=unit.source_key,
+                    sku=_cur_pre_sku,
+                )
             )
             if not _skip_pre_ocr_multifeed_check and not _unit_mf_whitelisted and not is_graded_batch and norm_card_size != "graded":
                 try:
@@ -3071,6 +3113,10 @@ def _process_batch_v2_locked(
                         front_raw,
                         None if unit.single_sided else back_raw,
                         batch_holder_hint=unit.holder_type,
+                        source_paths=(unit.front_path, unit.back_path),
+                        source_key=unit.source_key,
+                        batch_name=batch_name,
+                        sku=_cur_pre_sku,
                     )
                     if _handle_detected_multifeed(pre_mf_res):
                         continue
@@ -3308,6 +3354,10 @@ def _process_batch_v2_locked(
                                 None if unit.single_sided else back_oriented,
                                 batch_holder_hint=unit.holder_type,
                                 back_ocr_text=ocr_single_blob,
+                                source_paths=(unit.front_path, unit.back_path),
+                                source_key=unit.source_key,
+                                batch_name=batch_name,
+                                sku=_cur_pre_sku,
                             )
                     if isinstance(post_ocr_mf, dict) and _handle_detected_multifeed(post_ocr_mf):
                         continue
@@ -4506,6 +4556,7 @@ def _process_batch_v2_locked(
                 "Label_Printed": "False",
                 "Print Label": "No" if unit_is_graded else "Yes",
                 "Manual_Override": "",
+                "Ignore_Multifeed": "True" if _unit_mf_whitelisted else "",
                 "Card_Size": "graded" if unit_is_graded else effective_card_size,
                 "Is_Graded": "True" if unit_is_graded else "False",
                 "Grading_Company": grading_company if unit_is_graded else "",
@@ -4750,14 +4801,23 @@ def _process_batch_v2_locked(
             except Exception:
                 pass
         io_pool.shutdown(wait=True)
-        try:
-            vg._flush_border_sig_cache(force=True)
-        except Exception:
-            pass
-        try:
-            flush_neural_embeddings_if_dirty()
-        except Exception:
-            pass
+        if not _slice_mode:
+            try:
+                vg._flush_border_sig_cache(force=True)
+            except Exception:
+                pass
+            try:
+                flush_neural_embeddings_if_dirty()
+            except Exception:
+                pass
+        else:
+            try:
+                import Core.neural_vision as _nv_chk
+
+                if int(getattr(_nv_chk, "_MEM_EMBED_DIRTY_COUNT", 0) or 0) >= 500:
+                    flush_neural_embeddings_if_dirty()
+            except Exception:
+                pass
 
     if _slice_mode:
         if isinstance(_worker_batch_memory, dict):
@@ -4896,6 +4956,14 @@ def process_scan_micro_slice(
         u_obj = raw_it.get("unit")
         if not isinstance(u_obj, ScanCardUnit):
             u_obj = deserialize_scan_card_unit(raw_it.get("unit_dict") or u_obj or {})
+        u_dict_it = raw_it.get("unit_dict") if isinstance(raw_it.get("unit_dict"), dict) else {}
+        is_mf_wl = bool(
+            raw_it.get("multifeed_whitelisted")
+            or u_dict_it.get("multifeed_whitelisted")
+            or getattr(u_obj, "multifeed_whitelisted", False)
+        )
+        if is_mf_wl and hasattr(u_obj, "multifeed_whitelisted"):
+            u_obj.multifeed_whitelisted = True
         units.append(u_obj)
         slice_meta_list.append(
             {
@@ -4909,6 +4977,7 @@ def process_scan_micro_slice(
                 "stack_count": int(raw_it.get("stack_count", 1) or 1),
                 "excluded_identities": raw_it.get("excluded_identities") or [],
                 "allow_cardsight": bool(raw_it.get("allow_cardsight", allow_cardsight)),
+                "multifeed_whitelisted": is_mf_wl,
             }
         )
 

@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import cv2
-import fitz
 import numpy as np
+import pymupdf
 from PIL import Image
 
 from Core.config import (
@@ -1353,13 +1353,13 @@ def record_splitter_user_feedback(
 # ==============================================================================
 def _render_pdf_page_rgb(pdf_path: Path, page_idx: int, dpi: int) -> Optional[Image.Image]:
     try:
-        doc = fitz.open(str(pdf_path))
+        doc = pymupdf.open(str(pdf_path))
         if page_idx >= len(doc):
             doc.close()
             return None
         page = doc.load_page(page_idx)
         zoom = float(dpi) / 72.0
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         doc.close()
         return img
@@ -1458,7 +1458,7 @@ def stage_flatbed_pdfs_for_review(
         if "_FBCard" in pdf_p.stem:
             continue
         try:
-            doc = fitz.open(str(pdf_p))
+            doc = pymupdf.open(str(pdf_p))
             num_pages = len(doc)
             max_pt_dim = 0.0
             if num_pages >= 2:
@@ -1638,14 +1638,14 @@ def commit_staged_splitter_review(
             c_back = crop_oriented_box(p2_hi, _scale_box(bb, sx_b, sy_b))
 
             out_pdf = output_dir / f"{stem_name}_FBCard{pid:02d}.pdf"
-            new_doc = fitz.open()
+            new_doc = pymupdf.open()
             for side_im in (c_front, c_back):
                 buf = io.BytesIO()
                 side_im.save(buf, format="JPEG", quality=95)
                 w_pt = side_im.width * 72.0 / float(dpi_val)
                 h_pt = side_im.height * 72.0 / float(dpi_val)
                 page = new_doc.new_page(width=w_pt, height=h_pt)
-                page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=buf.getvalue())
+                page.insert_image(pymupdf.Rect(0, 0, w_pt, h_pt), stream=buf.getvalue())
             new_doc.save(str(out_pdf))
             new_doc.close()
             created_files.append(str(out_pdf))

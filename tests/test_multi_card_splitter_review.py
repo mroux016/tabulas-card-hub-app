@@ -457,7 +457,7 @@ class MultiCardSplitterReviewTests(unittest.TestCase):
 
     def test_expand_flatbed_pdfs_splits_all_sheet_pairs_in_multipage_pdf(self):
         """Multi-sheet flatbed PDF (6 pages = 3 sheet pairs) must split ALL pairs, not just pages 0-1."""
-        import fitz
+        import pymupdf
         import Core.vision_grader as vg
 
         batch_dir = self.root / "MultiSheetBatch"
@@ -482,7 +482,7 @@ class MultiCardSplitterReviewTests(unittest.TestCase):
             ],
         ]
 
-        doc = fitz.open()
+        doc = pymupdf.open()
         for specs in sheet_layouts:
             for _side in range(2):
                 im = _synthesize_flatbed_page(specs, page_size=(1200, 1500))
@@ -490,7 +490,7 @@ class MultiCardSplitterReviewTests(unittest.TestCase):
                 im.save(buf, format="JPEG", quality=92)
                 w_pt, h_pt = 612.0, 792.0  # US Letter (> 420pt flatbed threshold)
                 page = doc.new_page(width=w_pt, height=h_pt)
-                page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=buf.getvalue())
+                page.insert_image(pymupdf.Rect(0, 0, w_pt, h_pt), stream=buf.getvalue())
         doc.save(str(pdf_path))
         doc.close()
 
@@ -519,14 +519,14 @@ class MultiCardSplitterReviewTests(unittest.TestCase):
         for name in expected_names:
             out_p = batch_dir / name
             self.assertTrue(out_p.exists(), f"Missing split output {name}")
-            d = fitz.open(str(out_p))
+            d = pymupdf.open(str(out_p))
             self.assertEqual(len(d), 2)
             d.close()
 
     def test_fixture_multicard_pdf_all_sheets_and_zero_overlaps(self):
         """Verify real multi-sheet fixture PDF has zero overlapping boxes on all 8 pages and splits all 4 sheet pairs."""
         import shutil
-        import fitz
+        import pymupdf
         import Core.vision_grader as vg
 
         fixture_pdf = REPO_ROOT / "tests" / "fixtures" / "multicard_pdfs" / "Combined Test Batch (Scanned 061826).pdf"
@@ -535,11 +535,11 @@ class MultiCardSplitterReviewTests(unittest.TestCase):
 
         # Check zero overlaps on all 8 pages
         profile = self.fs.load_splitter_profile(self.profile_path)
-        doc = fitz.open(str(fixture_pdf))
+        doc = pymupdf.open(str(fixture_pdf))
         self.assertEqual(len(doc), 8)
         expected_counts = [9, 9, 6, 6, 6, 6, 6, 6]
         for page_idx in range(len(doc)):
-            pix = doc[page_idx].get_pixmap(matrix=fitz.Matrix(200.0 / 72.0, 200.0 / 72.0), alpha=False)
+            pix = doc[page_idx].get_pixmap(matrix=pymupdf.Matrix(200.0 / 72.0, 200.0 / 72.0), alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             boxes = self.fs.detect_cards_on_page(img, profile=profile)
             self.assertEqual(len(boxes), expected_counts[page_idx], f"Page {page_idx} box count mismatch")

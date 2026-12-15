@@ -780,7 +780,14 @@ def _compute_lanes_revision() -> str:
     import Core.config as _cfg
 
     h = hashlib.sha1()
-    h.update(f"c={_get_revision_counter('lanes')}|cp={_compute_checkpoints_revision()}".encode("utf-8"))
+    bg_rev = 0
+    try:
+        from Core.maintenance_scheduler import get_background_tasks_revision
+
+        bg_rev = get_background_tasks_revision()
+    except Exception:
+        bg_rev = 0
+    h.update(f"c={_get_revision_counter('lanes')}|cp={_compute_checkpoints_revision()}|bg={bg_rev}".encode("utf-8"))
     inline_snap = _get_active_inline_tasks()
     if inline_snap:
         h.update(f"|inl={len(inline_snap)}|t={int(time.time())}".encode("utf-8"))
@@ -1943,14 +1950,33 @@ def _start_background_cache_prewarm():
     def _prewarm_worker():
         t0 = time.time()
         parts = []
+        bg_rid = ""
+        try:
+            from Core.maintenance_scheduler import register_background_task, update_background_task, finish_background_task
+
+            bg_rid = register_background_task(
+                task_id="cache_prewarm",
+                job_type="cache_prewarm",
+                title="Startup Cache Pre-Warm",
+                icon="🧠",
+                trigger="background",
+                detail="Pre-warming Inventory, Set Directory & Master Checklist into RAM...",
+            )
+            update_background_task(bg_rid, current=0, total=3, percent=10)
+        except Exception:
+            bg_rid = ""
         try:
             inv_rows = _get_cached_inventory_records()
             parts.append(f"Inventory ({len(inv_rows):,} SKUs)")
+            if bg_rid:
+                update_background_task(bg_rid, current=1, total=3, percent=35, detail=f"Loaded Inventory ({len(inv_rows):,} SKUs)")
         except Exception:
             pass
         try:
             dir_rows = _get_cached_directory_records()
             parts.append(f"Set Directory ({len(dir_rows):,} sets)")
+            if bg_rid:
+                update_background_task(bg_rid, current=2, total=3, percent=65, detail=f"Loaded Set Directory ({len(dir_rows):,} sets)")
         except Exception:
             pass
         try:
@@ -1964,6 +1990,11 @@ def _start_background_cache_prewarm():
         except Exception:
             pass
         summary = f"Pre-warmed RAM caches in {time.time() - t0:.2f}s: " + ", ".join(parts)
+        if bg_rid:
+            try:
+                finish_background_task(bg_rid, status="COMPLETED", detail=summary)
+            except Exception:
+                pass
         print(f"  [PRELOAD] {summary}", flush=True)
         _log_ui_action_to_file("System", "Startup Cache Pre-Warm", summary)
         _log_master_safe("PREWARM", summary)
@@ -2062,57 +2093,77 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
             df_in["Set"] = df_in["Set"].map(val_map)
         return df_in
 
-    with _MEM_CACHE_LOCK:
-        if set_name:
-            cand_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(set_name)}.csv"
-            if not cand_csv.exists() and SET_CHECKLISTS_DIR.exists():
-                target_low = sanitize_filename_part(set_name).lower()
-                cand_csv = next((p for p in SET_CHECKLISTS_DIR.glob("*.csv") if p.stem.lower() == target_low), cand_csv)
-            if cand_csv.exists():
-                st = cand_csv.stat()
-                mt_ns = int(st.st_mtime_ns)
-                key = str(cand_csv)
+    import Core.database as _db
+
+    if set_name:
+        cand_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(set_name)}.csv"
+        if not cand_csv.exists() and SET_CHECKLISTS_DIR.exists():
+            target_low = sanitize_filename_part(set_name).lower()
+            cand_csv = next((p for p in SET_CHECKLISTS_DIR.glob("*.csv") if p.stem.lower() == target_low), cand_csv)
+        if cand_csv.exists():
+            st = cand_csv.stat()
+            mt_ns = int(st.st_mtime_ns)
+            key = str(cand_csv)
+            with _MEM_CACHE_LOCK:
                 cached = _CHK_SET_CACHE.get(key)
                 if cached is not None and cached[0] == mt_ns:
                     _CHK_SET_CACHE.move_to_end(key)
                     return cached[1], mt_ns
+            with _db._CHECKLIST_LOAD_LOCK:
+                with _MEM_CACHE_LOCK:
+                    cached = _CHK_SET_CACHE.get(key)
+                    if cached is not None and cached[0] == mt_ns:
+                        _CHK_SET_CACHE.move_to_end(key)
+                        return cached[1], mt_ns
                 df_s = _ensure_cols(pd.read_csv(cand_csv, dtype=str, keep_default_na=False))
-                _CHK_SET_CACHE[key] = (mt_ns, df_s)
-                _CHK_SET_CACHE.move_to_end(key)
-                while len(_CHK_SET_CACHE) > 24:
-                    _CHK_SET_CACHE.popitem(last=False)
+                with _MEM_CACHE_LOCK:
+                    _CHK_SET_CACHE[key] = (mt_ns, df_s)
+                    _CHK_SET_CACHE.move_to_end(key)
+                    while len(_CHK_SET_CACHE) > 24:
+                        _CHK_SET_CACHE.popitem(last=False)
                 return df_s, mt_ns
 
-        if not CHECKLIST_PATH.exists():
-            return pd.DataFrame(columns=CHECKLIST_COLUMNS), None
+    if not CHECKLIST_PATH.exists():
+        return pd.DataFrame(columns=CHECKLIST_COLUMNS), None
 
-        mt_master_ns = int(CHECKLIST_PATH.stat().st_mtime_ns)
-        if (
+    mt_master_ns = int(CHECKLIST_PATH.stat().st_mtime_ns)
+    with _MEM_CACHE_LOCK:
+        need_master = (
             _CHK_MASTER_CACHE["df"] is None
             or _CHK_MASTER_CACHE["mtime"] != mt_master_ns
             or _CHK_MASTER_CACHE.get("path") != str(CHECKLIST_PATH)
-        ):
-            # Evict stale master slice views before replacing master DataFrame
-            for old_sk in [k for k in _CHK_SET_CACHE if str(k).startswith("__master_slice__::")]:
-                _CHK_SET_CACHE.pop(old_sk, None)
-            df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
-            k_sets_cf: dict[str, str] = {}
-            for raw_s in df_m["Set"].dropna().unique().tolist():
-                s_clean = normalize_set_name_casing(str(raw_s), canonical_lookup=canon_lkp)
-                if s_clean:
-                    k_sets_cf.setdefault(s_clean.strip().casefold(), s_clean)
-            k_sets = sorted(k_sets_cf.values(), key=lambda x: x.casefold())
-            k_yrs = set()
-            for s_v in k_sets:
-                m_yr = re.search(r"\b((?:19|20)\d{2}(?:-\d{2})?)\b", str(s_v))
-                if m_yr:
-                    k_yrs.add(m_yr.group(1))
-            _CHK_MASTER_CACHE["df"] = df_m
-            _CHK_MASTER_CACHE["known_sets"] = k_sets
-            _CHK_MASTER_CACHE["known_years"] = sorted(list(k_yrs), reverse=True)
-            _CHK_MASTER_CACHE["mtime"] = mt_master_ns
-            _CHK_MASTER_CACHE["path"] = str(CHECKLIST_PATH)
+        )
+    if need_master:
+        with _db._CHECKLIST_LOAD_LOCK:
+            with _MEM_CACHE_LOCK:
+                need_master = (
+                    _CHK_MASTER_CACHE["df"] is None
+                    or _CHK_MASTER_CACHE["mtime"] != mt_master_ns
+                    or _CHK_MASTER_CACHE.get("path") != str(CHECKLIST_PATH)
+                )
+            if need_master:
+                df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
+                k_sets_cf: dict[str, str] = {}
+                for raw_s in df_m["Set"].dropna().unique().tolist():
+                    s_clean = normalize_set_name_casing(str(raw_s), canonical_lookup=canon_lkp)
+                    if s_clean:
+                        k_sets_cf.setdefault(s_clean.strip().casefold(), s_clean)
+                k_sets = sorted(k_sets_cf.values(), key=lambda x: x.casefold())
+                k_yrs = set()
+                for s_v in k_sets:
+                    m_yr = re.search(r"\b((?:19|20)\d{2}(?:-\d{2})?)\b", str(s_v))
+                    if m_yr:
+                        k_yrs.add(m_yr.group(1))
+                with _MEM_CACHE_LOCK:
+                    for old_sk in [k for k in _CHK_SET_CACHE if str(k).startswith("__master_slice__::")]:
+                        _CHK_SET_CACHE.pop(old_sk, None)
+                    _CHK_MASTER_CACHE["df"] = df_m
+                    _CHK_MASTER_CACHE["known_sets"] = k_sets
+                    _CHK_MASTER_CACHE["known_years"] = sorted(list(k_yrs), reverse=True)
+                    _CHK_MASTER_CACHE["mtime"] = mt_master_ns
+                    _CHK_MASTER_CACHE["path"] = str(CHECKLIST_PATH)
 
+    with _MEM_CACHE_LOCK:
         master_df = _CHK_MASTER_CACHE["df"]
         if set_name:
             slice_key = f"__master_slice__::{set_name.strip().casefold()}"
@@ -3053,7 +3104,7 @@ def _lookup_template_with_synthetic_fallback(
         try:
             cn_n = norm(str(card_number or "").lstrip("#"))
             eff_cid = str((cid_idx.get("cid_by_sub_cnum") or {}).get((sub_ck, cn_n)) or "")
-            if not eff_cid:
+            if not eff_cid and cid_idx.get("empty"):
                 s_df, mt_ns = _get_cached_checklist_df_and_mtime(norm_s)
                 if s_df is not None and not s_df.empty:
                     idx = get_or_build_checklist_ram_index(s_df, set_name=norm_s, mtime_ns=mt_ns)
@@ -3660,24 +3711,77 @@ def _build_empty_lanes_snapshot() -> dict:
     }
 
 
+_LIVE_JOBS_SNAPSHOT_PAIR: Optional[dict] = None
+
+
+def get_cached_live_jobs_snapshot() -> dict:
+    """Returns the latest non-blocking RAM snapshot of `/api/jobs/live`."""
+    snap = _LIVE_JOBS_SNAPSHOT_PAIR
+    if isinstance(snap, dict):
+        return snap
+    from Core.health_checks import build_live_jobs
+
+    built = build_live_jobs()
+    return built
+
+
 def _collect_live_lanes_snapshot_once() -> tuple[str, dict]:
     """
     Executes on the single background daemon thread (`_lanes_snapshot_refresher_loop`).
-    Every heavy probe is bounded to `<=1.5s` so the refresher itself can never wedge,
-    and writes an immutable `(rev, payload)` pair to `_LANES_SNAPSHOT_PAIR` for `<10ms`
-    lock-free RAM reads by `GET /api/lanes`.
+    Leaf probes are individually bounded; NEVER stamps a fresh revision onto a stale
+    fallback payload so ETag/304 responses cannot freeze the UI.
+    Also refreshes `_LIVE_JOBS_SNAPSHOT_PAIR` so `GET /api/jobs/live` is <1ms non-blocking.
     """
-    global _LANES_SNAPSHOT_PAIR, _LANES_SNAPSHOT_UPDATED_AT
-    rev_l = _run_lanes_probe_bounded("revision", _compute_lanes_revision, f"ln-{int(time.time())}")
-    data = _run_lanes_probe_bounded("payload", _get_live_lanes_and_logs, None)
+    global _LANES_SNAPSHOT_PAIR, _LANES_SNAPSHOT_UPDATED_AT, _LIVE_JOBS_SNAPSHOT_PAIR
+    try:
+        data = _get_live_lanes_and_logs()
+    except Exception:
+        data = None
     if not isinstance(data, dict):
         prev = _LANES_SNAPSHOT_PAIR
         if prev is not None:
             return prev
         data = _build_empty_lanes_snapshot()
+        rev_l = str(data.get("revision") or "ln-0-init")
     else:
         data = dict(data)
-        data["revision"] = str(rev_l)
+        # Compute revision strictly from the returned snapshot content + registry counters
+        # so stale data can NEVER be served under a fresh ETag.
+        try:
+            from Core.maintenance_scheduler import get_background_tasks_revision
+
+            bg_rev = get_background_tasks_revision()
+        except Exception:
+            bg_rev = 0
+        h_rev = hashlib.sha1()
+        h_rev.update(f"c={_get_revision_counter('lanes')}|bg={bg_rev}".encode("utf-8"))
+        for l_k, l_v in sorted((data.get("lanes") or {}).items()):
+            if isinstance(l_v, dict):
+                h_rev.update(
+                    f"|{l_k}:{l_v.get('status')}:{l_v.get('current')}:{l_v.get('total')}:{l_v.get('updated_at')}".encode(
+                        "utf-8"
+                    )
+                )
+        for it in data.get("inline_tasks") or []:
+            if isinstance(it, dict):
+                h_rev.update(f"|inl:{it.get('task_id')}:{it.get('status')}:{it.get('current')}:{it.get('updated_at')}".encode("utf-8"))
+        for bg in data.get("background_tasks") or []:
+            if isinstance(bg, dict):
+                h_rev.update(f"|bg:{bg.get('run_id')}:{bg.get('status')}:{bg.get('current')}:{len(bg.get('logs') or [])}".encode("utf-8"))
+        for ln_k, ln_arr in sorted((data.get("logs") or {}).items()):
+            if isinstance(ln_arr, list):
+                last_l = ln_arr[-1] if ln_arr else ""
+                h_rev.update(f"|lg:{ln_k}:{len(ln_arr)}:{last_l}".encode("utf-8"))
+        rev_l = f"ln-{_get_revision_counter('lanes')}-{h_rev.hexdigest()[:16]}"
+        data["revision"] = rev_l
+
+    try:
+        from Core.health_checks import build_live_jobs
+
+        _LIVE_JOBS_SNAPSHOT_PAIR = build_live_jobs()
+    except Exception:
+        pass
+
     pair = (str(rev_l), data)
     _LANES_SNAPSHOT_PAIR = pair
     _LANES_SNAPSHOT_UPDATED_AT = time.time()
@@ -5067,7 +5171,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if self._maybe_dispatch_undo_memory_route("GET", route, query, {}):
             return
 
-        if route in ("/api/health/full", "/api/jobs/live", "/api/sandbox/status", "/api/market/active-supply"):
+        if route == "/api/jobs/live":
+            _ensure_lanes_snapshot_refresher_started()
+            self._send_json(get_cached_live_jobs_snapshot(), status=200, no_cache=True)
+            return
+
+        if route in ("/api/health/full", "/api/sandbox/status", "/api/market/active-supply"):
             # v0.29.0-beta.9 ops routes (C1 / C3 / C4 / C7) dispatched via Core.health_checks
             from Core.health_checks import handle_ops_http_request
 
@@ -7274,10 +7383,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 try:
                     from Core.prototype_composites import rebuild_prototype_composites
 
-                    res_rb = rebuild_prototype_composites(
-                        set_names=set_names_list,
-                        incremental=inc_flag,
-                    )
+                    with _track_inline_task("rebuild_prototypes_sync", "🧬 Rebuild Prototypes (Sync)", icon="🧬", detail="Rebuilding prototype composites...") as _rb_tid:
+                        res_rb = rebuild_prototype_composites(
+                            set_names=set_names_list,
+                            incremental=inc_flag,
+                        )
                     self._send_json({"ok": True, "success": True, "sync": True, **(res_rb if isinstance(res_rb, dict) else {})})
                 except Exception as exc:
                     self._send_json({"ok": False, "success": False, "error": str(exc)}, status=500)
@@ -7342,6 +7452,38 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if st_mg == 200:
                 _bump_revision("batches")
             self._send_json(mg_res, status=st_mg)
+            return
+
+        if route == "/api/batches/stack-selected" and isinstance(payload, dict):
+            from Core.review_api_helpers import stack_selected_batch_cards
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_skus = (
+                payload.get("skus")
+                if "skus" in payload
+                else (payload.get("selected_skus") if "selected_skus" in payload else payload.get("selectedSkus"))
+            )
+            sku_list = [str(s).strip() for s in (raw_skus or []) if str(s or "").strip()]
+            leader_sku = str(
+                payload.get("target_leader_sku") or payload.get("targetLeaderSku") or payload.get("leader_sku") or ""
+            ).strip()
+            expand_stacks = bool(
+                payload.get("expand_selected_stacks")
+                if "expand_selected_stacks" in payload
+                else payload.get("expandSelectedStacks", True)
+            )
+            db_override = Path(payload["db_path"]) if payload.get("db_path") else None
+            st_ss, ss_res = stack_selected_batch_cards(
+                BATCHES_DIR,
+                b_name,
+                sku_list,
+                target_leader_sku=leader_sku,
+                expand_selected_stacks=expand_stacks,
+                db_path=db_override,
+            )
+            if st_ss == 200:
+                _bump_revision("batches")
+            self._send_json(ss_res, status=st_ss)
             return
 
         if route == "/api/batches/stacks/restack" and isinstance(payload, dict):
@@ -9375,9 +9517,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     else payload.get("commitReadyOnly", False)
                 )
 
-                discovered_now = _discover_uncommitted_batches()
-
                 if commit_all:
+                    discovered_now = _discover_uncommitted_batches()
                     target_names = [
                         b["batchName"]
                         for b in discovered_now
@@ -9388,6 +9529,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 elif single_name and single_name != "__ALL__":
                     target_names = [single_name]
                 else:
+                    discovered_now = _discover_uncommitted_batches()
                     target_names = [
                         b["batchName"]
                         for b in discovered_now
@@ -9691,9 +9833,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(
                     {
-                        "ok": True,
+                        "ok": bool(res_rest.get("ok", True)),
+                        "succeeded": int(res_rest.get("succeeded") or res_rest.get("restored_count") or 0),
+                        "failed": int(res_rest.get("failed") or 0),
+                        "errors": list(res_rest.get("errors") or []),
                         "restored_count": int(res_rest.get("restored_count") or 0),
                         "target_batches": list(res_rest.get("target_batches") or []),
+                        "reserved_skus": list(res_rest.get("reserved_skus") or []),
                     }
                 )
             except Exception as exc_r:
@@ -9721,7 +9867,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(
                     {
-                        "ok": True,
+                        "ok": bool(res_del.get("ok", True)),
+                        "succeeded": int(res_del.get("succeeded") or res_del.get("deleted_count") or 0),
+                        "failed": int(res_del.get("failed") or 0),
+                        "errors": list(res_del.get("errors") or []),
                         "deleted_count": int(res_del.get("deleted_count") or 0),
                     }
                 )
@@ -10375,10 +10524,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
 
             # Multi-Page Per-Sheet Skip PDF Stitcher (supports unique skipped sticker maps on Page 1, 2, 3...)
-            try:
-                import pymupdf as fitz
-            except ImportError:
-                import fitz
+            import pymupdf
             geom = resolve_template_spec(tpl_key, custom_spec=custom_spec)
             cells_per_page = int(geom["rows"]) * int(geom["cols"])
             rem_df = target_df.reset_index(drop=True)
@@ -10420,10 +10566,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             ts_lbl = f"{time.strftime('%Y%m%d_%H%M%S')}_{stitch_uid[:4]}"
             merged_pdf_path = live_lbl_dir / f"Tabulas_Labels_{geom['key']}_MultiPage_{ts_lbl}.pdf"
-            merged_doc = fitz.open()
+            merged_doc = pymupdf.open()
             for tp in temp_pdfs:
                 if tp.exists():
-                    src_d = fitz.open(str(tp))
+                    src_d = pymupdf.open(str(tp))
                     merged_doc.insert_pdf(src_d)
                     src_d.close()
                     try:
@@ -10534,13 +10680,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             )
             act = str(payload.get("action") or "")
             if act == "refresh_tiers":
-                tiers = refresh_dugout_vault_grading_tiers()
+                with _track_inline_task("market_refresh_tiers", "📊 Refresh Grading Tiers", icon="📊", detail="Refreshing Dugout Vault grading tiers..."):
+                    tiers = refresh_dugout_vault_grading_tiers()
                 self._send_json({"success": True, "tiers": tiers})
                 return
             elif act == "purge_comps":
-                inv_df = load_inventory_df()
-                cleaned, rst = purge_mismatched_comps_and_recalculate_inventory(inv_df)
-                save_inventory_df(cleaned)
+                with _track_inline_task("market_purge_comps", "🧹 Purge Mismatched Comps", icon="🧹", detail="Purging mismatched comps & recalculating inventory..."):
+                    inv_df = load_inventory_df()
+                    cleaned, rst = purge_mismatched_comps_and_recalculate_inventory(inv_df)
+                    save_inventory_df(cleaned)
                 self._send_json({"success": True, "resetCount": rst, "rows": cleaned.to_dict(orient="records")})
                 return
             elif act == "save_alert_settings":
@@ -10642,7 +10790,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/sales/recalculate-strategy":
             from Core.sales_engine import load_expenses_and_pricing_config, recalculate_sales_strategy_from_cache
             try:
-                res_rec = recalculate_sales_strategy_from_cache(save_inventory=True, trigger_source="manual")
+                with _track_inline_task("sales_recalc_strategy", "💰 Recalculate Sales Strategy", icon="💰", detail="Recalculating COGS, comps & lot strategy..."):
+                    res_rec = recalculate_sales_strategy_from_cache(save_inventory=True, trigger_source="manual")
                 upd_df = res_rec.get("inventory_df")
                 _log_ui_action_to_file(
                     "Sales Strategy",
@@ -11536,10 +11685,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             p_dict = payload if isinstance(payload, dict) else {}
             fetch_online_flag = bool(p_dict.get("fetch_online") or p_dict.get("fetchOnline") or False)
             set_names_arg = p_dict.get("set_names") or p_dict.get("setNames")
-            res = refresh_all_pack_odds(
-                set_names=set_names_arg if isinstance(set_names_arg, list) else None,
-                fetch_online=fetch_online_flag,
-            )
+            with _track_inline_task("refresh_pack_odds", "🎲 Refresh Pack Odds", icon="🎲", detail="Refreshing pack odds store..."):
+                res = refresh_all_pack_odds(
+                    set_names=set_names_arg if isinstance(set_names_arg, list) else None,
+                    fetch_online=fetch_online_flag,
+                )
             self._send_json({
                 "success": bool(res.get("success", True)),
                 "setsProcessed": int(res.get("setsProcessed", 0)),

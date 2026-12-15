@@ -27,19 +27,16 @@ def _make_img(path: Path, size: tuple[int, int] = (900, 1260), rgb: tuple[int, i
 
 
 def _make_two_page_pdf(path: Path, size: tuple[int, int] = (720, 1000)) -> Path:
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        import fitz  # type: ignore
+    import pymupdf
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    doc = fitz.open()
+    doc = pymupdf.open()
     for rgb in ((200, 40, 40), (40, 40, 200)):
         buf = io.BytesIO()
         arr = np.full((size[1], size[0], 3), rgb, dtype=np.uint8)
         Image.fromarray(arr).save(buf, format="PNG")
         page = doc.new_page(width=size[0], height=size[1])
-        page.insert_image(fitz.Rect(0, 0, size[0], size[1]), stream=buf.getvalue())
+        page.insert_image(pymupdf.Rect(0, 0, size[0], size[1]), stream=buf.getvalue())
     doc.save(str(path))
     doc.close()
     return path

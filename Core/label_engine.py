@@ -1718,19 +1718,16 @@ def generate_alignment_test_pdf(
 
 def render_label_pdf_page_to_png_bytes(pdf_path: Union[Path, str], page_index: int = 0, dpi: int = 203) -> bytes:
     """Rasterizes a generated label PDF page to crisp PNG bytes (default 203 DPI thermal resolution)."""
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        import fitz
+    import pymupdf
 
-    doc = fitz.open(str(pdf_path))
+    doc = pymupdf.open(str(pdf_path))
     try:
         if len(doc) == 0:
             raise ValueError(f"Label PDF {pdf_path} has 0 pages.")
         idx = max(0, min(int(page_index), len(doc) - 1))
         page = doc[idx]
         zoom = max(72, int(dpi)) / 72.0
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
         return pix.tobytes("png")
     finally:
         doc.close()
