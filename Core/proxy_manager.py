@@ -475,8 +475,6 @@ def _match_configs_for_proxies(local_proxies: list[str], discovered_proxies: dic
         if hp_key in by_host_port:
             matched[lp] = by_host_port[hp_key]
 
-    if not matched and discovered_proxies:
-        return dict(discovered_proxies)
     return matched
 
 

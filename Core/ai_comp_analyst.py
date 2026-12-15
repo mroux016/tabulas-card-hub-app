@@ -14,6 +14,11 @@ import requests
 
 from Core.pricing_policy import load_pricing_policy
 import Core.secret_vault as _vault
+from Core.vision_grader import (
+    BillingPaymentRequiredError,
+    is_billing_circuit_open,
+    trip_billing_circuit,
+)
 from Core.valuation_engine import (
     _write_stack_cache,
     build_full_valuation_payload,
@@ -174,6 +179,11 @@ def run_ai_deep_comp(
     if not gemini_secret:
         raise RuntimeError("GEMINI_API_KEY is not configured in the Private API Vault.")
 
+    if is_billing_circuit_open("gemini"):
+        raise BillingPaymentRequiredError(
+            "Gemini API HTTP 402 circuit-breaker is open for this session. Check Google AI Studio / Cloud billing."
+        )
+
     quota_before = get_quota_status(db_path=db_path)["gemini_grounded_search"]
     if quota_before["remaining"] <= 0:
         raise RuntimeError("Gemini Grounded Search monthly quota (5,000/mo) is exhausted.")
@@ -216,8 +226,21 @@ def run_ai_deep_comp(
                 "card": norm_card,
             }
         )
+        t_code = None
+        if isinstance(raw_resp, Mapping) and raw_resp.get("status_code") is not None:
+            t_code = int(raw_resp.get("status_code") or 0)
+        elif hasattr(raw_resp, "status_code"):
+            t_code = int(getattr(raw_resp, "status_code") or 0)
+        if t_code == 402:
+            msg_402 = "Gemini API HTTP 402 Payment Required — session circuit-breaker tripped. Check Google AI Studio / Cloud billing."
+            trip_billing_circuit("gemini", msg_402)
+            raise BillingPaymentRequiredError(msg_402)
     else:
         http_resp = requests.post(endpoint_url, headers=headers, json=request_body, timeout=35.0)
+        if http_resp.status_code == 402:
+            msg_402 = "Gemini API HTTP 402 Payment Required — session circuit-breaker tripped. Check Google AI Studio / Cloud billing."
+            trip_billing_circuit("gemini", msg_402)
+            raise BillingPaymentRequiredError(msg_402)
         if http_resp.status_code != 200:
             raise RuntimeError(f"Gemini API returned HTTP {http_resp.status_code}")
         raw_resp = http_resp.json()

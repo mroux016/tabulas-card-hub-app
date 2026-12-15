@@ -15518,6 +15518,116 @@ def run_player_set_4angle_cardstock_tournament(
     return best_entry
 
 
+class BillingPaymentRequiredError(RuntimeError):
+    """Raised when an external AI/Vision API returns HTTP 402 Payment Required (non-retriable)."""
+
+
+_BILLING_CIRCUIT_LOCK = threading.RLock()
+_BILLING_CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+
+
+def is_billing_circuit_open(provider: str) -> bool:
+    key = str(provider or "").strip().lower()
+    with _BILLING_CIRCUIT_LOCK:
+        st = _BILLING_CIRCUIT_STATE.get(key)
+        return bool(st and st.get("open"))
+
+
+def get_billing_circuit_status(provider: Optional[str] = None) -> dict[str, Any]:
+    with _BILLING_CIRCUIT_LOCK:
+        if provider:
+            k = str(provider).strip().lower()
+            return dict(_BILLING_CIRCUIT_STATE.get(k) or {"provider": k, "open": False})
+        return {k: dict(v) for k, v in _BILLING_CIRCUIT_STATE.items()}
+
+
+def reset_billing_circuit(provider: Optional[str] = None) -> None:
+    with _BILLING_CIRCUIT_LOCK:
+        if provider:
+            _BILLING_CIRCUIT_STATE.pop(str(provider).strip().lower(), None)
+        else:
+            _BILLING_CIRCUIT_STATE.clear()
+
+
+def _append_billing_notification_row(provider_label: str, detail: str, notifications_csv: Optional[Path] = None) -> None:
+    import csv as _csv
+    import Core.config as _cfg_b
+
+    target_csv = Path(notifications_csv) if notifications_csv is not None else Path(
+        getattr(_cfg_b, "NOTIFICATIONS_HISTORY_CSV", Path(_cfg_b.LOGS_ROOT_DIR) / "Notifications_History.csv")
+    )
+    cols = list(getattr(_cfg_b, "NOTIFICATIONS_CSV_COLUMNS", [
+        "Notification_ID", "Timestamp", "Category", "Title", "Message", "Severity", "Cleared"
+    ]))
+    notif_id = f"billing_402_{re.sub(r'[^a-z0-9]+', '_', provider_label.lower()).strip('_')}_{datetime.now().strftime('%Y%m%d')}"
+    rows: list[dict[str, str]] = []
+    if target_csv.is_file():
+        try:
+            with open(target_csv, "r", encoding="utf-8-sig", newline="") as fh:
+                for r in _csv.DictReader(fh):
+                    if str(r.get("Notification_ID") or "").strip() == notif_id:
+                        return
+                    rows.append({c: str(r.get(c) or "") for c in cols})
+        except Exception:
+            rows = []
+
+    rows.append({
+        "Notification_ID": notif_id,
+        "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "Category": "Billing",
+        "Title": f"{provider_label} HTTP 402 Payment Required",
+        "Message": str(detail or f"{provider_label} returned HTTP 402. Session circuit-breaker tripped; check API billing/credits.")[:360],
+        "Severity": "error",
+        "Cleared": "False",
+    })
+    target_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write_notif(tmp_p: Path) -> None:
+        with open(tmp_p, "w", encoding="utf-8-sig", newline="") as fh:
+            w = _csv.DictWriter(fh, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+
+    _cfg_b.atomic_write_bytes(target_csv, _write_notif)
+
+
+def trip_billing_circuit(
+    provider: str,
+    detail: str = "",
+    *,
+    notifications_csv: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    Trips the session HTTP 402 circuit-breaker for `provider` (`'gemini'` or `'cardsight'`),
+    logging a `BILLING_ALERT` and emitting a single deduplicated billing alert notification.
+    """
+    key = str(provider or "api").strip().lower()
+    disp = "Gemini API" if key == "gemini" else ("CardSightAI" if key == "cardsight" else key.title())
+    msg = str(detail or f"{disp} returned HTTP 402 Payment Required — session circuit-breaker tripped.").strip()
+    with _BILLING_CIRCUIT_LOCK:
+        existing = _BILLING_CIRCUIT_STATE.get(key)
+        already_open = bool(existing and existing.get("open"))
+        state = {
+            "provider": key,
+            "open": True,
+            "tripped_at": (existing or {}).get("tripped_at") or datetime.now().isoformat(timespec="seconds"),
+            "message": msg,
+        }
+        _BILLING_CIRCUIT_STATE[key] = state
+    if not already_open:
+        try:
+            from Core.master_logger import log_master_event
+
+            log_master_event("BILLING_ALERT", f"[{key}] {msg}", level="ERROR", extra={"provider": key, "http_status": 402})
+        except Exception:
+            pass
+        try:
+            _append_billing_notification_row(disp, msg, notifications_csv=notifications_csv)
+        except Exception:
+            pass
+    return dict(state)
+
+
 def _load_cardsight_secret() -> Any:
     """Loads `CARDSIGHT_API_KEY` from the DPAPI Private Key Vault (`SecretValue`), with config/env fallback wrapped in `SecretValue`."""
     import Core.secret_vault as _sv
@@ -15808,6 +15918,13 @@ def identify_card_with_cardsight_fallback(
     if not explicit_allow and not bool(RUNTIME_CONFIG.get("enable_cardsight_fallback", True)):
         return _fail("disabled_in_config", "CardSightAI fallback is disabled in runtime configuration.", 0)
 
+    if is_billing_circuit_open("cardsight"):
+        return _fail(
+            "billing_payment_required",
+            "CardSightAI HTTP 402 circuit-breaker is open for this session. Check API billing/credits.",
+            0,
+        )
+
     sec_val = _load_cardsight_secret()
     if sec_val is None:
         return _fail(
@@ -15914,6 +16031,10 @@ def identify_card_with_cardsight_fallback(
         endpoint = _resolve_cardsight_endpoint(sport_hint=sport_hint, locked_set=locked_set, ocr_signals=ocr_signals)
         front_jpeg = _prepare_tight_card_jpeg(front_pil, front_box)
         status_code, payload = _post_identify(front_jpeg, endpoint)
+        if status_code == 402:
+            msg_402 = "CardSightAI HTTP 402 Payment Required — session circuit-breaker tripped. Check API billing/credits."
+            trip_billing_circuit("cardsight", msg_402)
+            return _fail("billing_payment_required", msg_402, api_calls_made, q_after)
         if status_code == 429:
             return _fail("quota_exhausted", "CardSightAI rate limit or monthly quota reached (HTTP 429).", api_calls_made, q_after)
         if status_code != 200:
@@ -15936,6 +16057,10 @@ def identify_card_with_cardsight_fallback(
             if rem_now > 0:
                 back_jpeg = _prepare_tight_card_jpeg(back_pil, kwargs.get("back_box"))
                 b_status, b_payload = _post_identify(back_jpeg, endpoint)
+                if b_status == 402:
+                    msg_402 = "CardSightAI HTTP 402 Payment Required — session circuit-breaker tripped. Check API billing/credits."
+                    trip_billing_circuit("cardsight", msg_402)
+                    return _fail("billing_payment_required", msg_402, api_calls_made, q_after)
                 if b_status == 200:
                     detections = _extract_det_list(b_payload)
 

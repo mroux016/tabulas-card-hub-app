@@ -1126,6 +1126,60 @@ def load_market_comps_cache() -> pd.DataFrame:
 
 load_market_comps_df = load_market_comps_cache
 
+_COMPS_CACHE_LOCK = threading.RLock()
+_COMPS_BY_KEY_CACHE: dict[str, Any] = {
+    "key": None,
+    "df": None,
+    "by_key": None,
+}
+
+
+def _invalidate_market_comps_cache() -> None:
+    with _COMPS_CACHE_LOCK:
+        _COMPS_BY_KEY_CACHE["key"] = None
+        _COMPS_BY_KEY_CACHE["df"] = None
+        _COMPS_BY_KEY_CACHE["by_key"] = None
+
+
+def load_market_comps_by_key_cached() -> tuple[pd.DataFrame, dict[str, dict]]:
+    """
+    Mtime-cached `(comps_df, comps_by_key)` loader keyed by `MARKET_COMPS_CACHE_FILE`
+    and `comp_provenance` mtimes, avoiding repeated CSV parsing and `iterrows()` scans.
+    """
+    ensure_directories()
+    try:
+        comps_mt = int(MARKET_COMPS_CACHE_FILE.stat().st_mtime_ns) if MARKET_COMPS_CACHE_FILE.exists() else -1
+    except OSError:
+        comps_mt = -1
+    try:
+        from Core.comp_provenance import COMP_PROVENANCE_FILE
+        prov_p = Path(COMP_PROVENANCE_FILE)
+        prov_mt = int(prov_p.stat().st_mtime_ns) if prov_p.exists() else -1
+    except Exception:
+        prov_mt = -1
+    sig = (str(MARKET_COMPS_CACHE_FILE), comps_mt, prov_mt)
+    with _COMPS_CACHE_LOCK:
+        if _COMPS_BY_KEY_CACHE.get("key") == sig and _COMPS_BY_KEY_CACHE.get("by_key") is not None:
+            return _COMPS_BY_KEY_CACHE["df"], _COMPS_BY_KEY_CACHE["by_key"]
+
+    df = load_market_comps_cache()
+    by_key: dict[str, dict] = {}
+    if df is not None and not df.empty:
+        for rec in df.to_dict(orient="records"):
+            ck = str(rec.get("Comp_Key") or "").strip()
+            if ck:
+                by_key[ck] = rec
+    try:
+        comps_mt_after = int(MARKET_COMPS_CACHE_FILE.stat().st_mtime_ns) if MARKET_COMPS_CACHE_FILE.exists() else -1
+    except OSError:
+        comps_mt_after = comps_mt
+    sig_after = (str(MARKET_COMPS_CACHE_FILE), comps_mt_after, prov_mt)
+    with _COMPS_CACHE_LOCK:
+        _COMPS_BY_KEY_CACHE["key"] = sig_after
+        _COMPS_BY_KEY_CACHE["df"] = df
+        _COMPS_BY_KEY_CACHE["by_key"] = by_key
+    return df, by_key
+
 
 def save_market_comps_cache(df: pd.DataFrame) -> pd.DataFrame:
     ensure_directories()
@@ -1135,6 +1189,7 @@ def save_market_comps_cache(df: pd.DataFrame) -> pd.DataFrame:
             out[col] = ""
     out = out.drop_duplicates(subset=["Comp_Key"], keep="last")[MARKET_COMPS_COLUMNS].reset_index(drop=True)
     atomic_write_text(MARKET_COMPS_CACHE_FILE, out.to_csv(index=False), encoding="utf-8-sig")
+    _invalidate_market_comps_cache()
     return out
 
 
@@ -3092,6 +3147,146 @@ def compute_set_completion_metrics(
     }
 
 
+def _filter_set_rows_df(df: pd.DataFrame, set_name: str) -> pd.DataFrame:
+    if df is None or df.empty or not set_name or "Set" not in df.columns:
+        return pd.DataFrame(columns=df.columns if df is not None else [])
+    exact = df[df["Set"] == set_name]
+    if not exact.empty:
+        return exact
+    target_low = str(set_name).strip().lower()
+    ci = df[df["Set"].astype(str).str.strip().str.lower() == target_low]
+    if not ci.empty:
+        return ci
+    from Core.config import canonical_set_key
+    target_ck = canonical_set_key(set_name)
+    return df[df["Set"].astype(str).map(canonical_set_key) == target_ck]
+
+
+def compute_all_set_completion_modes(
+    master_chk_df: pd.DataFrame,
+    inv_df: pd.DataFrame,
+    set_name: str,
+    *,
+    exclude_limited_print_runs: bool = False,
+    min_print_run_threshold: int = 0,
+    include_pc_cards: bool = True,
+    active_mode_idx: int = 0,
+) -> dict[str, Any]:
+    """
+    Single-pass 5-mode set completion engine:
+      - Slices & classifies `set_slice` ONCE (instead of 5x).
+      - Filters `inv_df` and builds owned sets ONCE.
+      - Memoizes `canonical_subset_key(sub, set_name)` over the set's unique subsets.
+      - Materializes `owned_df` / `missing_df` ONLY for `active_mode_idx`.
+    """
+    empty_modes = [
+        {
+            "modeIdx": idx_m,
+            "label": m_lbl,
+            "owned_count": 0,
+            "total_count": 0,
+            "missing_count": 0,
+            "completion_pct": 0.0,
+        }
+        for idx_m, m_lbl in enumerate(SET_COMPLETION_MODES)
+    ]
+    if master_chk_df is None or master_chk_df.empty or not set_name:
+        return {"modes": empty_modes, "owned_df": pd.DataFrame(), "missing_df": pd.DataFrame()}
+
+    set_slice = _filter_set_rows_df(master_chk_df, set_name).copy()
+    if set_slice.empty:
+        return {"modes": empty_modes, "owned_df": pd.DataFrame(), "missing_df": pd.DataFrame()}
+
+    tagged_chk = _classify_checklist_rows_for_set(set_slice)
+    if exclude_limited_print_runs:
+        if min_print_run_threshold > 0:
+            tagged_chk = tagged_chk[
+                tagged_chk["pr_num"].isna() | (tagged_chk["pr_num"] >= int(min_print_run_threshold))
+            ]
+        else:
+            tagged_chk = tagged_chk[tagged_chk["pr_num"].isna()]
+
+    canon_sub_memo: dict[str, str] = {}
+
+    def _canon_sub(sub_v: str) -> str:
+        s_key = str(sub_v)
+        hit = canon_sub_memo.get(s_key)
+        if hit is None:
+            hit = canonical_subset_key(s_key, set_name)
+            canon_sub_memo[s_key] = hit
+        return hit
+
+    inv_slice = _filter_set_rows_df(inv_df, set_name) if (inv_df is not None and not inv_df.empty) else pd.DataFrame()
+    if not inv_slice.empty and "Status" in inv_slice.columns:
+        inv_slice = inv_slice[inv_slice["Status"] != "Sold"]
+    if not inv_slice.empty and not include_pc_cards and "Hold_Tag" in inv_slice.columns:
+        inv_slice = inv_slice[~inv_slice["Hold_Tag"].astype(str).str.contains("Personal Collection", case=False, na=False)]
+
+    owned_cnums_all: set[str] = set()
+    owned_exact_pairs: set[tuple[str, str]] = set()
+    if not inv_slice.empty:
+        for cn_v, sub_v in zip(inv_slice["Card Number"], inv_slice["Subset"]):
+            cn_norm = norm(str(cn_v).strip().lstrip("#"))
+            owned_cnums_all.add(cn_norm)
+            owned_exact_pairs.add((cn_norm, _canon_sub(str(sub_v))))
+
+    base_key = _canon_sub("Base")
+    # Precompute base-family owned card numbers once (used by mode 3 / idx 2)
+    base_family_df = tagged_chk[tagged_chk["is_base_family"]]
+    owned_base_family_cnums = {
+        norm(cn)
+        for cn, sub in zip(base_family_df["clean_cnum"], base_family_df["clean_sub"])
+        if (norm(cn), _canon_sub(sub)) in owned_exact_pairs
+    }
+
+    cols_keep = [c for c in ["Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes"] if c in tagged_chk.columns]
+    eff_active = max(0, min(len(SET_COMPLETION_MODES) - 1, int(active_mode_idx)))
+    modes_summary: list[dict[str, Any]] = []
+    active_owned_df = pd.DataFrame()
+    active_missing_df = pd.DataFrame()
+
+    for idx_m, m_lbl in enumerate(SET_COMPLETION_MODES):
+        mode_code = str(m_lbl)[0]
+        if mode_code == "1":
+            target_df = tagged_chk[tagged_chk["is_base_root"]].drop_duplicates(subset=["clean_cnum"])
+            is_owned = [(norm(cn), base_key) in owned_exact_pairs for cn in target_df["clean_cnum"]]
+        elif mode_code == "2":
+            target_df = tagged_chk[tagged_chk["is_insert_root"]].drop_duplicates(subset=["clean_cnum", "clean_sub"])
+            is_owned = [(norm(cn), _canon_sub(sub)) in owned_exact_pairs for cn, sub in zip(target_df["clean_cnum"], target_df["clean_sub"])]
+        elif mode_code == "3":
+            target_df = tagged_chk[tagged_chk["is_base_root"]].drop_duplicates(subset=["clean_cnum"])
+            is_owned = [norm(cn) in owned_base_family_cnums for cn in target_df["clean_cnum"]]
+        elif mode_code == "4":
+            target_df = tagged_chk[tagged_chk["is_base_root"] | tagged_chk["is_insert_root"]].drop_duplicates(subset=["clean_cnum"])
+            is_owned = [norm(cn) in owned_cnums_all for cn in target_df["clean_cnum"]]
+        else:
+            target_df = tagged_chk.drop_duplicates(subset=["clean_cnum", "clean_sub", "Player"])
+            is_owned = [(norm(cn), _canon_sub(sub)) in owned_exact_pairs for cn, sub in zip(target_df["clean_cnum"], target_df["clean_sub"])]
+
+        tot = len(target_df)
+        own = sum(1 for v in is_owned if v)
+        pct = round((own / float(tot)) * 100.0, 2) if tot > 0 else 0.0
+        modes_summary.append({
+            "modeIdx": idx_m,
+            "label": m_lbl,
+            "owned_count": own,
+            "total_count": tot,
+            "missing_count": tot - own,
+            "completion_pct": pct,
+        })
+        if idx_m == eff_active:
+            act_df = target_df[cols_keep].copy()
+            act_df["Owned"] = is_owned
+            active_owned_df = act_df[act_df["Owned"] == True].reset_index(drop=True)
+            active_missing_df = act_df[act_df["Owned"] != True].reset_index(drop=True)
+
+    return {
+        "modes": modes_summary,
+        "owned_df": active_owned_df,
+        "missing_df": active_missing_df,
+    }
+
+
 # ==============================================================================
 # 6. CARDS-TO-BUY PLANNER (SET, INSERT & PLAYER/CARD RAINBOW BUILDER)
 # ==============================================================================
@@ -3106,63 +3301,73 @@ def generate_cards_to_buy_list(
     exclude_limited_print_runs: bool = False,
     min_print_run_threshold: int = 0,
     max_budget_per_card: float = 0.0,
+    max_rows: Optional[int] = None,
 ) -> tuple[pd.DataFrame, dict]:
-    comps_df = load_market_comps_cache()
-    comps_by_key = {str(r["Comp_Key"]): r.to_dict() for _, r in comps_df.iterrows() if r.get("Comp_Key")}
+    _, comps_by_key = load_market_comps_by_key_cached()
+    chk_set_df = _filter_set_rows_df(master_chk_df, set_name)
+    inv_set_df = _filter_set_rows_df(inv_df, set_name) if (inv_df is not None and not inv_df.empty) else pd.DataFrame()
+    if not inv_set_df.empty and "Status" in inv_set_df.columns:
+        inv_set_df = inv_set_df[inv_set_df["Status"] != "Sold"]
+
+    canon_memo: dict[str, str] = {}
+
+    def _canon_sub(sub_v: str) -> str:
+        k = str(sub_v)
+        hit = canon_memo.get(k)
+        if hit is None:
+            hit = canonical_subset_key(k, set_name)
+            canon_memo[k] = hit
+        return hit
 
     if target_type == "Card / Player Rainbow" and rainbow_card_number:
         cn_clean = str(rainbow_card_number).strip().lstrip("#")
-        set_slice = master_chk_df[
-            (master_chk_df["Set"] == set_name)
-            & (master_chk_df["Card Number"].map(norm) == norm(cn_clean))
-        ].copy()
-        if exclude_limited_print_runs:
+        set_slice = chk_set_df[chk_set_df["Card Number"].map(norm) == norm(cn_clean)].copy()
+        if exclude_limited_print_runs and not set_slice.empty:
             pr_nums = pd.to_numeric(set_slice["Print Run"].map(format_print_run), errors="coerce")
             if min_print_run_threshold > 0:
                 set_slice = set_slice[pr_nums.isna() | (pr_nums >= int(min_print_run_threshold))]
             else:
                 set_slice = set_slice[pr_nums.isna()]
 
-        inv_slice = inv_df[(inv_df["Set"] == set_name) & (inv_df["Status"] != "Sold")] if not inv_df.empty else pd.DataFrame()
         owned_subs = {
-            canonical_subset_key(str(s), set_name)
-            for cn, s in zip(inv_slice.get("Card Number", []), inv_slice.get("Subset", []))
+            _canon_sub(str(s))
+            for cn, s in zip(inv_set_df.get("Card Number", []), inv_set_df.get("Subset", []))
             if norm(str(cn).lstrip("#")) == norm(cn_clean)
         }
-        set_slice["Owned"] = [
-            canonical_subset_key(str(s), set_name) in owned_subs for s in set_slice["Subset"]
-        ]
+        set_slice["Owned"] = [_canon_sub(str(s)) in owned_subs for s in set_slice["Subset"]]
         missing_df = set_slice[set_slice["Owned"] != True].copy()
         owned_count = int((set_slice["Owned"] == True).sum())
         total_count = len(set_slice)
     elif target_type == "Specific Subset / Insert" and subset_filter:
-        set_slice = master_chk_df[
-            (master_chk_df["Set"] == set_name)
-            & (master_chk_df["Subset"].astype(str).str.lower() == subset_filter.strip().lower())
-        ].copy()
-        inv_slice = inv_df[(inv_df["Set"] == set_name) & (inv_df["Status"] != "Sold")] if not inv_df.empty else pd.DataFrame()
-        target_canon = canonical_subset_key(subset_filter, set_name)
+        sf_low = subset_filter.strip().lower()
+        set_slice = chk_set_df[chk_set_df["Subset"].astype(str).str.lower() == sf_low].copy()
+        target_canon = _canon_sub(subset_filter)
         owned_cnums = {
             norm(str(cn).lstrip("#"))
-            for cn, s in zip(inv_slice.get("Card Number", []), inv_slice.get("Subset", []))
-            if canonical_subset_key(str(s), set_name) == target_canon
+            for cn, s in zip(inv_set_df.get("Card Number", []), inv_set_df.get("Subset", []))
+            if _canon_sub(str(s)) == target_canon
         }
         set_slice["Owned"] = [norm(str(cn).lstrip("#")) in owned_cnums for cn in set_slice["Card Number"]]
         missing_df = set_slice[set_slice["Owned"] != True].copy()
         owned_count = int((set_slice["Owned"] == True).sum())
         total_count = len(set_slice)
     else:
-        comp_res = compute_set_completion_metrics(
-            master_chk_df,
-            inv_df,
+        try:
+            m_idx = SET_COMPLETION_MODES.index(completion_mode)
+        except ValueError:
+            m_idx = 0
+        comp_all = compute_all_set_completion_modes(
+            chk_set_df,
+            inv_set_df,
             set_name=set_name,
-            completion_mode=completion_mode,
             exclude_limited_print_runs=exclude_limited_print_runs,
             min_print_run_threshold=min_print_run_threshold,
+            active_mode_idx=m_idx,
         )
-        missing_df = comp_res["missing_df"].copy()
-        owned_count = comp_res["owned_count"]
-        total_count = comp_res["total_count"]
+        missing_df = comp_all["missing_df"].copy()
+        m_info = comp_all["modes"][m_idx]
+        owned_count = int(m_info["owned_count"])
+        total_count = int(m_info["total_count"])
 
     if missing_df.empty:
         return pd.DataFrame(), {
@@ -3172,23 +3377,25 @@ def generate_cards_to_buy_list(
             "estimated_total_cost": 0.0,
         }
 
-    est_prices = []
-    buy_links = []
-    for _, r in missing_df.iterrows():
-        cached_c = _lookup_comp_row(
-            comps_by_key,
-            r["Set"],
-            r["Subset"],
-            r["Card Number"],
-            r["Player"],
-            print_run=r.get("Print Run", ""),
+    est_prices: list[float] = []
+    sets_col = missing_df["Set"].tolist()
+    subs_col = missing_df["Subset"].tolist()
+    cnums_col = missing_df["Card Number"].tolist()
+    plrs_col = missing_df["Player"].tolist()
+    prs_col = missing_df["Print Run"].tolist() if "Print Run" in missing_df.columns else [""] * len(missing_df)
+
+    for s_v, sub_v, cn_v, pl_v, pr_v in zip(sets_col, subs_col, cnums_col, plrs_col, prs_col):
+        cached_c = (
+            _lookup_comp_row(comps_by_key, s_v, sub_v, cn_v, pl_v, print_run=pr_v)
+            if comps_by_key
+            else None
         )
         _, is_ver = _resolve_comp_valuation_source(cached_c)
         if is_ver and cached_c and _safe_float(cached_c.get("Ungraded"), 0.0) > 0:
             p_val = _safe_float(cached_c["Ungraded"], 1.50)
         else:
-            pr_s = format_print_run(r.get("Print Run", ""))
-            sub_u = str(r.get("Subset", "Base")).upper()
+            pr_s = format_print_run(pr_v)
+            sub_u = str(sub_v or "Base").upper()
             if pr_s == "1":
                 p_val = 150.00
             elif pr_s.isdigit() and int(pr_s) <= 10:
@@ -3202,22 +3409,33 @@ def generate_cards_to_buy_list(
             else:
                 p_val = 3.00
         est_prices.append(round(p_val, 2))
-        q_ebay = quote(f"{r['Set']} #{r['Card Number']} {r['Player']} {r['Subset'] if r['Subset'] != 'Base' else ''}".strip())
-        buy_links.append(f"https://www.ebay.com/sch/i.html?_nkw={q_ebay}&_sop=15")
 
     missing_df["Est_Cost_USD"] = est_prices
-    missing_df["eBay_Buy_Link"] = buy_links
 
     if max_budget_per_card > 0:
         missing_df = missing_df[missing_df["Est_Cost_USD"] <= float(max_budget_per_card)].copy()
 
     missing_df = missing_df.sort_values(by=["Est_Cost_USD", "Card Number"], ascending=[True, True]).reset_index(drop=True)
+    missing_count_total = len(missing_df)
     total_cost = round(float(missing_df["Est_Cost_USD"].sum()), 2)
+
+    if max_rows is not None and int(max_rows) > 0 and len(missing_df) > int(max_rows):
+        missing_df = missing_df.head(int(max_rows)).copy()
+
+    missing_df["eBay_Buy_Link"] = [
+        f"https://www.ebay.com/sch/i.html?_nkw={quote(f'{s_v} #{cn_v} {pl_v} {sub_v if sub_v != chr(66)+chr(97)+chr(115)+chr(101) else chr(39)*0}'.strip())}&_sop=15"
+        for s_v, sub_v, cn_v, pl_v in zip(
+            missing_df["Set"].tolist(),
+            missing_df["Subset"].tolist(),
+            missing_df["Card Number"].tolist(),
+            missing_df["Player"].tolist(),
+        )
+    ]
 
     return missing_df, {
         "owned_count": owned_count,
         "total_count": total_count,
-        "missing_count": len(missing_df),
+        "missing_count": missing_count_total,
         "estimated_total_cost": total_cost,
     }
 

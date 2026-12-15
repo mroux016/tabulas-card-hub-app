@@ -479,17 +479,49 @@ def _apply_proxy_to_session(sess, proxy_url: str = "", configs: Optional[dict] =
     return sess
 
 
-def _create_http_session(proxy_url: str = ""):
-    """
-    Creates a `curl_cffi.requests.Session` using dynamic `impersonate="chrome"`
-    (with clean fallback to `"chrome120"` only if an older `curl_cffi` raises
-    `ValueError`), falling back to `requests.Session` if `curl_cffi` is absent.
-    """
+_TLS_IMPERSONATION_PROFILES: tuple[str, ...] = (
+    "chrome",
+    "chrome124",
+    "chrome120",
+    "edge101",
+    "safari15_5",
+)
+_TLS_PROFILE_INDEX: int = 0
+_TLS_PROFILE_LOCK = threading.Lock()
+
+
+def _pick_tls_impersonation_profile(rotate: bool = False) -> str:
+    global _TLS_PROFILE_INDEX
+    with _TLS_PROFILE_LOCK:
+        if rotate:
+            _TLS_PROFILE_INDEX = (_TLS_PROFILE_INDEX + 1) % len(_TLS_IMPERSONATION_PROFILES)
+        return _TLS_IMPERSONATION_PROFILES[_TLS_PROFILE_INDEX % len(_TLS_IMPERSONATION_PROFILES)]
+
+
+def _create_http_session(proxy_url: str = "", rotate_tls: bool = False):
     if cffi_requests is not None:
+        http_ver = getattr(cffi_requests, "CurlHttpVersion", None)
+        if http_ver is None:
+            try:
+                from curl_cffi.const import CurlHttpVersion as http_ver
+            except Exception:
+                http_ver = None
+        prof = _pick_tls_impersonation_profile(rotate=rotate_tls)
+        kwargs = {"impersonate": prof}
+        if http_ver is not None and hasattr(http_ver, "V2_0"):
+            kwargs["http_version"] = http_ver.V2_0
         try:
-            sess = cffi_requests.Session(impersonate="chrome")
+            sess = cffi_requests.Session(**kwargs)
         except ValueError:
-            sess = cffi_requests.Session(impersonate="chrome120")
+            for fb_prof in ("chrome", "chrome120"):
+                try:
+                    kwargs["impersonate"] = fb_prof
+                    sess = cffi_requests.Session(**kwargs)
+                    break
+                except ValueError:
+                    sess = None
+            if sess is None:
+                sess = cffi_requests.Session()
     else:
         sess = requests.Session()
     return _apply_proxy_to_session(sess, proxy_url)
@@ -1115,12 +1147,24 @@ def _is_cloudflare_hard_block(page_title: str, page_source: str) -> bool:
     return any(m in combined for m in markers)
 
 
+def _is_tcdb_checklist_not_available_html(html_text: str) -> bool:
+    """Detects TCDB pre-release placeholder pages where no checklist exists yet."""
+    low = str(html_text or "").lower()
+    return "the checklist for this set is not yet available" in low
+
+
 def _is_browser_proxy_error(page_title: str, page_source: str) -> bool:
     """Returns True when Chrome reports a local proxy connection failure or offline page."""
     combined = f"{page_title or ''}\n{page_source or ''}".lower()
     markers = (
         "err_proxy_connection_failed",
+        "err_socks_connection_failed",
         "err_tunnel_connection_failed",
+        "err_connection_refused",
+        "err_connection_timed_out",
+        "err_timed_out",
+        "err_connection_reset",
+        "err_empty_response",
         "no internet",
         "there is no internet connection",
         "unable to connect to the proxy server",
@@ -1172,36 +1216,64 @@ def connect_session(
     global _ACTIVE_PROXY_INDEX
     log_msg(f"🚀 Launching Stealth Browser to clear Cloudflare ({target_domain})...")
 
-    effective_pool = normalize_proxy_pool(
-        proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
-    )
-    discovered_configs: dict = {}
-    if effective_pool and any(is_localhost_proxy(p) for p in effective_pool):
-        try:
-            discovered_configs = discover_wireproxy_configs().get("configs", {}) or {}
-        except Exception:
-            discovered_configs = {}
+    def _reload_pool_and_heal(explicit_pool: Optional[list[str]]) -> tuple[list[str], dict]:
+        pool = normalize_proxy_pool(
+            explicit_pool if explicit_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
+        )
+        cfgs: dict = {}
+        if pool and any(is_localhost_proxy(p) for p in pool):
+            try:
+                cfgs = discover_wireproxy_configs().get("configs", {}) or {}
+            except Exception:
+                cfgs = {}
+            pm_res = ensure_proxies_ready(pool)
+            if isinstance(pm_res, dict) and isinstance(pm_res.get("profiles"), dict) and not cfgs:
+                for p_url, p_meta in pm_res["profiles"].items():
+                    if isinstance(p_meta, dict):
+                        cfgs[p_url] = {
+                            "conf_name": p_meta.get("conf_name", ""),
+                            "wg_config": p_meta.get("wg_config", ""),
+                        }
+            for res in pm_res.get("results") or []:
+                hp = format_proxy_host_port(res.get("proxy", ""))
+                if res.get("ok"):
+                    loc_s = res.get("loc") or "?"
+                    colo_s = res.get("colo") or "?"
+                    log_msg(f"  ✅ [PROXY READY] {hp} -> ip={res.get('ip')} (loc={loc_s}, colo={colo_s})")
+                else:
+                    log_msg(f"  ⚠️ [PROXY SKIPPED] {hp} -> {res.get('error') or 'unhealthy'}")
+            healthy_pool = list(pm_res.get("healthy_proxies") or [])
+            if not healthy_pool:
+                log_msg("  🔧 [PROXY SELF-HEAL] All configured localhost proxies failed validation — attempting single relaunch...")
+                pm_heal = ensure_proxies_ready(pool, force_relaunch=True)
+                healthy_pool = list(pm_heal.get("healthy_proxies") or [])
+            return healthy_pool, cfgs
+        return pool, cfgs
 
-    if any(is_localhost_proxy(p) for p in effective_pool):
-        pm_res = ensure_proxies_ready(effective_pool)
-        if isinstance(pm_res, dict) and isinstance(pm_res.get("profiles"), dict) and not discovered_configs:
-            for p_url, p_meta in pm_res["profiles"].items():
-                if isinstance(p_meta, dict):
-                    discovered_configs[p_url] = {
-                        "conf_name": p_meta.get("conf_name", ""),
-                        "wg_config": p_meta.get("wg_config", ""),
-                    }
-        for res in pm_res.get("results") or []:
-            hp = format_proxy_host_port(res.get("proxy", ""))
-            if res.get("ok"):
-                loc_s = res.get("loc") or "?"
-                colo_s = res.get("colo") or "?"
-                log_msg(f"  ✅ [PROXY READY] {hp} -> ip={res.get('ip')} (loc={loc_s}, colo={colo_s})")
+    had_configured_proxies = bool(
+        normalize_proxy_pool(proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", []))
+    )
+    effective_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
+    if had_configured_proxies and not effective_pool:
+        pause_msg = (
+            "Auto-paused: All configured proxies failed to load/validate — "
+            "verify wireproxy configs or clear proxy pool in Settings, then click Resume"
+        )
+        log_msg(f"  🛑 {pause_msg}")
+        request_auto_pause(pause_msg)
+        if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
+            resumed = wait_if_paused(reason=pause_msg)
+            if resumed:
+                effective_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
             else:
-                log_msg(f"  ⚠️ [PROXY SKIPPED] {hp} -> {res.get('error') or 'unhealthy'}")
-        healthy_pool = list(pm_res.get("healthy_proxies") or [])
-        if healthy_pool:
-            effective_pool = healthy_pool
+                raise CloudflareEdgeBlockPaused(pause_msg)
+        if had_configured_proxies and not effective_pool and normalize_proxy_pool(
+            proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
+        ):
+            raise CloudflareEdgeBlockPaused(pause_msg)
+
+    if rotate_profile and len(effective_pool) > 1:
+        _ACTIVE_PROXY_INDEX = (_ACTIVE_PROXY_INDEX + 1) % len(effective_pool)
 
     cur_proxy_idx = (_ACTIVE_PROXY_INDEX % len(effective_pool)) if effective_pool else 0
     proxies_tried = 0
@@ -1216,7 +1288,7 @@ def connect_session(
         active_proxy = effective_pool[cur_proxy_idx] if effective_pool else ""
         if existing_session is not None:
             return _apply_proxy_to_session(existing_session, active_proxy, configs=discovered_configs)
-        sess_no_sb = _create_http_session(proxy_url=active_proxy)
+        sess_no_sb = _create_http_session(proxy_url=active_proxy, rotate_tls=rotate_profile)
         return _apply_proxy_to_session(sess_no_sb, active_proxy, configs=discovered_configs)
 
     if require_image_probe is not None:
@@ -1295,7 +1367,10 @@ def connect_session(
                             cur_cookies = {c["name"]: c["value"] for c in (sb.driver.get_cookies() or [])}
                             title_s = str(getattr(sb.driver, "title", "") or "")
                             src_head = str(getattr(sb.driver, "page_source", "") or "")[:4000]
+                            cur_url_s = str(getattr(sb.driver, "current_url", "") or "").lower()
                             ready_state = str(sb.driver.execute_script("return document.readyState;") or "")
+                            if cur_url_s.startswith("chrome-error://"):
+                                raise _LocalProxyUnreachableError(f"Browser error page ({cur_url_s[:80]})")
                             if _is_cloudflare_hard_block(title_s, src_head):
                                 log_msg("  🛡️ [CF HARD BLOCK] Cloudflare WAF hard-blocked this IP/proxy — skipping /Images/Large/ probe.")
                                 log_msg(
@@ -1453,6 +1528,9 @@ def connect_session(
                 if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
                     resumed = wait_if_paused(reason=pause_msg)
                     if resumed:
+                        effective_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
+                        cur_proxy_idx = 0
+                        _ACTIVE_PROXY_INDEX = 0
                         consecutive_clearance_failures = 0
                         proxies_tried = 0
                         local_proxy_self_healed = False
@@ -1483,6 +1561,7 @@ def connect_session(
                     resumed = wait_if_paused(reason=pause_msg)
                     if resumed:
                         clear_cloudflare_action_required()
+                        effective_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
                         consecutive_clearance_failures = 0
                         proxies_tried = 0
                         if effective_pool:
@@ -1526,16 +1605,18 @@ def connect_session(
                     resumed = wait_if_paused(reason=pause_msg)
                     if resumed:
                         clear_cloudflare_action_required()
+                        effective_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
                         consecutive_clearance_failures = 0
                         proxies_tried = 0
-                        cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
-                        _ACTIVE_PROXY_INDEX = cur_proxy_idx
-                        active_prof = _switch_active_proxy_profile(
-                            active_prof,
-                            effective_pool[cur_proxy_idx],
-                            configs=discovered_configs,
-                            reason="resumed after manual Cloudflare action",
-                        )
+                        if effective_pool:
+                            cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
+                            _ACTIVE_PROXY_INDEX = cur_proxy_idx
+                            active_prof = _switch_active_proxy_profile(
+                                active_prof,
+                                effective_pool[cur_proxy_idx],
+                                configs=discovered_configs,
+                                reason="resumed after manual Cloudflare action",
+                            )
                         rotate_profile = True
                         attempt = 0
                         continue
@@ -1646,7 +1727,15 @@ class CloudflareImageCircuitBreaker:
                 f"Running single stealth-browser re-auth attempt (1/1)..."
             )
             reauth_callable = self.reauth_fn or connect_session
-            reauth_callable(existing_session=req_session, target_domain=BASE_URL)
+            try:
+                reauth_callable(
+                    existing_session=req_session,
+                    target_domain=BASE_URL,
+                    rotate_profile=True,
+                    preflight_image_url=url if "/images/" in str(url).lower() else "",
+                )
+            except TypeError:
+                reauth_callable(existing_session=req_session, target_domain=BASE_URL)
             if not self.interruptible_sleep(3.0, reason="post-reauth settle"):
                 raise CloudflareEdgeBlockPaused("Cancelled during Cloudflare re-auth")
             return "retry"
@@ -1685,6 +1774,16 @@ class CloudflareImageCircuitBreaker:
         )
         if not self.interruptible_sleep(wait_s, reason=f"Cloudflare cooldown {self.cooldown_stage}/{len(self.cooldown_schedule)}"):
             raise CloudflareEdgeBlockPaused("Cancelled during Cloudflare cooldown")
+        reauth_after_cd = self.reauth_fn or connect_session
+        try:
+            reauth_after_cd(
+                existing_session=req_session,
+                target_domain=BASE_URL,
+                rotate_profile=True,
+                preflight_image_url=url if "/images/" in str(url).lower() else "",
+            )
+        except TypeError:
+            reauth_after_cd(existing_session=req_session, target_domain=BASE_URL)
         return "retry"
 
 
@@ -1782,30 +1881,68 @@ def safe_get(
 
             if res.status_code == 200:
                 ct = str(res.headers.get("Content-Type", "")).lower()
-                if "image" not in ct:
+                is_img_url = "/images/" in clean_url.lower()
+                if "image" not in ct or (is_img_url and not is_valid_image_payload(res.content)):
                     txt_head = (res.text or "")[:600]
-                    if "Just a moment..." in txt_head or "cf-browser-verification" in txt_head:
-                        _record_status(403, "cf_challenge_200")
-                        learner.record_cf_challenge(ep_key)
+                    cf_markers = (
+                        "just a moment",
+                        "cf-browser-verification",
+                        "attention required",
+                        "verify you are human",
+                        "enable javascript and cookies",
+                        "challenge-platform",
+                    )
+                    txt_low = txt_head.lower()
+                    is_cf = any(m in txt_low for m in cf_markers)
+                    body_len = len(res.content or b"")
+                    final_url = str(getattr(res, "url", clean_url) or clean_url)
+                    cf_cache = str(res.headers.get("cf-cache-status", "") or "-")
+                    snippet = " ".join(txt_head[:140].split())
+
+                    is_soft_404 = (
+                        "defaulterror404" in final_url.lower()
+                        or "/error404" in final_url.lower()
+                        or "page not found" in txt_low
+                    )
+                    if is_soft_404:
+                        _record_status(404, "soft_404_redirect")
+                        learner.record_success(ep_key, elapsed_ms=elapsed_ms, status_code=404)
                         if circuit_breaker is not None:
-                            action = circuit_breaker.handle_block(403, clean_url, req_session)
-                            if action == "retry":
-                                continue
-                            return None
-                        net_attempt += 1
-                        prof_display = _resolve_session_proxy_display(req_session)
+                            circuit_breaker.record_success()
+                        if not silent_404:
+                            log_msg(f"  [HTTP 404 Soft-Redirect | {elapsed_ms}ms] {clean_url} -> {final_url}")
+                        return None
+
+                    if is_cf or is_img_url:
                         log_msg(
-                            f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare challenge/403 on {clean_url} — consider swapping this profile"
+                            f"  ⚠️ [Invalid 200 Payload | {elapsed_ms}ms | ct={ct or 'none'} | "
+                            f"bytes={body_len} | cf-cache={cf_cache}] {clean_url} -> {final_url} | {snippet!r}"
                         )
-                        _record_proxy_event(f"HARDBLOCK: {prof_display} (CF challenge)")
-                        log_msg(f"  🛡️ [HTTP 200 CF-Challenge | {elapsed_ms}ms] {clean_url} — Refreshing session ({net_attempt}/{retries})")
-                        connect_session(
-                            existing_session=req_session,
-                            target_domain=BASE_URL,
-                            require_image_probe=bool(getattr(req_session, "_require_image_probe", "/Images/" in clean_url)),
-                        )
-                        time.sleep(3)
-                        continue
+                        _record_status(403 if is_cf else -1, "cf_challenge_200" if is_cf else f"non_image_200:{ct or 'empty'}:{body_len}b")
+                        if is_cf:
+                            prof_display = _resolve_session_proxy_display(req_session)
+                            log_msg(
+                                f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare challenge/403 on {clean_url} — consider swapping this profile"
+                            )
+                            _record_proxy_event(f"HARDBLOCK: {prof_display} (CF challenge)")
+                            learner.record_cf_challenge(ep_key)
+                            if circuit_breaker is not None:
+                                action = circuit_breaker.handle_block(403, clean_url, req_session)
+                                if action == "retry":
+                                    continue
+                                return None
+                            net_attempt += 1
+                            if net_attempt < retries:
+                                connect_session(
+                                    existing_session=req_session,
+                                    target_domain=BASE_URL,
+                                    rotate_profile=True,
+                                    preflight_image_url=clean_url if is_img_url else "",
+                                    require_image_probe=bool(getattr(req_session, "_require_image_probe", is_img_url)),
+                                )
+                                time.sleep(3)
+                                continue
+                        return None
                 _record_status(200, "")
                 learner.record_success(ep_key, elapsed_ms=elapsed_ms, status_code=200)
                 if circuit_breaker is not None:
@@ -1843,6 +1980,8 @@ def safe_get(
                 connect_session(
                     existing_session=req_session,
                     target_domain=BASE_URL,
+                    rotate_profile=True,
+                    preflight_image_url=clean_url if "/images/" in clean_url.lower() else "",
                     require_image_probe=bool(getattr(req_session, "_require_image_probe", "/Images/" in clean_url)),
                 )
                 time.sleep(3)
@@ -1872,6 +2011,33 @@ def safe_get(
                 time.sleep(wait_time)
                 continue
             elif res.status_code in (500, 502, 503, 504):
+                body_503 = (getattr(res, "text", "") or "")[:800].lower()
+                is_cf_503 = res.status_code == 503 and any(
+                    m in body_503
+                    for m in ("just a moment", "cf-browser-verification", "cf-turnstile", "challenge-platform")
+                )
+                if is_cf_503:
+                    _record_status(503, "cf_challenge_503")
+                    learner.record_cf_challenge(ep_key)
+                    prof_display = _resolve_session_proxy_display(req_session)
+                    _record_proxy_event(f"HARDBLOCK: {prof_display} (CF 503 challenge)")
+                    if circuit_breaker is not None:
+                        action = circuit_breaker.handle_block(503, clean_url, req_session)
+                        if action == "retry":
+                            continue
+                        return None
+                    net_attempt += 1
+                    if net_attempt < retries:
+                        connect_session(
+                            existing_session=req_session,
+                            target_domain=BASE_URL,
+                            rotate_profile=True,
+                            preflight_image_url=clean_url if "/images/" in clean_url.lower() else "",
+                            require_image_probe=bool(getattr(req_session, "_require_image_probe", "/Images/" in clean_url)),
+                        )
+                        time.sleep(3)
+                        continue
+                    return None
                 _record_status(res.status_code, f"http_{res.status_code}")
                 net_attempt += 1
                 log_msg(f"  ⚠️ [HTTP {res.status_code} Server Error | {elapsed_ms}ms] {clean_url} — Retry ({net_attempt}/{retries})")
@@ -1905,8 +2071,6 @@ def safe_get(
                     _LAST_PROXY_SELF_HEAL_TS = now
                     log_msg("  🔧 [PROXY SELF-HEAL] Local proxy dropped mid-download — relaunching & validating wireproxy...")
                     configured_pool = normalize_proxy_pool(load_scraper_settings().get("scraper_proxy_pool", []))
-                    if active_proxy and is_localhost_proxy(active_proxy) and active_proxy not in configured_pool:
-                        configured_pool.append(active_proxy)
                     if configured_pool:
                         heal = ensure_proxies_ready(configured_pool, force_relaunch=True)
                         healthy_proxies = list((heal or {}).get("healthy_proxies") or [])
@@ -1940,6 +2104,14 @@ def safe_get(
                     if resumed:
                         proxy_heal_attempts = 0
                         _LAST_PROXY_SELF_HEAL_TS = 0.0
+                        refreshed_pool = normalize_proxy_pool(load_scraper_settings().get("scraper_proxy_pool", []))
+                        if not refreshed_pool:
+                            _apply_proxy_to_session(req_session, "")
+                        else:
+                            heal_r = ensure_proxies_ready(refreshed_pool)
+                            ok_r = list((heal_r or {}).get("healthy_proxies") or [])
+                            if ok_r:
+                                _apply_proxy_to_session(req_session, ok_r[0])
                         continue
                 raise CloudflareEdgeBlockPaused(pause_msg)
 
@@ -1948,10 +2120,12 @@ def safe_get(
             net_attempt += 1
             elapsed_ms = int((time.time() - t0) * 1000)
             log_msg(f"  🔌 [Conn Error | {elapsed_ms}ms] {clean_url} ({net_attempt}/{retries}): {err_line}")
-            if net_attempt == 3:
+            if net_attempt == max(1, retries - 1) and net_attempt < retries:
                 connect_session(
                     existing_session=req_session,
                     target_domain=BASE_URL,
+                    rotate_profile=True,
+                    preflight_image_url=clean_url if "/images/" in clean_url.lower() else "",
                     require_image_probe=bool(getattr(req_session, "_require_image_probe", "/Images/" in clean_url)),
                 )
             elif net_attempt < retries:
@@ -6512,6 +6686,7 @@ def _scrape_tcdb_subset_checklist_pages(
     parent_cards: Optional[list[dict]] = None,
     existing_local_by_cid: Optional[dict[str, dict]] = None,
     interpolation_stats_out: Optional[dict] = None,
+    status_out: Optional[dict] = None,
 ) -> list[dict]:
     all_rows = []
     page_idx = max(1, int(start_page))
@@ -6547,6 +6722,14 @@ def _scrape_tcdb_subset_checklist_pages(
                 log_msg(f"      [Page Stop] End of pagination for '{resolved_subset}' at page {page_idx}.")
                 break
             html_body = decode_html_response(res)
+
+        if page_idx == 1 and _is_tcdb_checklist_not_available_html(html_body):
+            if isinstance(status_out, dict):
+                status_out["checklist_unavailable"] = True
+            log_msg(
+                f"      [SKIP: PRE-RELEASE] TCDB reports checklist not yet available for '{checklist_set_name or resolved_subset}' — skipping cleanly."
+            )
+            return []
 
         soup = BeautifulSoup(html_body, "html.parser")
         if page_idx == 1 and (not resolved_subset or resolved_subset.lower() in ("insert", "inserts", "parallel")):
@@ -6955,6 +7138,20 @@ def prescan_queue_card_metrics(
             if res_b1:
                 b1_html = decode_html_response(res_b1)
                 prefetched_base_html[set_url] = b1_html
+                if _is_tcdb_checklist_not_available_html(b1_html):
+                    log_msg(
+                        f"  [Pre-Scan {s_idx}/{len(queue_items)}] [SKIP: PRE-RELEASE] '{chk_title}' checklist is not yet available on TCDB."
+                    )
+                    per_set_metrics[set_url] = {
+                        "total_cards": 0,
+                        "base_cards": 0,
+                        "total_subsets": 0,
+                        "subset_card_counts": {},
+                        "est_remaining_dl": 0,
+                        "checklist_unavailable": True,
+                    }
+                    summary_parts.append(f"{chk_title}: pre-release (checklist not available)")
+                    continue
                 soup_b1 = BeautifulSoup(b1_html, "html.parser")
                 det_p = 1
                 for a_p in soup_b1.find_all("a", href=re.compile(r"PageIndex=(\d+)", re.IGNORECASE)):
@@ -7089,6 +7286,10 @@ def scrape_tcdb_checklist_set(
     Supports incremental subset-level checkpointing, existing-CSV bootstrap, and
     catalog-driven image downloads for unchanged subsets.
     """
+    if prefetched_base_html and _is_tcdb_checklist_not_available_html(prefetched_base_html):
+        log_msg(f"  [SKIP: PRE-RELEASE] '{checklist_set_name}' checklist is not yet available on TCDB — preserving existing local data.")
+        return pd.DataFrame(columns=CHECKLIST_COLUMNS), []
+
     urls = _resolve_tcdb_set_urls(viewset_url)
     cat_key = folder_name or sanitize_filename_part(checklist_set_name)
     catalog = load_catalog(cat_key)
@@ -7260,7 +7461,12 @@ def scrape_tcdb_checklist_set(
                 f_note = "Miss(404->Cached)"
             else:
                 err_c = int(f_out.get("status_code", 0) or 0)
-                f_note = f"Err(HTTP {err_c}-Uncached)" if err_c > 0 else "Err(Net-Uncached)"
+                if err_c == -1:
+                    f_note = "Err(BadPayload-200)"
+                elif err_c > 0:
+                    f_note = f"Err(HTTP {err_c}-Uncached)"
+                else:
+                    f_note = "Err(Net-Uncached)"
 
         if existing_b_note:
             img_stats["back_skip"] += 1
@@ -7304,7 +7510,12 @@ def scrape_tcdb_checklist_set(
                 b_note = "Miss(404->Cached)"
             else:
                 err_c = int(b_out.get("status_code", 0) or 0)
-                b_note = f"Err(HTTP {err_c}-Uncached)" if err_c > 0 else "Err(Net-Uncached)"
+                if err_c == -1:
+                    b_note = "Err(BadPayload-200)"
+                elif err_c > 0:
+                    b_note = f"Err(HTTP {err_c}-Uncached)"
+                else:
+                    b_note = "Err(Net-Uncached)"
 
         if will_hit_network and img_pacer is not None:
             img_pacer.mark_network_attempted()
@@ -7461,11 +7672,13 @@ def scrape_tcdb_checklist_set(
         parent_cards: Optional[list[dict]] = None,
         existing_local_by_cid: Optional[dict[str, dict]] = None,
         interpolation_stats_out: Optional[dict] = None,
+        status_out: Optional[dict] = None,
     ) -> list[dict]:
         nonlocal set_cards_processed
         sub_t0 = time.time()
         init_sub_tot = max(1, int(expected_cards or known_sub_counts.get(sub_lbl, 0) or 100))
         sub_state = {"done": 0, "total": init_sub_tot, "pre_est": int(expected_cards or known_sub_counts.get(sub_lbl, 0) or 0), "name": sub_lbl}
+        sub_status_out = status_out if isinstance(status_out, dict) else {}
         before_dl_f = img_stats["front_dl"]
         before_skip_f = img_stats["front_skip"] + img_stats["no_img"]
 
@@ -7541,6 +7754,7 @@ def scrape_tcdb_checklist_set(
             parent_cards=parent_cards,
             existing_local_by_cid=existing_local_by_cid,
             interpolation_stats_out=interpolation_stats_out,
+            status_out=sub_status_out,
         )
         # Reconcile any remaining gap between estimated subset total and actual extracted rows
         actual_sub_cards = len(rows_out)
@@ -7724,7 +7938,19 @@ def scrape_tcdb_checklist_set(
                 save_subset_stability_cache(stability_cache)
             log_msg(f"  [QUEUE: {base_reason}] Base ({base_detail})")
             subsets_fetched += 1
-            base_rows = _run_subset_with_telemetry(urls["checklist"], "Base", expected_cards=base_expected, pre_page1_html=prefetched_base_html)
+            base_status_out: dict = {}
+            base_rows = _run_subset_with_telemetry(
+                urls["checklist"],
+                "Base",
+                expected_cards=base_expected,
+                pre_page1_html=prefetched_base_html,
+                status_out=base_status_out,
+            )
+            if base_status_out.get("checklist_unavailable"):
+                log_msg(
+                    f"  [SKIP: PRE-RELEASE] '{checklist_set_name}' checklist not yet available — aborting set cleanly without overwriting existing data."
+                )
+                return pd.DataFrame(columns=CHECKLIST_COLUMNS), []
             subset_rows_store[canonical_subset_key("Base")] = base_rows
             if base_rows:
                 _register_parent_subset("Base", base_rows, from_csv=False)
@@ -8099,6 +8325,60 @@ def run_tcdb_checklist_pipeline(
 # ==============================================================================
 # 6. UNIFIED TEMPLATE DOWNLOADER (STANDARD / EXTENDED / FULL / ALL CATALOGED)
 # ==============================================================================
+def _revalidate_card_image_urls_from_viewcard(
+    req_session,
+    cid: str,
+    side: str = "F",
+    referer: str = "",
+    circuit_breaker: Optional[CloudflareImageCircuitBreaker] = None,
+) -> list[tuple[str, str]]:
+    """
+    Bounded per-card URL revalidation: when all cached image URLs return 404, fetches
+    `ViewCard.cfm/cid/<cid>` once to see if TCDB moved/renamed the card's image URL.
+    """
+    cid_n = normalize_numeric_tcdb_cid(cid)
+    if not cid_n or cid_n == "0" or not cid_n.isdigit():
+        return []
+    view_url = f"{BASE_URL}/ViewCard.cfm/cid/{cid_n}"
+    res = safe_get(
+        req_session,
+        view_url,
+        headers={"Referer": str(referer or (BASE_URL + "/"))},
+        retries=1,
+        silent_404=True,
+        max_403_retries=0,
+        circuit_breaker=circuit_breaker,
+    )
+    if not res or getattr(res, "status_code", 0) != 200:
+        return []
+    html = decode_html_response(res)
+    if not html:
+        return []
+    side_tok = "Bk" if str(side).upper().startswith("B") else "Fr"
+    matches = re.findall(
+        r"""["']((?:https?://[^"']+)?/Images/[^"']+)["']""",
+        html,
+        flags=re.IGNORECASE,
+    )
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_u in matches:
+        full_u = raw_u if raw_u.lower().startswith("http") else f"{BASE_URL}{raw_u if raw_u.startswith('/') else '/' + raw_u}"
+        if f"-{cid_n}{side_tok}" not in full_u and f"/{cid_n}{side_tok}" not in full_u:
+            continue
+        if "/images/thumbs/" in full_u.lower():
+            t_urls = transform_thumb_to_large_urls(full_u, side_tok)
+            for tc, cu in (("R", t_urls.get("rep", "")), ("S", t_urls.get("std", ""))):
+                if cu and cu not in seen:
+                    seen.add(cu)
+                    out.append((tc, cu))
+        elif full_u not in seen:
+            seen.add(full_u)
+            tc = "R" if "rep" in full_u.lower() else "S"
+            out.append((tc, full_u))
+    return out
+
+
 def _download_single_template_side(
     req_session,
     url_rep: str,
@@ -8111,6 +8391,9 @@ def _download_single_template_side(
     preferred_tier: str = "",
     outcome_out: Optional[dict] = None,
     circuit_breaker: Optional[CloudflareImageCircuitBreaker] = None,
+    cid: str = "",
+    side: str = "F",
+    allow_revalidate: bool = True,
 ) -> Optional[str]:
     """
     Thumbnail-Direct & Front-Tier-Aware image downloader powered by `AdaptiveRateLearner`:
@@ -8135,8 +8418,23 @@ def _download_single_template_side(
         session_ua = ""
     img_headers = _build_tcdb_image_headers(referer=referer or (BASE_URL + "/"), user_agent=session_ua)
 
+    def _to_cards_fallback(u: str) -> str:
+        if not u or "/images/large/" not in u.lower():
+            return ""
+        return re.sub(r"/Images/Large/", "/Images/Cards/", u, flags=re.IGNORECASE)
+
     probed_codes: list[int] = []
-    order = [("R", url_rep), ("S", url_std)] if try_rep_first else [("S", url_std), ("R", url_rep)]
+    raw_order = (
+        [("R", url_rep), ("S", url_std), ("S", _to_cards_fallback(url_std)), ("R", _to_cards_fallback(url_rep))]
+        if try_rep_first
+        else [("S", url_std), ("S", _to_cards_fallback(url_std)), ("R", url_rep), ("R", _to_cards_fallback(url_rep))]
+    )
+    order: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    for tier_code, cand_url in raw_order:
+        if cand_url and cand_url not in seen_urls:
+            seen_urls.add(cand_url)
+            order.append((tier_code, cand_url))
     for tier_code, cand_url in order:
         if not cand_url:
             continue
@@ -8167,17 +8465,61 @@ def _download_single_template_side(
         err_str = str(st.get("error") or "").lower()
         is_timeout = (code == 0) or ("timed out" in err_str) or ("timeout" in err_str) or ("(28)" in err_str)
         probed_codes.append(code)
-        if code in (403, 429, 503) or is_timeout:
-            if isinstance(outcome_out, dict) and (code == 503 or is_timeout):
+        if code in (403, 429, 503, -1) or is_timeout:
+            if isinstance(outcome_out, dict) and (code in (503, -1) or is_timeout):
                 outcome_out["transient_overload"] = True
             break
 
     confirmed_404 = bool(probed_codes) and all(c == 404 for c in probed_codes)
+    if confirmed_404 and allow_revalidate and cid:
+        reval_urls = _revalidate_card_image_urls_from_viewcard(
+            req_session,
+            cid=cid,
+            side=side,
+            referer=referer,
+            circuit_breaker=circuit_breaker,
+        )
+        for r_tier, r_url in reval_urls:
+            if not r_url or r_url in seen_urls:
+                continue
+            seen_urls.add(r_url)
+            st_rv: dict = {}
+            res_rv = safe_get(
+                req_session,
+                r_url,
+                headers=img_headers,
+                retries=1,
+                silent_404=True,
+                status_out=st_rv,
+                circuit_breaker=circuit_breaker,
+            )
+            if res_rv and res_rv.status_code == 200 and is_valid_image_payload(res_rv.content):
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(dest_path, lambda tmp_p: tmp_p.write_bytes(res_rv.content))
+                if isinstance(outcome_out, dict):
+                    outcome_out["confirmed_404"] = False
+                    outcome_out["status_code"] = 200
+                    outcome_out["outcome"] = "ok"
+                    outcome_out["revalidated"] = True
+                return r_tier
+            rv_code = -1 if (res_rv is not None and res_rv.status_code == 200) else int(st_rv.get("status_code", 0) or 0)
+            probed_codes.append(rv_code)
+            if rv_code != 404:
+                confirmed_404 = False
+                break
+
     last_code = probed_codes[-1] if probed_codes else 0
     if isinstance(outcome_out, dict):
         outcome_out["confirmed_404"] = confirmed_404
         outcome_out["status_code"] = last_code
-        outcome_out["outcome"] = "404" if confirmed_404 else (f"http_{last_code}" if last_code > 0 else "network_error")
+        if confirmed_404:
+            outcome_out["outcome"] = "404"
+        elif last_code == -1:
+            outcome_out["outcome"] = "bad_payload_200"
+        elif last_code > 0:
+            outcome_out["outcome"] = f"http_{last_code}"
+        else:
+            outcome_out["outcome"] = "network_error"
     return None
 
 
@@ -8465,7 +8807,12 @@ def mode_download_all_catalog_images(
                                 f_status = "Miss(404->Cached)"
                             else:
                                 err_c = int(f_out.get("status_code", 0) or 0)
-                                f_status = f"Err(HTTP {err_c}-Uncached)" if err_c > 0 else "Err(Net-Uncached)"
+                                if err_c == -1:
+                                    f_status = "Err(BadPayload-200)"
+                                elif err_c > 0:
+                                    f_status = f"Err(HTTP {err_c}-Uncached)"
+                                else:
+                                    f_status = "Err(Net-Uncached)"
                         else:
                             f_status = "NoURL"
 
@@ -8501,7 +8848,12 @@ def mode_download_all_catalog_images(
                                 b_status = "Miss(404->Cached)"
                             else:
                                 err_c = int(b_out.get("status_code", 0) or 0)
-                                b_status = f"Err(HTTP {err_c}-Uncached)" if err_c > 0 else "Err(Net-Uncached)"
+                                if err_c == -1:
+                                    b_status = "Err(BadPayload-200)"
+                                elif err_c > 0:
+                                    b_status = f"Err(HTTP {err_c}-Uncached)"
+                                else:
+                                    b_status = "Err(Net-Uncached)"
 
                         if will_hit_network:
                             need_card_jitter = True
@@ -8720,6 +9072,7 @@ def mode_image_update_pipeline(target_queue: Optional[dict[str, str]] = None):
         return
 
     req_session = connect_session(target_domain=BASE_URL, require_image_probe=True)
+    upgrade_cb = CloudflareImageCircuitBreaker(stop_check=is_stop_requested)
     total_sets = len(queue)
     try:
         for idx, (set_url, folder_name) in enumerate(queue.items(), 1):
@@ -8810,6 +9163,9 @@ def mode_image_update_pipeline(target_queue: Optional[dict[str, str]] = None):
                                 set_key=folder_name,
                                 thumb_url=thumb_u,
                                 force_rep_first=True,
+                                circuit_breaker=upgrade_cb,
+                                cid=cid_n,
+                                side=side_code,
                             )
                             if q_new == "R":
                                 entry[side_key]["quality"] = "R"

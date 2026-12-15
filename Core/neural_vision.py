@@ -8,6 +8,7 @@ from __future__ import annotations
 #   - Sub-2ms Vectorized Set-Wide Cosine Search for Tier-4 Visual Recovery
 #   - 100% Optional & Safe Fallback (Classical pipeline runs cleanly if absent)
 # ==============================================================================
+import gc
 import json
 import os
 import pickle
@@ -811,6 +812,8 @@ class NeuralEmbeddingEngine:
         batch_size: Optional[int] = None,
         include_color_foil: bool = True,
         include_patch_tokens: bool = False,
+        precomputed_color_vecs: Optional[list[Optional[np.ndarray]]] = None,
+        log_cb: Optional[Callable[[str], None]] = None,
     ) -> list[Optional[dict]]:
         """
         Extracts multi-region descriptors (`vec`, `border_vec`, `corner_vec`, `center_vec`,
@@ -850,28 +853,21 @@ class NeuralEmbeddingEngine:
                 c_vecs = mr["corner_vec"]
                 m_vecs = mr["center_vec"]
                 has_spatial = bool(include_patch_tokens and raw_out.ndim == 3 and raw_out.shape[1] >= 17)
-
-                for j in range(chunk_n):
-                    cf_vec = extract_color_foil_descriptor(chunk[j]) if include_color_foil else None
-                    pt_toks = _l2_normalize_rows(raw_out[j, 1:, :]).astype(np.float32) if has_spatial else None
-                    results[pos + j] = {
-                        "vec": vecs[j],
-                        "border_vec": b_vecs[j] if b_vecs is not None else None,
-                        "corner_vec": c_vecs[j] if c_vecs is not None else None,
-                        "center_vec": m_vecs[j] if m_vecs is not None else None,
-                        "color_foil_vec": cf_vec,
-                        "patch_tokens": pt_toks,
-                        "schema_v": 2,
-                    }
-                pos += chunk_n
-            except Exception:
+            except Exception as exc_onnx:
                 if cur_bs > 1:
                     cur_bs = max(1, cur_bs // 2)
                     self._effective_max_batch = min(self._effective_max_batch, cur_bs)
-                elif self.active_provider != "CPUExecutionProvider":
-                    # Auto-fallback to CPU session on GPU/DirectML runtime error
+                    if log_cb:
+                        log_cb(f"  ⚠️ ONNX batch backoff -> batch_size={cur_bs} ({type(exc_onnx).__name__})")
+                    continue
+                if self.active_provider != "CPUExecutionProvider":
+                    # Release old DirectML/GPU session before falling back to CPU
                     try:
+                        if log_cb:
+                            log_cb(f"  ⚠️ {self.active_provider} inference failed ({type(exc_onnx).__name__}); falling back to CPUExecutionProvider...")
                         self.prefer_gpu = False
+                        self.session = None
+                        gc.collect()
                         self.session, self.active_provider = create_onnx_session(
                             self.model_path, prefer_gpu=False, purpose="neural", claim_slot=False
                         )
@@ -882,10 +878,35 @@ class NeuralEmbeddingEngine:
                         self.output_name = pref_out.name
                         if self.claim_slot:
                             release_gpu_worker_slot()
+                        continue
                     except Exception:
                         pos += 1
-                else:
-                    pos += 1
+                        continue
+                pos += 1
+                continue
+
+            # Compute or reuse CPU color/foil descriptors OUTSIDE the ONNX try/except block
+            for j in range(chunk_n):
+                cf_vec = None
+                if include_color_foil:
+                    if precomputed_color_vecs is not None and (pos + j) < len(precomputed_color_vecs):
+                        cf_vec = precomputed_color_vecs[pos + j]
+                    if cf_vec is None:
+                        try:
+                            cf_vec = extract_color_foil_descriptor(chunk[j])
+                        except Exception:
+                            cf_vec = None
+                pt_toks = _l2_normalize_rows(raw_out[j, 1:, :]).astype(np.float32) if has_spatial else None
+                results[pos + j] = {
+                    "vec": vecs[j],
+                    "border_vec": b_vecs[j] if b_vecs is not None else None,
+                    "corner_vec": c_vecs[j] if c_vecs is not None else None,
+                    "center_vec": m_vecs[j] if m_vecs is not None else None,
+                    "color_foil_vec": cf_vec,
+                    "patch_tokens": pt_toks,
+                    "schema_v": 2,
+                }
+            pos += chunk_n
         return results
 
     def extract_descriptor(
@@ -1183,13 +1204,18 @@ def load_neural_embeddings_cache(force_reload: bool = False) -> dict:
         return _MEM_EMBED_CACHE
 
 
-def save_neural_embeddings_cache(cache_obj: dict):
+def save_neural_embeddings_cache(
+    cache_obj: dict,
+    *,
+    allow_disk_merge: bool = True,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
     global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS
     with _INDEX_LOCK:
         try:
             merged_from_disk = False
             with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
-                if NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+                if allow_disk_merge and NEURAL_EMBEDDINGS_CACHE_FILE.exists():
                     try:
                         disk_mt = NEURAL_EMBEDDINGS_CACHE_FILE.stat().st_mtime
                         if disk_mt > _MEM_EMBED_MTIME:
@@ -1200,8 +1226,9 @@ def save_neural_embeddings_cache(cache_obj: dict):
                                 merged_embs.update(cache_obj.get("embeddings", {}) or {})
                                 cache_obj["embeddings"] = merged_embs
                                 merged_from_disk = True
-                    except Exception:
-                        pass
+                    except Exception as exc_m:
+                        if log_cb:
+                            log_cb(f"  ⚠️ Neural cache disk-merge skipped ({type(exc_m).__name__}: {exc_m})")
                 cache_obj["schema"] = NEURAL_CACHE_SCHEMA_V25
                 cache_obj["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1218,8 +1245,11 @@ def save_neural_embeddings_cache(cache_obj: dict):
                 if merged_from_disk:
                     _SET_MATRIX_CACHE.clear()
                     _PAR_GROUP_MATRIX_CACHE.clear()
-        except Exception:
-            pass
+            return True
+        except Exception as exc_s:
+            if log_cb:
+                log_cb(f"  ⚠️ Failed to save neural embeddings cache: {type(exc_s).__name__}: {exc_s}")
+            return False
 
 
 def invalidate_neural_caches(
@@ -1625,6 +1655,7 @@ def build_or_update_neural_embedding_index(
     on_pause_cb: Optional[Callable[[dict], None]] = None,
     completed_keys: Optional[list[str]] = None,
     scope_filters: Optional[list[dict]] = None,
+    phase_cb: Optional[Callable[[str, int, int, str], None]] = None,
 ) -> dict:
     """
     Batched GPU Neural Index Builder (RX 9070 XT DirectML):
@@ -1666,6 +1697,14 @@ def build_or_update_neural_embedding_index(
         except Exception:
             norm_scope = []
 
+    def _emit_phase(phase_name: str, cur_v: int, tot_v: int, msg: str) -> None:
+        if phase_cb is not None:
+            try:
+                phase_cb(phase_name, int(cur_v), int(tot_v), str(msg))
+            except Exception:
+                pass
+
+    _emit_phase("loading_cache", 0, 1, "Loading existing neural embeddings cache...")
     cache = (
         {"schema": NEURAL_CACHE_SCHEMA_V25, "model": eng.model_path.name, "embeddings": {}}
         if force_rebuild
@@ -1674,6 +1713,7 @@ def build_or_update_neural_embedding_index(
     embs: dict = cache.setdefault("embeddings", {})
     cache["model"] = eng.model_path.name
     cache["schema"] = NEURAL_CACHE_SCHEMA_V25
+    _emit_phase("scanning", 0, 1, "Scanning Reference_Library & _My_Collection...")
 
     if log_cb:
         log_cb(
@@ -1687,6 +1727,8 @@ def build_or_update_neural_embedding_index(
     upgrading_legacy = 0
     completed_key_set = {str(k).strip() for k in (completed_keys or []) if str(k).strip()}
     roots = [(REVIEWED_CARDS_DIR, "My_Collection"), (REFERENCE_TEMPLATES_DIR, "Reference_Library")]
+    scan_seen = 0
+    last_scan_hb = time.monotonic()
 
     for root_dir, src_lbl in roots:
         if not root_dir.exists():
@@ -1703,12 +1745,16 @@ def build_or_update_neural_embedding_index(
             if norm_scope and _is_set_allowed_fn is not None and not _is_set_allowed_fn(dir_set_label, norm_scope):
                 continue
             for img_p in _iter_card_images(sub_dir):
+                scan_seen += 1
+                if scan_seen % 250 == 0 or (time.monotonic() - last_scan_hb) >= 2.0:
+                    last_scan_hb = time.monotonic()
+                    _emit_phase("scanning", 0, 1, f"Scanning library ({scan_seen:,} files checked, {len(candidates):,} queued)...")
                 if _is_corner_sheet_image(img_p):
                     continue
-                parsed_pre = parse_unified_card_filename(img_p.name) or {}
-                s_name_pre = parsed_pre.get("set") or dir_set_label
-                sub_pre = parsed_pre.get("subset") or "Base"
-                if norm_scope and _is_sub_allowed_fn is not None and not _is_sub_allowed_fn(s_name_pre, sub_pre, norm_scope):
+                parsed = parse_unified_card_filename(img_p.name) or {}
+                s_name = parsed.get("set") or dir_set_label
+                sub_pre = parsed.get("subset") or "Base"
+                if norm_scope and _is_sub_allowed_fn is not None and not _is_sub_allowed_fn(s_name, sub_pre, norm_scope):
                     continue
                 k = _norm_path_key(img_p)
                 if k in completed_key_set and k in embs:
@@ -1724,8 +1770,6 @@ def build_or_update_neural_embedding_index(
                         skipped_cached += 1
                         continue
                     upgrading_legacy += 1
-                parsed = parse_unified_card_filename(img_p.name) or {}
-                s_name = parsed.get("set") or sub_dir.name.replace("_", " ")
                 side_c = _infer_card_side(img_p, parsed)
                 if side_c == "C":
                     continue
@@ -1734,7 +1778,7 @@ def build_or_update_neural_embedding_index(
                     "path": str(img_p),
                     "mtime": mt,
                     "set_key": canonical_set_key(s_name),
-                    "subset": parsed.get("subset") or "Base",
+                    "subset": sub_pre,
                     "n_cnum": norm(parsed.get("card_number") or ""),
                     "cid": str(parsed.get("cid") or ""),
                     "side": side_c,
@@ -1773,40 +1817,33 @@ def build_or_update_neural_embedding_index(
     items_since_flush = 0
     last_flush_ts = time.monotonic()
 
-    def _load_rgb_fast(item_tuple):
+    def _load_and_color_fast(item_tuple):
         img_p, _, _, meta = item_tuple
         try:
             with Image.open(_safe_image_open_path(img_p)) as im:
-                # Resize to 224x224 on decode threads (also valid for 160x224 color_foil_vec)
                 arr = np.array(im.convert("RGB").resize((224, 224), Image.Resampling.BILINEAR))
-            return arr, meta
+            cf_v = extract_color_foil_descriptor(arr) if want_mr else None
+            return arr, cf_v, meta
         except Exception:
-            return None, meta
-
-    def _decode_slice(pool: ThreadPoolExecutor, batch_slice: list) -> tuple[list[np.ndarray], list[dict], int]:
-        crops: list[np.ndarray] = []
-        metas: list[dict] = []
-        errs = 0
-        for arr_c, meta_c in pool.map(_load_rgb_fast, batch_slice):
-            if arr_c is not None:
-                crops.append(arr_c)
-                metas.append(meta_c)
-            else:
-                errs += 1
-        return crops, metas, errs
+            return None, None, meta
 
     slices = [candidates[i : i + bs] for i in range(0, total_new, bs)]
     processed_keys: list[str] = list(completed_key_set)
     stopped_early = False
+    ckpt_items = max(3000, int(_INDEX_CHECKPOINT_INTERVAL_ITEMS))
+    ckpt_sec = max(120.0, float(_INDEX_CHECKPOINT_INTERVAL_SEC))
+    last_prog_emit = 0.0
+
     with ThreadPoolExecutor(max_workers=4) as decode_pool:
-        next_future = decode_pool.submit(_decode_slice, decode_pool, slices[0]) if slices else None
         done_n = 0
         for s_idx, cur_slice in enumerate(slices):
             if pause_check_cb is not None and pause_check_cb():
                 if items_since_flush > 0:
-                    save_neural_embeddings_cache(cache)
-                    items_since_flush = 0
-                    last_flush_ts = time.monotonic()
+                    _emit_phase("checkpoint_flushing", done_n, total_new, f"Flushing neural cache checkpoint ({done_n:,}/{total_new:,})...")
+                    if save_neural_embeddings_cache(cache, allow_disk_merge=(not force_rebuild), log_cb=log_cb):
+                        embs = cache.setdefault("embeddings", {})
+                        items_since_flush = 0
+                        last_flush_ts = time.monotonic()
                 if log_cb:
                     log_cb(f"⏸️ Neural index builder paused at {done_n:,}/{total_new:,} — checkpoint flushed.")
                 if on_pause_cb is not None:
@@ -1830,15 +1867,25 @@ def build_or_update_neural_embedding_index(
                     log_cb(f"⏹️ Neural index builder stop requested at {done_n:,}/{total_new:,} — flushing embeddings cache...")
                 break
 
-            crops_rgb, valid_metas, dec_errs = next_future.result() if next_future else ([], [], 0)
-            failed_cnt += dec_errs
-            if s_idx + 1 < len(slices):
-                next_future = decode_pool.submit(_decode_slice, decode_pool, slices[s_idx + 1])
-            else:
-                next_future = None
+            crops_rgb: list[np.ndarray] = []
+            color_vecs: list[Optional[np.ndarray]] = []
+            valid_metas: list[dict] = []
+            for arr_c, cf_c, meta_c in decode_pool.map(_load_and_color_fast, cur_slice):
+                if arr_c is not None:
+                    crops_rgb.append(arr_c)
+                    color_vecs.append(cf_c)
+                    valid_metas.append(meta_c)
+                else:
+                    failed_cnt += 1
 
             if crops_rgb:
-                descs = eng.extract_descriptors_batch(crops_rgb, batch_size=bs, include_color_foil=want_mr)
+                descs = eng.extract_descriptors_batch(
+                    crops_rgb,
+                    batch_size=bs,
+                    include_color_foil=want_mr,
+                    precomputed_color_vecs=color_vecs if want_mr else None,
+                    log_cb=log_cb,
+                )
                 for meta, desc in zip(valid_metas, descs):
                     if desc is not None:
                         rec_entry = {
@@ -1866,25 +1913,30 @@ def build_or_update_neural_embedding_index(
             done_n = min(total_new, done_n + len(cur_slice))
             elapsed = max(0.05, time.perf_counter() - t0)
             rate_ips = done_n / elapsed
-            if progress_callback:
-                progress_callback(
-                    done_n,
-                    total_new,
-                    f"Embedded {done_n:,}/{total_new:,} images ({rate_ips:.1f} img/s on {eng.active_provider})",
-                )
-            elif log_cb and (done_n % (bs * 8) == 0 or done_n == total_new):
+            now_m = time.monotonic()
+            if (now_m - last_prog_emit) >= 0.5 or done_n == total_new:
+                last_prog_emit = now_m
+                msg_prog = f"Embedded {done_n:,}/{total_new:,} images ({rate_ips:.1f} img/s on {eng.active_provider})"
+                _emit_phase("embedding", done_n, total_new, msg_prog)
+                if progress_callback:
+                    progress_callback(done_n, total_new, msg_prog)
+            if log_cb and (done_n % (bs * 8) == 0 or done_n == total_new):
                 log_cb(f"  [{done_n}/{total_new}] Embedded {embedded_ok:,} images @ {rate_ips:.1f} img/s ({eng.active_provider})")
 
-            now_m = time.monotonic()
             if s_idx + 1 < len(slices) and items_since_flush > 0 and (
-                items_since_flush >= _INDEX_CHECKPOINT_INTERVAL_ITEMS
-                or (now_m - last_flush_ts) >= _INDEX_CHECKPOINT_INTERVAL_SEC
+                items_since_flush >= ckpt_items
+                or (now_m - last_flush_ts) >= ckpt_sec
             ):
-                save_neural_embeddings_cache(cache)
-                items_since_flush = 0
-                last_flush_ts = time.monotonic()
+                _emit_phase("checkpoint_flushing", done_n, total_new, f"Saving checkpoint ({len(embs):,} embeddings)...")
+                if save_neural_embeddings_cache(cache, allow_disk_merge=(not force_rebuild), log_cb=log_cb):
+                    embs = cache.setdefault("embeddings", {})
+                    items_since_flush = 0
+                    last_flush_ts = time.monotonic()
+                gc.collect()
 
-    save_neural_embeddings_cache(cache)
+    _emit_phase("final_saving", total_new, total_new, f"Finalizing neural embeddings cache ({len(embs):,} entries)...")
+    save_neural_embeddings_cache(cache, allow_disk_merge=(not force_rebuild), log_cb=log_cb)
+    embs = cache.setdefault("embeddings", {})
     total_sec = round(time.perf_counter() - t0, 1)
     final_ips = round(embedded_ok / max(0.1, total_sec), 1)
     msg = (

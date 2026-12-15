@@ -5525,6 +5525,9 @@ def run_background_job_from_file(payload_path: Path):
             )
             probe_system_hardware(force_refresh=True)
         elif job_type == "build_neural_index":
+            _last_ni_write = [0.0]
+            _last_ni_phase = [""]
+
             def _on_neural_pause(pinfo: dict):
                 _persist_checkpoint(
                     reason="paused",
@@ -5534,11 +5537,40 @@ def run_background_job_from_file(payload_path: Path):
                     extra_completed_keys=list(pinfo.get("completed_keys") or []),
                 )
 
+            def _on_neural_phase(phase: str, cur_i: int, tot_i: int, msg: str):
+                cp_tracker["done"] = int(cur_i)
+                cp_tracker["total"] = max(1, int(tot_i), int(cur_i))
+                cp_tracker["current_item"] = str(msg)
+                state_tracker["current"] = cp_tracker["done"]
+                state_tracker["total"] = cp_tracker["total"]
+                state_tracker["current_item"] = str(msg)
+                state_tracker["stage"] = str(phase)
+                now_ep = time.time()
+                state_tracker["last_progress_epoch"] = now_ep
+                phase_changed = (phase != _last_ni_phase[0])
+                if phase_changed or (now_ep - _last_ni_write[0]) >= 0.5 or cur_i == tot_i:
+                    _last_ni_phase[0] = phase
+                    _last_ni_write[0] = now_ep
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=cp_tracker["done"],
+                        total=cp_tracker["total"],
+                        current_item=f"[{phase}] {msg}",
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        completed_cards=cp_tracker["done"],
+                        total_cards=cp_tracker["total"],
+                    )
+
             def _on_neural_prog(cur_i: int, tot_i: int, msg: str):
                 cp_tracker["done"] = cur_i
                 cp_tracker["total"] = max(tot_i, cur_i)
                 cp_tracker["current_item"] = msg
-                _worker_log_cb(f"[{cur_i}/{tot_i}] {msg}")
+                if cur_i == tot_i or cur_i % 256 == 0:
+                    _worker_log_cb(f"[{cur_i}/{tot_i}] {msg}")
 
             ni_res = build_or_update_neural_embedding_index(
                 set_filter=str(payload.get("set_filter") or "").strip() or None,
@@ -5550,6 +5582,7 @@ def run_background_job_from_file(payload_path: Path):
                 pause_check_cb=_pause_check_cb,
                 on_pause_cb=_on_neural_pause,
                 completed_keys=list(cp_tracker["completed_keys"]),
+                phase_cb=_on_neural_phase,
             )
             if isinstance(ni_res, dict) and (ni_res.get("stopped") or _stop_check_cb()):
                 cp_tracker["stopped_cooperatively"] = True
@@ -5558,6 +5591,7 @@ def run_background_job_from_file(payload_path: Path):
                     extra_completed_keys=list(ni_res.get("completed_keys") or []),
                 )
             else:
+                _on_neural_phase("hardware_probe", cp_tracker["done"], max(1, cp_tracker["total"]), "Refreshing hardware/neural status...")
                 probe_system_hardware(force_refresh=True)
         elif job_type == "reconcile_downloads":
             from Core.library_reconciler import reconcile_downloads_with_checklist

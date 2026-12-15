@@ -6420,7 +6420,7 @@ def cardsight_identify_batch_skus(
             if not first_diag_code:
                 first_diag_code = eff_reason
                 first_diag_msg = eff_msg
-            if eff_reason in ("cardsight_key_missing", "quota_exhausted"):
+            if eff_reason in ("cardsight_key_missing", "quota_exhausted", "billing_payment_required", "http_402"):
                 abort_error_code = eff_reason
                 abort_message = eff_msg
                 break

@@ -774,10 +774,14 @@ def normalize_print_label_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_inventory_df() -> pd.DataFrame:
+def load_inventory_df(copy_on_write_prod: bool = True) -> pd.DataFrame:
     """Loads Inventory/Inventory.csv ensuring all EFFECTIVE_INVENTORY_COLUMNS exist and SKUs are assigned."""
     ensure_directories()
     inv_file = get_live_inventory_csv_path()
+    from Core.config import LIVE_PROD_INVENTORY_FILE, copy_on_write_from_prod, is_dev_sandbox_overlay
+    if copy_on_write_prod and is_dev_sandbox_overlay() and not inv_file.exists() and LIVE_PROD_INVENTORY_FILE is not None:
+        if Path(LIVE_PROD_INVENTORY_FILE).is_file():
+            copy_on_write_from_prod(LIVE_PROD_INVENTORY_FILE, inv_file)
     if not inv_file.exists():
         empty_df = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
         inv_lock = inv_file.with_suffix(".csv.lock")
@@ -851,7 +855,8 @@ def load_inventory_df() -> pd.DataFrame:
 def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     """Saves Inventory/Inventory.csv safely with all standard, graded, and preserved extra columns."""
     ensure_directories()
-    inv_file = get_live_inventory_csv_path()
+    from Core.config import assert_sandbox_write_allowed
+    inv_file = assert_sandbox_write_allowed(get_live_inventory_csv_path())
     out = df.fillna("").copy()
     for col in out.columns:
         out[col] = out[col].map(
@@ -899,7 +904,8 @@ def update_inventory_df_atomic(
     HTTP requests and background workers never overwrite each other's commits or edits.
     """
     ensure_directories()
-    inv_file = get_live_inventory_csv_path()
+    from Core.config import assert_sandbox_write_allowed
+    inv_file = assert_sandbox_write_allowed(get_live_inventory_csv_path())
     inv_lock = inv_file.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock, timeout=timeout):
         current_df = load_inventory_df()

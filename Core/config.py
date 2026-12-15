@@ -29,7 +29,19 @@ APP_RELEASE_STAGE = "Pre-Release Beta"
 _DEFAULT_HUB_DIR = r"C:\Tabulas Card Hub" if os.path.exists(r"C:\Tabulas Card Hub") else r"D:\OneDrive\Pictures\Cards"
 BASE_DIR = Path(os.environ.get("CARDS_BASE_DIR", _DEFAULT_HUB_DIR))
 IS_REORGANIZED_V24 = (BASE_DIR / "App").exists() or (BASE_DIR / "Data").exists() or (BASE_DIR / "Cache").exists()
-APP_DIR = (BASE_DIR / "App") if (BASE_DIR / "App").exists() else BASE_DIR
+_THIS_REPO_ROOT = Path(__file__).resolve().parent.parent
+_ENV_APP_DIR = str(os.environ.get("TABULAS_APP_DIR") or "").strip()
+APP_DIR = (
+    Path(_ENV_APP_DIR)
+    if _ENV_APP_DIR
+    else (
+        _THIS_REPO_ROOT
+        if (_THIS_REPO_ROOT / "Core").is_dir()
+        else ((BASE_DIR / "App") if (BASE_DIR / "App").exists() else BASE_DIR)
+    )
+)
+PROD_APP_DIR = (BASE_DIR / "App") if (BASE_DIR / "App").exists() else APP_DIR
+DEV_SANDBOX_APP_DIR = BASE_DIR / "App_Sandbox"
 CORE_DIR = APP_DIR / "Core"
 TOOLS_DIR = (APP_DIR / "Tools") if (APP_DIR / "Tools").exists() else BASE_DIR
 RUNTIME_DIR = (APP_DIR / "Runtime") if IS_REORGANIZED_V24 else BASE_DIR
@@ -636,7 +648,10 @@ def _resolve_app_mode_file(mode_file: Optional[Path] = None) -> Path:
 
 
 def get_live_multifeed_allowlist_path() -> Path:
-    """Returns `<CARDS_BASE_DIR>/Cache/Inventory/multifeed_ignore_allowlist.json` dynamically."""
+    """Returns `<CACHE_INVENTORY_DIR>/multifeed_ignore_allowlist.json` dynamically (sandbox-aware)."""
+    inv_cache = globals().get("CACHE_INVENTORY_DIR")
+    if inv_cache is not None:
+        return Path(inv_cache) / "multifeed_ignore_allowlist.json"
     return get_live_base_dir() / "Cache" / "Inventory" / "multifeed_ignore_allowlist.json"
 
 
@@ -678,6 +693,122 @@ def get_app_mode() -> str:
 
 def is_sandbox_mode() -> bool:
     return get_app_mode() == "sandbox"
+
+
+def get_code_env() -> str:
+    """Returns `'dev'` when running from `App_Sandbox` or `TABULAS_CODE_ENV=dev`, else `'prod'`."""
+    env_ce = str(os.environ.get("TABULAS_CODE_ENV") or "").strip().lower()
+    if env_ce in ("dev", "prod"):
+        return env_ce
+    try:
+        app_p = Path(APP_DIR).resolve()
+        prod_p = Path(PROD_APP_DIR).resolve()
+        if app_p.name.lower() == "app_sandbox" or app_p != prod_p:
+            return "dev"
+    except Exception:
+        pass
+    return "prod"
+
+
+def get_data_mode() -> str:
+    """Returns `'sandbox'` when sandbox isolation is active or configured, else `'prod'`."""
+    if bool(globals().get("SANDBOX_ACTIVE_AT_IMPORT")) or is_sandbox_mode():
+        return "sandbox"
+    return "prod"
+
+
+def is_dev_sandbox_overlay() -> bool:
+    """True when running in Hybrid Dev/Sandbox mode (read-only Prod reference assets + Sandbox_Data writes)."""
+    raw = str(os.environ.get("TABULAS_DEV_SANDBOX") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return get_code_env() == "dev" and get_data_mode() == "sandbox"
+
+
+def _is_subpath(candidate: Path, root: Path) -> bool:
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def assert_sandbox_write_allowed(target_path: Path | str) -> Path:
+    """
+    Hard write-guard: when the running process is in sandbox mode (`SANDBOX_ACTIVE_AT_IMPORT`,
+    `APP_MODE=sandbox`, or `is_dev_sandbox_overlay()`), refuses any write targeting a live Prod
+    directory unless the path is inside `SANDBOX_DATA_DIR` or `APP_MODE_FILE`.
+    """
+    p = Path(os.path.abspath(str(target_path)))
+    is_active_sb = (
+        bool(globals().get("SANDBOX_ACTIVE_AT_IMPORT"))
+        or str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox"
+        or is_dev_sandbox_overlay()
+    )
+    if not is_active_sb:
+        return p
+
+    try:
+        p_res = p.resolve()
+    except Exception:
+        p_res = p
+
+    sb_root = _resolve_sandbox_data_dir()
+    for allowed in (sb_root, _resolve_app_mode_file()):
+        try:
+            al_res = Path(os.path.abspath(str(allowed))).resolve()
+        except Exception:
+            al_res = Path(os.path.abspath(str(allowed)))
+        if p_res == al_res or _is_subpath(p_res, al_res):
+            return p
+
+    base_cands = {
+        Path(os.path.abspath(str(globals().get("_INITIAL_BASE_DIR") or BASE_DIR))),
+        Path(os.path.abspath(str(BASE_DIR))),
+    }
+    sl_cands = {
+        Path(os.path.abspath(str(globals().get("_INITIAL_SET_LIBRARY_ROOT") or SET_LIBRARY_ROOT))),
+        Path(os.path.abspath(str(SET_LIBRARY_ROOT))),
+    }
+    arc_cands = {
+        Path(os.path.abspath(str(globals().get("_INITIAL_ARCHIVE_DIR") or ARCHIVE_DIR))),
+        Path(os.path.abspath(str(ARCHIVE_DIR))),
+    }
+    protected_roots: list[Path] = []
+    for b_p in base_cands:
+        for sub in ("Data", "Cache", "Logs", "Inventory", "Checklists", "Incoming_Scans", "Raw_Scans", "_Cards"):
+            protected_roots.append(b_p / sub)
+    for sl_p in sl_cands:
+        protected_roots.append(sl_p)
+    for arc_p in arc_cands:
+        protected_roots.append(arc_p)
+
+    for prot in protected_roots:
+        try:
+            prot_res = prot.resolve()
+        except Exception:
+            prot_res = prot
+        if p_res == prot_res or _is_subpath(p_res, prot_res):
+            raise PermissionError(f"Sandbox write-guard blocked write to Prod path: {p}")
+    return p
+
+
+def copy_on_write_from_prod(live_path: Path | str, sandbox_target: Path | str) -> Path:
+    """
+    Copies a lightweight mutable file (e.g. `Inventory.csv` or an active batch manifest)
+    from Prod into `Sandbox_Data` on-demand if `sandbox_target` does not exist yet.
+    Never modifies `live_path`.
+    """
+    src = Path(live_path)
+    dst = Path(sandbox_target)
+    assert_sandbox_write_allowed(dst)
+    if not dst.exists() and src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        data = src.read_bytes()
+        atomic_write_bytes(dst, lambda tmp_p: tmp_p.write_bytes(data))
+    return dst
 
 
 def is_debug_mode() -> bool:
@@ -1742,7 +1873,7 @@ def atomic_write_bytes(
     with short retry backoff for Windows transient file-lock/AV contention (`WinError 5`/`WinError 32`)
     and guaranteed `.tmp` cleanup.
     """
-    target = Path(target_path)
+    target = assert_sandbox_write_allowed(target_path)
     parent_s = str(target.parent)
     if parent_s and not os.path.isdir(parent_s):
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2413,6 +2544,8 @@ _SANDBOX_EXCLUDED_NAMES = frozenset({
     "SANDBOX_DATA_DIR",
     "BASE_DIR",
     "APP_DIR",
+    "PROD_APP_DIR",
+    "DEV_SANDBOX_APP_DIR",
     "CORE_DIR",
     "TOOLS_DIR",
     "RUNTIME_DIR",
@@ -2430,6 +2563,15 @@ _SANDBOX_EXCLUDED_NAMES = frozenset({
     "REFERENCE_TEMPLATES_DIR",
 })
 
+# Heavy reference assets read directly from Prod (read-only) in Hybrid Dev/Sandbox overlay mode
+_DEV_SANDBOX_READONLY_PROD_NAMES = frozenset({
+    "CHECKLIST_PATH",
+    "SET_CHECKLISTS_DIR",
+    "MASTER_DIRECTORY_CSV_FILE",
+    "REFERENCE_TEMPLATES_DIR",
+    "SET_LIBRARY_DIR",
+})
+
 
 def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[Path, Path]]:
     """Ordered (live_root -> sandbox_root) prefix map; most specific roots first."""
@@ -2444,6 +2586,7 @@ def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[P
         (base / "Cache" / "System", sb / "Cache" / "System"),
         (base / "Cache" / "Grading_Diagnostics", sb / "Cache" / "Grading_Diagnostics"),
         (base / "Cache" / "Grading_Feedback", sb / "Cache" / "Grading_Feedback"),
+        (base / "Logs", sb / "Logs"),
         (base / "Inventory", sb / "Inventory"),
         (base / "Checklists", sb / "Checklists"),
         (base / "Incoming_Scans", sb / "Unprocessed_Cards" / "Incoming_Scans"),
@@ -2477,6 +2620,9 @@ def _snapshot_live_path_constants() -> dict[str, Path]:
 
 
 LIVE_PATH_CONSTANTS: dict[str, Path] = _snapshot_live_path_constants()
+LIVE_PROD_REVIEWED_CARDS_DIR: Optional[Path] = LIVE_PATH_CONSTANTS.get("REVIEWED_CARDS_DIR")
+LIVE_PROD_INVENTORY_FILE: Optional[Path] = LIVE_PATH_CONSTANTS.get("INVENTORY_FILE")
+LIVE_PROD_BATCHES_DIR: Optional[Path] = LIVE_PATH_CONSTANTS.get("BATCHES_DIR")
 SANDBOX_ACTIVE_AT_IMPORT: bool = False
 SANDBOX_REDIRECTED_CONSTANTS: list[str] = []
 
@@ -2485,8 +2631,12 @@ def _apply_sandbox_path_redirection() -> list[str]:
     """Re-binds module-level path constants into `Sandbox_Data` (idempotent; import-time only)."""
     changed: list[str] = []
     g = globals()
+    overlay = is_dev_sandbox_overlay()
+    excluded = _SANDBOX_EXCLUDED_NAMES | (_DEV_SANDBOX_READONLY_PROD_NAMES if overlay else frozenset())
+    if overlay:
+        excluded = excluded - frozenset({"LOGS_ROOT_DIR", "DAILY_LOGS_ROOT", "REPORTS_DIR"})
     for name, live_p in LIVE_PATH_CONSTANTS.items():
-        if name in _SANDBOX_EXCLUDED_NAMES:
+        if name in excluded:
             continue
         sb_p = sandbox_equivalent_path(live_p)
         if sb_p is not None and g.get(name) != sb_p:

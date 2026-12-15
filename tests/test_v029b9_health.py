@@ -161,10 +161,16 @@ def test_tcdb_cloudflare_yellow_and_tailscale_ipv4(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setenv("TABULAS_DISABLE_NETWORK_PROBES", "0")
+    monkeypatch.setenv("TABULAS_DISABLE_HEALTH_NET_PROBES", "0")
     monkeypatch.setattr(requests, "head", lambda *_a, **_kw: SimpleNamespace(status_code=403, headers={"Server": "cloudflare"}))
     res_cf = hc.check_tcdb_reachability()
-    assert res_cf["status"] == "yellow"
-    assert "403" in res_cf["message"]
+    assert res_cf["status"] == "green"
+    assert "Cloudflare" in res_cf["message"]
+
+    monkeypatch.setattr(requests, "head", lambda *_a, **_kw: SimpleNamespace(status_code=429, headers={"Server": "cloudflare"}))
+    res_429 = hc.check_tcdb_reachability()
+    assert res_429["status"] == "yellow"
+    assert "429" in res_429["message"]
 
     monkeypatch.setattr(requests, "head", lambda *_a, **_kw: SimpleNamespace(status_code=200, headers={}))
     assert hc.check_tcdb_reachability()["status"] == "green"

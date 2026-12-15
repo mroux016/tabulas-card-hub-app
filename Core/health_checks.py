@@ -69,7 +69,10 @@ def _cfg_path(name: str, default: Optional[Path] = None) -> Optional[Path]:
 def network_probes_disabled() -> bool:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return True
-    return str(os.environ.get("TABULAS_DISABLE_NETWORK_PROBES") or "").strip().lower() in ("1", "true", "yes", "on")
+    for env_k in ("TABULAS_DISABLE_NETWORK_PROBES", "TABULAS_DISABLE_HEALTH_NET_PROBES"):
+        if str(os.environ.get(env_k) or "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
 
 
 def _log_master(category: str, message: str, *, level: str = "INFO", extra: Optional[dict] = None) -> None:
@@ -416,8 +419,15 @@ def get_tailscale_ipv4(timeout_s: float = 2.0) -> dict[str, Any]:
         self_node = data.get("Self") or {}
         ips = [str(ip) for ip in (self_node.get("TailscaleIPs") or data.get("TailscaleIPs") or [])]
         v4 = next((ip for ip in ips if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip)), None)
-        online = bool(self_node.get("Online", bool(v4))) and str(data.get("BackendState") or "Running") == "Running"
-        return {"ok": bool(v4), "ipv4": v4, "online": online, "error": None if v4 else "no IPv4 assigned"}
+        backend_state = str(data.get("BackendState") or "").strip()
+        online = bool(self_node.get("Online", bool(v4))) and backend_state == "Running"
+        return {
+            "ok": bool(v4),
+            "ipv4": v4,
+            "online": online,
+            "backend_state": backend_state,
+            "error": None if v4 else (backend_state or "no IPv4 assigned"),
+        }
     except subprocess.TimeoutExpired:
         return {"ok": False, "ipv4": None, "online": False, "error": "timeout"}
     except Exception as exc:
@@ -429,10 +439,17 @@ def check_tailscale() -> dict[str, Any]:
     if network_probes_disabled() and _subprocess_run is subprocess.run:
         return _check(cid, cat, nm, "disabled", "Network probes disabled (test/offline mode)", ipv4=None)
     ts = get_tailscale_ipv4()
-    if ts.get("ok"):
-        return _check(cid, cat, nm, "green" if ts.get("online") else "yellow", f"IPv4 {ts['ipv4']} ({'online' if ts.get('online') else 'offline'})", ipv4=ts["ipv4"])
+    b_state = str(ts.get("backend_state") or "").strip()
+    if ts.get("ok") and b_state in ("Running", ""):
+        state_lbl = "online" if ts.get("online") else "idle"
+        return _check(cid, cat, nm, "green", f"IPv4 {ts['ipv4']} ({state_lbl})", ipv4=ts["ipv4"])
     if ts.get("error") == "tailscale CLI not found":
         return _check(cid, cat, nm, "disabled", "Tailscale CLI not installed", ipv4=None)
+    if b_state in ("Stopped", "NeedsLogin", "NoState", "Starting"):
+        return _check(cid, cat, nm, "disabled", f"Tailscale {b_state.lower()} (inactive)", ipv4=ts.get("ipv4"))
+    err_low = str(ts.get("error") or "").lower()
+    if "not running" in err_low or "stopped" in err_low or "needslogin" in err_low or "timeout" in err_low:
+        return _check(cid, cat, nm, "disabled", f"Tailscale inactive ({ts.get('error')})", ipv4=None)
     return _check(cid, cat, nm, "yellow", f"Unavailable: {ts.get('error')}", ipv4=None)
 
 
@@ -448,8 +465,14 @@ def check_tcdb_reachability() -> dict[str, Any]:
                              headers={"User-Agent": "TabulasCardHub-HealthCheck/1.0"})
         code = int(resp.status_code)
         lat = (time.perf_counter() - t0) * 1000.0
-        if code in (403, 429, 503) or "cloudflare" in str(resp.headers.get("Server") or "").lower() and code >= 400:
-            return _check(cid, cat, nm, "yellow", f"HTTP {code} (Cloudflare / rate-limited)", latency_ms=lat)
+        hdrs_low = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+        is_cf = "cloudflare" in hdrs_low.get("server", "").lower() or bool(hdrs_low.get("cf-ray"))
+        if code == 429:
+            return _check(cid, cat, nm, "yellow", "HTTP 429 (rate-limited)", latency_ms=lat)
+        if code == 403 and is_cf:
+            return _check(cid, cat, nm, "green", "Reachable (Cloudflare-protected; HTTP 403 on passive HEAD)", latency_ms=lat)
+        if code == 503 and is_cf:
+            return _check(cid, cat, nm, "yellow", "HTTP 503 (Cloudflare challenge)", latency_ms=lat)
         if code < 400:
             return _check(cid, cat, nm, "green", f"HTTP {code}", latency_ms=lat)
         return _check(cid, cat, nm, "red", f"HTTP {code}", latency_ms=lat)
@@ -677,7 +700,7 @@ def _get_background_check(check_id: str, *, allow_spawn: bool = True) -> dict[st
     if hit is not None:
         return dict(hit[1])
     cid, cat, nm, _fn, _fix = _CHECK_BY_ID[check_id]
-    return _check(cid, cat, nm, "yellow", "Pending background probe")
+    return _check(cid, cat, nm, "disabled", "Checking in background...")
 
 
 def summarize(checks: list[dict[str, Any]]) -> tuple[str, dict[str, int]]:
@@ -1082,10 +1105,24 @@ def sandbox_status(cli_mod: Any = None) -> dict[str, Any]:
     desired = str(c.get_app_mode())
     active = bool(getattr(c, "SANDBOX_ACTIVE_AT_IMPORT", False))
     sb_root = c._resolve_sandbox_data_dir() if hasattr(c, "_resolve_sandbox_data_dir") else Path(getattr(c, "SANDBOX_DATA_DIR"))
+    code_env = str(c.get_code_env()) if hasattr(c, "get_code_env") else "prod"
+    data_mode = str(c.get_data_mode()) if hasattr(c, "get_data_mode") else ("sandbox" if active else "prod")
+    overlay = bool(c.is_dev_sandbox_overlay()) if hasattr(c, "is_dev_sandbox_overlay") else False
+    app_dir = Path(getattr(c, "APP_DIR", "."))
+    prod_app_dir = Path(getattr(c, "PROD_APP_DIR", app_dir))
+    dev_sb_app_dir = Path(getattr(c, "DEV_SANDBOX_APP_DIR", app_dir))
     return {
         "ok": True,
         "app_mode": "sandbox" if active else "prod",
         "desired_app_mode": desired,
+        "code_env": code_env,
+        "data_mode": data_mode,
+        "dev_sandbox_overlay": overlay,
+        "app_dir": str(app_dir),
+        "prod_app_dir": str(prod_app_dir),
+        "dev_sandbox_app_dir": str(dev_sb_app_dir),
+        "can_switch_dev": bool((dev_sb_app_dir / "launch_tabulas_hub.py").is_file()),
+        "can_switch_prod": bool((prod_app_dir / "launch_tabulas_hub.py").is_file()),
         "sandbox_active": active,
         "sandbox_root": str(sb_root),
         "seeded": bool(c.is_sandbox_seeded(sb_root)),

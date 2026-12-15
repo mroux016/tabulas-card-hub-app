@@ -137,16 +137,185 @@ def build_restart_command(
     force_browser: bool = False,
     open_window: bool = True,
     script_path: str | None = None,
+    dev_sandbox: bool = False,
+    wait_port_release: float = 15.0,
 ) -> list[str]:
     """Build the child command for self-restart, preserving window vs. headless mode."""
     script = script_path or str(Path(__file__).resolve())
     cmd = [sys.executable, script, "--port", str(int(port))]
+    if dev_sandbox:
+        cmd.append("--dev-sandbox")
+    if wait_port_release and float(wait_port_release) > 0:
+        cmd.extend(["--wait-port-release", str(int(round(float(wait_port_release))))])
     if force_browser:
         cmd.append("--browser")
         cmd.append("--no-open")
     elif not open_window:
         cmd.append("--no-open")
     return cmd
+
+
+def wait_for_port_available(host: str, port: int, timeout_s: float = 15.0, poll_s: float = 0.15) -> bool:
+    """Polls until TCP `(host, port)` can be bound (port released by prior process)."""
+    import socket as _sock
+    deadline = time.monotonic() + max(0.0, float(timeout_s or 0.0))
+    while True:
+        try:
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as s:
+                s.bind((host, int(port)))
+                return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(max(0.05, float(poll_s)))
+
+
+def request_environment_handoff(
+    target_env: str = "",
+    *,
+    confirm: bool = False,
+    port: Optional[int] = None,
+    busy_checker=None,
+    spawn_fn=None,
+    exit_fn=None,
+    delay_seconds: float = 0.5,
+) -> tuple[int, dict]:
+    """
+    Handoff between Production (`App`) and True Dev/Sandbox (`App_Sandbox` with `--dev-sandbox`).
+    Shuts down the current HTTP server first and spawns the target process with
+    `--wait-port-release 15` so port 5000 is released cleanly before the new server binds.
+    """
+    global _RESTART_IN_PROGRESS
+    import Core.config as _cfg_h
+
+    cur_code_env = _cfg_h.get_code_env() if hasattr(_cfg_h, "get_code_env") else "prod"
+    raw_t = str(target_env or "").strip().lower()
+    if not raw_t:
+        norm_target = "prod" if cur_code_env == "dev" else "dev"
+    elif raw_t in ("dev", "dev-sandbox", "dev_sandbox", "sandbox"):
+        norm_target = "dev"
+    elif raw_t in ("prod", "production"):
+        norm_target = "prod"
+    else:
+        return 400, {"ok": False, "error": "invalid_target", "message": f"Unsupported target environment: {target_env!r}"}
+
+    target_dir = Path(_cfg_h.DEV_SANDBOX_APP_DIR if norm_target == "dev" else _cfg_h.PROD_APP_DIR)
+    target_script = target_dir / "launch_tabulas_hub.py"
+    if not target_script.is_file():
+        return 404, {
+            "ok": False,
+            "error": "target_launcher_missing",
+            "message": f"Target launcher not found at {target_script}",
+            "target_dir": str(target_dir),
+        }
+
+    if not confirm:
+        try:
+            from Core.health_checks import any_prod_job_running
+
+            if cur_code_env == "prod" and any_prod_job_running():
+                return 409, {
+                    "ok": False,
+                    "error": "prod_job_running",
+                    "requires_confirm": True,
+                    "message": "A production job is running. Re-send with confirm=true to switch environments.",
+                }
+        except Exception:
+            pass
+        if busy_checker is not None:
+            busy_res = busy_checker()
+            is_busy = bool(busy_res[0]) if isinstance(busy_res, tuple) else bool(busy_res)
+            if is_busy:
+                return 409, {
+                    "ok": False,
+                    "error": "prod_job_running",
+                    "requires_confirm": True,
+                    "message": "A background job is running. Re-send with confirm=true to switch environments.",
+                }
+
+    with _RESTART_LOCK:
+        if _RESTART_IN_PROGRESS:
+            return 200, {"ok": True, "switching": True, "target_env": norm_target, "message": "Environment switch already in progress..."}
+        _RESTART_IN_PROGRESS = True
+
+    eff_port = int(port or _ACTIVE_SERVER_PORT or os.environ.get("TABULAS_PORT", 5000) or 5000)
+    force_browser = bool(_ACTIVE_FORCE_BROWSER)
+    open_window = bool(_ACTIVE_OPEN_WINDOW)
+
+    cmd = build_restart_command(
+        eff_port,
+        force_browser=force_browser,
+        open_window=open_window,
+        script_path=str(target_script),
+        dev_sandbox=(norm_target == "dev"),
+        wait_port_release=15.0,
+    )
+    child_env = os.environ.copy()
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUTF8"] = "1"
+    child_env["TABULAS_APP_DIR"] = str(target_dir)
+    if norm_target == "dev":
+        child_env["APP_MODE"] = "sandbox"
+        child_env["TABULAS_CODE_ENV"] = "dev"
+        child_env["TABULAS_DEV_SANDBOX"] = "1"
+    else:
+        child_env["APP_MODE"] = "prod"
+        child_env["TABULAS_CODE_ENV"] = "prod"
+        child_env.pop("TABULAS_DEV_SANDBOX", None)
+
+    def _default_spawn():
+        kwargs: dict = {
+            "cwd": str(target_dir),
+            "env": child_env,
+            "close_fds": True,
+            "stdin": subprocess.DEVNULL,
+        }
+        if not open_window:
+            kwargs["stdout"] = subprocess.DEVNULL
+            kwargs["stderr"] = subprocess.DEVNULL
+        cflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        if not open_window and sys.platform.startswith("win"):
+            cflags |= int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        if cflags:
+            kwargs["creationflags"] = cflags
+        subprocess.Popen(cmd, **kwargs)
+
+    do_spawn = spawn_fn or _default_spawn
+    do_exit = exit_fn or (lambda: os._exit(0))
+
+    def _handoff_worker():
+        try:
+            if delay_seconds > 0:
+                time.sleep(delay_seconds)
+            srv = _ACTIVE_HTTP_SERVER
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+            do_spawn()
+            win = _ACTIVE_WEBVIEW_WINDOW
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+        finally:
+            do_exit()
+
+    threading.Thread(target=_handoff_worker, daemon=True, name="tabulas-env-handoff").start()
+    return 200, {
+        "ok": True,
+        "switching": True,
+        "target_env": norm_target,
+        "target_script": str(target_script),
+        "port": eff_port,
+        "message": f"Switching to {'Dev/Sandbox (App_Sandbox)' if norm_target == 'dev' else 'Production (App)'} on port {eff_port}...",
+    }
 
 
 def request_clean_server_restart(
@@ -196,15 +365,25 @@ def request_clean_server_restart(
     script_path = str(Path(__file__).resolve())
 
     def _default_spawn():
+        import Core.config as _cfg_r
+        is_dev_sb = bool(getattr(_cfg_r, "is_dev_sandbox_overlay", lambda: False)())
         cmd = build_restart_command(
             port,
             force_browser=force_browser,
             open_window=open_window,
             script_path=script_path,
+            dev_sandbox=is_dev_sb,
+            wait_port_release=15.0,
         )
         child_env = os.environ.copy()
         child_env["PYTHONIOENCODING"] = "utf-8"
         child_env["PYTHONUTF8"] = "1"
+        if hasattr(_cfg_r, "get_app_mode"):
+            child_env["APP_MODE"] = str(_cfg_r.get_app_mode())
+        if is_dev_sb:
+            child_env["TABULAS_DEV_SANDBOX"] = "1"
+            child_env["TABULAS_CODE_ENV"] = "dev"
+            child_env["TABULAS_APP_DIR"] = str(_SCRIPT_DIR)
         kwargs: dict = {
             "cwd": str(HUB_DIR),
             "env": child_env,
@@ -260,7 +439,16 @@ def request_clean_server_restart(
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 HUB_DIR = Path(os.environ.get("CARDS_BASE_DIR", r"C:\Tabulas Card Hub"))
-for _sp in (HUB_DIR / "App", HUB_DIR):
+# Pre-import CLI flag detection so Core.config binds Sandbox/Dev paths on import
+if "--dev-sandbox" in sys.argv[1:]:
+    os.environ["APP_MODE"] = "sandbox"
+    os.environ["TABULAS_CODE_ENV"] = "dev"
+    os.environ["TABULAS_DEV_SANDBOX"] = "1"
+    os.environ["TABULAS_APP_DIR"] = str(_SCRIPT_DIR)
+elif "--sandbox" in sys.argv[1:]:
+    os.environ["APP_MODE"] = "sandbox"
+
+for _sp in (HUB_DIR, _SCRIPT_DIR):
     if _sp.exists() and str(_sp) not in sys.path:
         sys.path.insert(0, str(_sp))
 if str(_SCRIPT_DIR) not in sys.path or sys.path[0] != str(_SCRIPT_DIR):
@@ -337,6 +525,24 @@ def _current_app_mode_safe() -> str:
 
 def _sandbox_active_safe() -> bool:
     return _current_app_mode_safe() == "sandbox"
+
+
+def _current_code_env_safe() -> str:
+    try:
+        import Core.config as _cfg_m
+
+        return str(_cfg_m.get_code_env()) if hasattr(_cfg_m, "get_code_env") else "prod"
+    except Exception:
+        return "prod"
+
+
+def _dev_sandbox_overlay_safe() -> bool:
+    try:
+        import Core.config as _cfg_m
+
+        return bool(_cfg_m.is_dev_sandbox_overlay()) if hasattr(_cfg_m, "is_dev_sandbox_overlay") else False
+    except Exception:
+        return False
 
 
 def _get_log_viewer_roots() -> list[Path]:
@@ -678,7 +884,47 @@ _STATUS_RESPONSE_CACHE_LOCK = threading.Lock()
 _STATUS_RESPONSE_CACHE: dict[str, object] = {"rev": "", "data": None}
 
 
+_QUARANTINED_MF_CACHE_LOCK = threading.RLock()
+_QUARANTINED_MF_CACHE: dict[str, Any] = {"sig": None, "etag": "", "data": None}
+
+
+def _invalidate_quarantined_multifeeds_cache() -> None:
+    with _QUARANTINED_MF_CACHE_LOCK:
+        _QUARANTINED_MF_CACHE["sig"] = None
+        _QUARANTINED_MF_CACHE["etag"] = ""
+        _QUARANTINED_MF_CACHE["data"] = None
+
+
+def _compute_quarantined_mf_sig() -> tuple:
+    b_dir = Path(BATCHES_DIR)
+    q_db = Path(CACHE_SYSTEM_DIR) / "scan_queue.sqlite3"
+    q_db_sig = _stat_sig_parts(q_db)
+    dir_sigs: list[str] = []
+    for sub in (b_dir, b_dir / "_Quarantine_Multifeeds", b_dir / "Quarantined_Multifeeds", b_dir.parent / "_Quarantine_Multifeeds", b_dir.parent / "Quarantined_Multifeeds"):
+        dir_sigs.append(_stat_sig_parts(sub))
+    return (str(b_dir), q_db_sig, tuple(dir_sigs), _get_revision_counter("batches"))
+
+
+def _get_quarantined_multifeeds_cached() -> tuple[dict, str]:
+    sig = _compute_quarantined_mf_sig()
+    with _QUARANTINED_MF_CACHE_LOCK:
+        if _QUARANTINED_MF_CACHE.get("sig") == sig and _QUARANTINED_MF_CACHE.get("data") is not None:
+            return _QUARANTINED_MF_CACHE["data"], str(_QUARANTINED_MF_CACHE["etag"])
+    from Core.global_scan_queue import list_quarantined_multifeeds
+
+    res_mf = list_quarantined_multifeeds(batches_dir=BATCHES_DIR)
+    sig_after = _compute_quarantined_mf_sig()
+    etag = f'"qmf-{hashlib.sha1(repr(sig_after).encode("utf-8")).hexdigest()[:16]}"'
+    with _QUARANTINED_MF_CACHE_LOCK:
+        _QUARANTINED_MF_CACHE["sig"] = sig_after
+        _QUARANTINED_MF_CACHE["etag"] = etag
+        _QUARANTINED_MF_CACHE["data"] = res_mf
+    return res_mf, etag
+
+
 def _bump_revision(key: str) -> int:
+    if key == "batches":
+        _invalidate_quarantined_multifeeds_cache()
     with _REVISION_LOCK:
         val = int(_REVISION_COUNTERS.get(key, 0)) + 1
         _REVISION_COUNTERS[key] = val
@@ -1561,17 +1807,50 @@ def _get_cached_inventory_records() -> list[dict]:
         )
 
 
-def _load_market_comps_index_safe() -> dict[str, dict]:
-    """Safely loads Market_Comps.csv indexed by Comp_Key without raising on missing/empty cache."""
+_INV_DF_MEM_CACHE: dict[str, Any] = {"path": "", "mtime": -1.0, "df": None}
+_COMPLETION_RESP_CACHE: dict[tuple, dict] = {}
+_PURCHASE_PLANNER_CACHE: dict[tuple, dict] = {}
+
+
+def _get_cached_inventory_df_and_mtime():
+    """mtime-validated in-memory cache for `load_inventory_df()` (avoids repeated CSV reads)."""
+    import pandas as pd
+    from Core.database import EFFECTIVE_INVENTORY_COLUMNS, load_inventory_df
+
+    inv_p = Path(INVENTORY_FILE)
     try:
-        from Core.market_engine import load_market_comps_cache
-        comps_df = load_market_comps_cache()
-        if comps_df is not None and not comps_df.empty:
-            return {
-                str(r["Comp_Key"]).strip(): r.to_dict()
-                for _, r in comps_df.iterrows()
-                if str(r.get("Comp_Key") or "").strip()
-            }
+        mt = float(inv_p.stat().st_mtime_ns) if inv_p.exists() else -1.0
+    except OSError:
+        mt = -1.0
+    key_p = str(inv_p)
+    with _MEM_CACHE_LOCK:
+        if (
+            _INV_DF_MEM_CACHE.get("df") is not None
+            and _INV_DF_MEM_CACHE.get("path") == key_p
+            and _INV_DF_MEM_CACHE.get("mtime") == mt
+        ):
+            return _INV_DF_MEM_CACHE["df"], int(mt)
+    df = load_inventory_df() if inv_p.exists() else pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+    try:
+        mt_after = float(inv_p.stat().st_mtime_ns) if inv_p.exists() else -1.0
+    except OSError:
+        mt_after = mt
+    with _MEM_CACHE_LOCK:
+        _INV_DF_MEM_CACHE["path"] = key_p
+        _INV_DF_MEM_CACHE["mtime"] = mt_after
+        _INV_DF_MEM_CACHE["df"] = df
+        _COMPLETION_RESP_CACHE.clear()
+        _PURCHASE_PLANNER_CACHE.clear()
+    return df, int(mt_after)
+
+
+def _load_market_comps_index_safe() -> dict[str, dict]:
+    """Safely loads Market_Comps.csv indexed by Comp_Key using mtime-cached index."""
+    try:
+        from Core.market_engine import load_market_comps_by_key_cached
+
+        _, by_key = load_market_comps_by_key_cached()
+        return by_key
     except Exception:
         pass
     return {}
@@ -1940,6 +2219,34 @@ def _get_cached_directory_records() -> list[dict]:
         return []
 
 
+_CACHE_PREWARM_LOCK = threading.RLock()
+_CACHE_PREWARM_STATE: dict[str, Any] = {
+    "status": "idle",
+    "percent": 0,
+    "elapsed_s": 0.0,
+    "summary": "",
+    "steps": {
+        "inventory": {"status": "pending", "count": 0},
+        "directory": {"status": "pending", "count": 0},
+        "checklist": {"status": "pending", "count": 0},
+    },
+}
+
+
+def _get_cache_prewarm_status() -> dict[str, Any]:
+    with _CACHE_PREWARM_LOCK:
+        return {
+            "ok": True,
+            "status": str(_CACHE_PREWARM_STATE.get("status") or "idle"),
+            "percent": int(_CACHE_PREWARM_STATE.get("percent") or 0),
+            "elapsed_s": float(_CACHE_PREWARM_STATE.get("elapsed_s") or 0.0),
+            "summary": str(_CACHE_PREWARM_STATE.get("summary") or ""),
+            "steps": {
+                k: dict(v) for k, v in (_CACHE_PREWARM_STATE.get("steps") or {}).items()
+            },
+        }
+
+
 def _start_background_cache_prewarm():
     """
     Pre-warms Master_Checklist.csv, TCDB_Set_Directory.csv, Inventory.csv, and Rate Learner
@@ -1947,6 +2254,17 @@ def _start_background_cache_prewarm():
     desktop window opens immediately while first-click UI queries become instantaneous.
     """
     import threading
+
+    with _CACHE_PREWARM_LOCK:
+        _CACHE_PREWARM_STATE["status"] = "warming"
+        _CACHE_PREWARM_STATE["percent"] = 10
+        _CACHE_PREWARM_STATE["elapsed_s"] = 0.0
+        _CACHE_PREWARM_STATE["summary"] = "Pre-warming Inventory, Set Directory & Master Checklist..."
+        _CACHE_PREWARM_STATE["steps"] = {
+            "inventory": {"status": "running", "count": 0},
+            "directory": {"status": "pending", "count": 0},
+            "checklist": {"status": "pending", "count": 0},
+        }
 
     def _prewarm_worker():
         t0 = time.time()
@@ -1969,28 +2287,48 @@ def _start_background_cache_prewarm():
         try:
             inv_rows = _get_cached_inventory_records()
             parts.append(f"Inventory ({len(inv_rows):,} SKUs)")
+            with _CACHE_PREWARM_LOCK:
+                _CACHE_PREWARM_STATE["percent"] = 35
+                _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "ready", "count": len(inv_rows)}
+                _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "running", "count": 0}
             if bg_rid:
                 update_background_task(bg_rid, current=1, total=3, percent=35, detail=f"Loaded Inventory ({len(inv_rows):,} SKUs)")
         except Exception:
-            pass
+            with _CACHE_PREWARM_LOCK:
+                _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "error", "count": 0}
         try:
             dir_rows = _get_cached_directory_records()
             parts.append(f"Set Directory ({len(dir_rows):,} sets)")
+            with _CACHE_PREWARM_LOCK:
+                _CACHE_PREWARM_STATE["percent"] = 65
+                _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "ready", "count": len(dir_rows)}
+                _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "running", "count": 0}
             if bg_rid:
                 update_background_task(bg_rid, current=2, total=3, percent=65, detail=f"Loaded Set Directory ({len(dir_rows):,} sets)")
         except Exception:
-            pass
+            with _CACHE_PREWARM_LOCK:
+                _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "error", "count": 0}
         try:
             chk_df = _get_cached_checklist_df("")
             parts.append(f"Master Checklist ({len(chk_df):,} rows)")
+            with _CACHE_PREWARM_LOCK:
+                _CACHE_PREWARM_STATE["percent"] = 95
+                _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "ready", "count": len(chk_df)}
         except Exception:
-            pass
+            with _CACHE_PREWARM_LOCK:
+                _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "error", "count": 0}
         try:
             from Core.rate_learner import get_rate_learner
             get_rate_learner().get_dashboard_summary()
         except Exception:
             pass
-        summary = f"Pre-warmed RAM caches in {time.time() - t0:.2f}s: " + ", ".join(parts)
+        elapsed = round(time.time() - t0, 2)
+        summary = f"Pre-warmed RAM caches in {elapsed:.2f}s: " + ", ".join(parts)
+        with _CACHE_PREWARM_LOCK:
+            _CACHE_PREWARM_STATE["status"] = "ready"
+            _CACHE_PREWARM_STATE["percent"] = 100
+            _CACHE_PREWARM_STATE["elapsed_s"] = elapsed
+            _CACHE_PREWARM_STATE["summary"] = summary
         if bg_rid:
             try:
                 finish_background_task(bg_rid, status="COMPLETED", detail=summary)
@@ -4163,6 +4501,7 @@ def _load_tracked_sets_list() -> list[dict]:
             "SID": canonical_tcdb_sid(sid=m.get("sid"), url=u),
             "Folder_Name": fn,
             "Display_Name": disp_name,
+            "Checklist_Set_Name": chk_title,
             "Sport": m.get("sport", "Baseball"),
             "Year": m.get("year", ""),
             "Manufacturer": normalize_brand_name(chk_title or disp_name, url=u, existing_mfg=m.get("manufacturer", "")),
@@ -5218,7 +5557,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "modules": inspect_all_module_versions(pending_updates_map=pending_mod_map),
                 "resumeState": load_resume_state(),
                 "app_mode": _current_app_mode_safe(),
+                "data_mode": _current_app_mode_safe(),
+                "code_env": _current_code_env_safe(),
+                "dev_sandbox_overlay": _dev_sandbox_overlay_safe(),
                 "sandbox_active": _sandbox_active_safe(),
+                "cache_prewarm": _get_cache_prewarm_status(),
                 "updater": {
                     "status": upd_check.get("status"),
                     "current_version": APP_VERSION,
@@ -5901,11 +6244,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "success": True, **(st_proto if isinstance(st_proto, dict) else {})}, no_cache=True)
             return
 
-        if route == "/api/multifeeds/quarantined":
-            from Core.global_scan_queue import list_quarantined_multifeeds
+        if route == "/api/system/prewarm-status":
+            self._send_json(_get_cache_prewarm_status(), no_cache=True)
+            return
 
-            res_mf = list_quarantined_multifeeds(batches_dir=BATCHES_DIR)
-            self._send_json(res_mf, no_cache=True)
+        if route == "/api/multifeeds/quarantined":
+            res_mf, etag = _get_quarantined_multifeeds_cached()
+            req_hdrs = getattr(self, "headers", None)
+            if_none = str(req_hdrs.get("If-None-Match") or "").strip() if req_hdrs is not None else ""
+            if if_none and if_none == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+            self._send_json(res_mf, etag=etag)
             return
 
         if route in ("/api/multifeeds/image", "/api/multifeeds/quarantined-image"):
@@ -6067,110 +6420,129 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/completion":
             import pandas as pd
-            from Core.database import load_inventory_df, normalize_set_name
-            from Core.market_engine import SET_COMPLETION_MODES, compute_set_completion_metrics
+            from Core.database import normalize_set_name
+            from Core.market_engine import compute_all_set_completion_modes
 
             set_name = normalize_set_name((query.get("set") or [""])[0])
             mode_idx = max(0, min(4, int((query.get("modeIdx") or ["0"])[0] or 0)))
             excl_sn = (query.get("excludeSN") or ["false"])[0].lower() == "true"
 
-            chk_df = _get_cached_checklist_df(set_name) if set_name else pd.DataFrame()
+            chk_df, chk_mt = _get_cached_checklist_df_and_mtime(set_name) if set_name else (pd.DataFrame(), -1)
             if chk_df is None or chk_df.empty or not set_name:
                 self._send_json({"modes": [], "owned": [], "missing": [], "bySubset": [], "byPlayer": []})
                 return
 
-            inv_df = load_inventory_df()
+            inv_df, inv_mt = _get_cached_inventory_df_and_mtime()
+            resp_key = (set_name, mode_idx, excl_sn, int(chk_mt), int(inv_mt))
+            with _MEM_CACHE_LOCK:
+                cached_comp = _COMPLETION_RESP_CACHE.get(resp_key)
+            if cached_comp is not None:
+                self._send_json(cached_comp)
+                return
 
-            modes_summary = []
-            active_res = None
-            for idx_m, m_lbl in enumerate(SET_COMPLETION_MODES):
-                res_m = compute_set_completion_metrics(
-                    chk_df,
-                    inv_df,
-                    set_name=set_name,
-                    completion_mode=m_lbl,
-                    exclude_limited_print_runs=excl_sn,
-                )
-                modes_summary.append({
-                    "modeIdx": idx_m,
-                    "label": m_lbl,
-                    "owned_count": res_m["owned_count"],
-                    "total_count": res_m["total_count"],
-                    "missing_count": res_m.get("missing_count", 0),
-                    "completion_pct": res_m["completion_pct"],
-                })
-                if idx_m == mode_idx:
-                    active_res = res_m
-
-            owned_df = active_res["owned_df"] if active_res else pd.DataFrame()
-            missing_df = active_res["missing_df"] if active_res else pd.DataFrame()
+            res_all = compute_all_set_completion_modes(
+                chk_df,
+                inv_df,
+                set_name=set_name,
+                exclude_limited_print_runs=excl_sn,
+                active_mode_idx=mode_idx,
+            )
+            modes_summary = res_all["modes"]
+            owned_df = res_all["owned_df"]
+            missing_df = res_all["missing_df"]
             combined_df = pd.concat([owned_df, missing_df], ignore_index=True) if (not owned_df.empty or not missing_df.empty) else pd.DataFrame()
 
             by_subset = []
             by_player = []
             if not combined_df.empty:
-                for sub_k, grp in combined_df.groupby("Subset"):
-                    tot_s = len(grp)
-                    own_s = int((grp["Owned"] == True).sum())
+                sub_agg = (
+                    combined_df.assign(_own=combined_df["Owned"].astype(bool).astype(int))
+                    .groupby("Subset", sort=False)["_own"]
+                    .agg(Owned="sum", Total="count")
+                    .reset_index()
+                )
+                for sub_k, own_s, tot_s in zip(sub_agg["Subset"], sub_agg["Owned"], sub_agg["Total"]):
+                    own_i, tot_i = int(own_s), int(tot_s)
                     by_subset.append({
                         "Subset": str(sub_k),
-                        "Owned": own_s,
-                        "Total": tot_s,
-                        "Missing": tot_s - own_s,
-                        "Pct": round((own_s / float(tot_s)) * 100.0, 1) if tot_s else 0.0,
+                        "Owned": own_i,
+                        "Total": tot_i,
+                        "Missing": tot_i - own_i,
+                        "Pct": round((own_i / float(tot_i)) * 100.0, 1) if tot_i else 0.0,
                     })
                 by_subset.sort(key=lambda x: (-x["Owned"], -x["Total"], x["Subset"]))
 
-                for plr_k, grp in combined_df.groupby("Player"):
-                    tot_p = len(grp)
-                    own_p = int((grp["Owned"] == True).sum())
+                plr_agg = (
+                    combined_df.assign(_own=combined_df["Owned"].astype(bool).astype(int))
+                    .groupby("Player", sort=False)["_own"]
+                    .agg(Owned="sum", Total="count")
+                    .reset_index()
+                )
+                for plr_k, own_p, tot_p in zip(plr_agg["Player"], plr_agg["Owned"], plr_agg["Total"]):
+                    own_i, tot_i = int(own_p), int(tot_p)
                     by_player.append({
                         "Player": str(plr_k),
-                        "Owned": own_p,
-                        "Total": tot_p,
-                        "Missing": tot_p - own_p,
-                        "Pct": round((own_p / float(tot_p)) * 100.0, 1) if tot_p else 0.0,
+                        "Owned": own_i,
+                        "Total": tot_i,
+                        "Missing": tot_i - own_i,
+                        "Pct": round((own_i / float(tot_i)) * 100.0, 1) if tot_i else 0.0,
                     })
                 by_player.sort(key=lambda x: (-x["Owned"], -x["Total"], x["Player"]))
 
-            self._send_json({
+            resp_payload = {
                 "modes": modes_summary,
                 "owned": owned_df.head(2000).to_dict(orient="records") if not owned_df.empty else [],
                 "missing": missing_df.head(2000).to_dict(orient="records") if not missing_df.empty else [],
                 "bySubset": by_subset[:250],
                 "byPlayer": by_player[:250],
-            })
+            }
+            with _MEM_CACHE_LOCK:
+                if len(_COMPLETION_RESP_CACHE) >= 32:
+                    _COMPLETION_RESP_CACHE.clear()
+                _COMPLETION_RESP_CACHE[resp_key] = resp_payload
+            self._send_json(resp_payload)
             return
 
         if route == "/api/purchase-planner":
             from urllib.parse import quote
             import pandas as pd
             from Core.config import canonical_subset_key, format_print_run, norm
-            from Core.database import load_inventory_df
+            from Core.database import normalize_set_name
             from Core.market_engine import (
+                _filter_set_rows_df,
                 _safe_float,
                 build_comp_key,
                 generate_cards_to_buy_list,
-                load_market_comps_cache,
+                load_market_comps_by_key_cached,
             )
 
-            set_name = (query.get("set") or [""])[0].strip()
+            set_name = normalize_set_name((query.get("set") or [""])[0])
             subset_f = (query.get("subset") or ["All Subsets"])[0].strip()
             player_f = (query.get("player") or [""])[0].strip()
             max_budget = float((query.get("maxBudget") or ["0"])[0] or 0)
             excl_sn = (query.get("excludeSN") or ["false"])[0].lower() == "true"
 
-            set_slice = _get_cached_checklist_df(set_name) if set_name else pd.DataFrame()
+            set_slice, chk_mt = _get_cached_checklist_df_and_mtime(set_name) if set_name else (pd.DataFrame(), -1)
             if set_slice is None or set_slice.empty or not set_name:
                 self._send_json({"rows": [], "summary": {"owned_count": 0, "total_count": 0, "missing_count": 0, "estimated_total_cost": 0.0}, "subsets": [], "players": []})
                 return
 
-            inv_df = load_inventory_df()
+            inv_df, inv_mt = _get_cached_inventory_df_and_mtime()
+            try:
+                comps_mt = int(MARKET_COMPS_CACHE_FILE.stat().st_mtime_ns) if MARKET_COMPS_CACHE_FILE.exists() else -1
+            except OSError:
+                comps_mt = -1
+            pp_key = (set_name, subset_f, player_f, max_budget, excl_sn, int(chk_mt), int(inv_mt), comps_mt)
+            with _MEM_CACHE_LOCK:
+                cached_pp = _PURCHASE_PLANNER_CACHE.get(pp_key)
+            if cached_pp is not None:
+                self._send_json(cached_pp)
+                return
+
             subsets_list = sorted(set_slice["Subset"].dropna().unique().tolist())
             players_list = sorted(set_slice["Player"].dropna().unique().tolist())[:500]
 
             if player_f:
-                # Filter across ALL matching cards for the player (or #CardNumber) AND optional Subset
                 work = set_slice.copy()
                 if subset_f and subset_f != "All Subsets":
                     work = work[work["Subset"].astype(str).str.lower() == subset_f.lower()]
@@ -6187,13 +6559,25 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     pr_nums = pd.to_numeric(work["Print Run"].map(format_print_run), errors="coerce")
                     work = work[pr_nums.isna()]
 
-                inv_slice = inv_df[(inv_df["Set"] == set_name) & (inv_df["Status"] != "Sold")] if not inv_df.empty else pd.DataFrame()
+                inv_slice = _filter_set_rows_df(inv_df, set_name) if not inv_df.empty else pd.DataFrame()
+                if not inv_slice.empty and "Status" in inv_slice.columns:
+                    inv_slice = inv_slice[inv_slice["Status"] != "Sold"]
+                canon_memo: dict[str, str] = {}
+
+                def _canon_sub(s_v: str) -> str:
+                    k = str(s_v)
+                    h = canon_memo.get(k)
+                    if h is None:
+                        h = canonical_subset_key(k, set_name)
+                        canon_memo[k] = h
+                    return h
+
                 owned_pairs = {
-                    (norm(str(cn).lstrip("#")), canonical_subset_key(str(s), set_name))
+                    (norm(str(cn).lstrip("#")), _canon_sub(str(s)))
                     for cn, s in zip(inv_slice.get("Card Number", []), inv_slice.get("Subset", []))
                 }
                 work["Owned"] = [
-                    (norm(str(cn).lstrip("#")), canonical_subset_key(str(s), set_name)) in owned_pairs
+                    (norm(str(cn).lstrip("#")), _canon_sub(str(s))) in owned_pairs
                     for cn, s in zip(work["Card Number"], work["Subset"])
                 ]
                 owned_cnt = int((work["Owned"] == True).sum())
@@ -6204,17 +6588,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     buy_df = pd.DataFrame()
                     summary = {"owned_count": owned_cnt, "total_count": tot_cnt, "missing_count": 0, "estimated_total_cost": 0.0}
                 else:
-                    comps_df = load_market_comps_cache()
-                    comps_by_key = {str(r["Comp_Key"]): r.to_dict() for _, r in comps_df.iterrows() if r.get("Comp_Key")}
-                    est_prices, buy_links = [], []
-                    for _, r in miss.iterrows():
-                        ck = build_comp_key(r["Set"], r["Subset"], r["Card Number"], r["Player"])
+                    _, comps_by_key = load_market_comps_by_key_cached()
+                    est_prices = []
+                    prs_col = miss["Print Run"].tolist() if "Print Run" in miss.columns else [""] * len(miss)
+                    for s_v, sub_v, cn_v, pl_v, pr_v in zip(
+                        miss["Set"].tolist(),
+                        miss["Subset"].tolist(),
+                        miss["Card Number"].tolist(),
+                        miss["Player"].tolist(),
+                        prs_col,
+                    ):
+                        ck = build_comp_key(s_v, sub_v, cn_v, pl_v)
                         cc = comps_by_key.get(ck)
                         if cc and _safe_float(cc.get("Ungraded"), 0.0) > 0:
                             p_val = _safe_float(cc["Ungraded"], 1.50)
                         else:
-                            pr_s = format_print_run(r.get("Print Run", ""))
-                            sub_u = str(r.get("Subset", "Base")).upper()
+                            pr_s = format_print_run(pr_v)
+                            sub_u = str(sub_v or "Base").upper()
                             if pr_s == "1":
                                 p_val = 150.00
                             elif pr_s.isdigit() and int(pr_s) <= 10:
@@ -6228,19 +6618,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             else:
                                 p_val = 3.00
                         est_prices.append(round(p_val, 2))
-                        q_ebay = quote(f"{r['Set']} #{r['Card Number']} {r['Player']} {r['Subset'] if r['Subset'] != 'Base' else ''}".strip())
-                        buy_links.append(f"https://www.ebay.com/sch/i.html?_nkw={q_ebay}&_sop=15")
                     miss["Est_Cost_USD"] = est_prices
-                    miss["eBay_Buy_Link"] = buy_links
                     if max_budget > 0:
                         miss = miss[miss["Est_Cost_USD"] <= float(max_budget)].copy()
-                    buy_df = miss.sort_values(by=["Est_Cost_USD", "Card Number"], ascending=[True, True]).reset_index(drop=True)
+                    miss = miss.sort_values(by=["Est_Cost_USD", "Card Number"], ascending=[True, True]).reset_index(drop=True)
                     summary = {
                         "owned_count": owned_cnt,
                         "total_count": tot_cnt,
-                        "missing_count": len(buy_df),
-                        "estimated_total_cost": round(float(buy_df["Est_Cost_USD"].sum()), 2),
+                        "missing_count": len(miss),
+                        "estimated_total_cost": round(float(miss["Est_Cost_USD"].sum()), 2),
                     }
+                    buy_df = miss.head(400).copy()
+                    buy_df["eBay_Buy_Link"] = [
+                        f"https://www.ebay.com/sch/i.html?_nkw={quote(f'{s_v} #{cn_v} {pl_v} {sub_v if sub_v != chr(66)+chr(97)+chr(115)+chr(101) else chr(39)*0}'.strip())}&_sop=15"
+                        for s_v, sub_v, cn_v, pl_v in zip(
+                            buy_df["Set"].tolist(),
+                            buy_df["Subset"].tolist(),
+                            buy_df["Card Number"].tolist(),
+                            buy_df["Player"].tolist(),
+                        )
+                    ]
             else:
                 target_type = "Specific Subset / Insert" if (subset_f and subset_f != "All Subsets") else "Set Completion"
                 buy_df, summary = generate_cards_to_buy_list(
@@ -6252,14 +6649,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     rainbow_card_number="",
                     exclude_limited_print_runs=excl_sn,
                     max_budget_per_card=max_budget,
+                    max_rows=400,
                 )
 
-            self._send_json({
+            pp_payload = {
                 "rows": buy_df.head(400).to_dict(orient="records") if not buy_df.empty else [],
                 "summary": summary,
                 "subsets": subsets_list,
                 "players": players_list,
-            })
+            }
+            with _MEM_CACHE_LOCK:
+                if len(_PURCHASE_PLANNER_CACHE) >= 32:
+                    _PURCHASE_PLANNER_CACHE.clear()
+                _PURCHASE_PLANNER_CACHE[pp_key] = pp_payload
+            self._send_json(pp_payload)
             return
 
         if route == "/api/sales/strategy-recommendations":
@@ -6803,6 +7206,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     payload = {}
         else:
             payload = {}
+
+        if route == "/api/sandbox/switch-dev":
+            pl = payload if isinstance(payload, dict) else {}
+            code_sw, body_sw = request_environment_handoff(
+                target_env=str(pl.get("target") or pl.get("target_env") or ""),
+                confirm=bool(pl.get("confirm", False)),
+                port=int(pl["port"]) if pl.get("port") else None,
+            )
+            self._send_json(body_sw, status=code_sw, no_cache=True)
+            return
 
         if route.startswith("/api/health/fix/") or route in ("/api/sandbox/toggle", "/api/market/active-supply/refresh"):
             # v0.29.0-beta.9 ops routes (C2 / C3 / C7) dispatched via Core.health_checks
@@ -12975,10 +13388,18 @@ def _bind_http_server_with_retry(
             backoff = min(float(max_backoff), backoff * 1.5)
 
 
-def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool = False, open_window: bool = True):
+def launch_zero_node_python_react_server(
+    port: int = 5000,
+    force_browser: bool = False,
+    open_window: bool = True,
+    wait_port_release: float = 0.0,
+):
     global _ACTIVE_HTTP_SERVER, _ACTIVE_SERVER_PORT, _ACTIVE_FORCE_BROWSER, _ACTIVE_OPEN_WINDOW, _ACTIVE_WEBVIEW_WINDOW
     url = f"http://localhost:{port}"
-    server = _bind_http_server_with_retry("127.0.0.1", port, _TabulasPythonApiAndReactHandler)
+    eff_wait = max(8.0, float(wait_port_release or os.environ.get("TABULAS_WAIT_PORT_RELEASE") or 0.0))
+    if float(wait_port_release or 0.0) > 0:
+        wait_for_port_available("127.0.0.1", port, timeout_s=float(wait_port_release))
+    server = _bind_http_server_with_retry("127.0.0.1", port, _TabulasPythonApiAndReactHandler, timeout_seconds=eff_wait)
     _ACTIVE_HTTP_SERVER = server
     _ACTIVE_SERVER_PORT = int(port)
     _ACTIVE_FORCE_BROWSER = bool(force_browser)
@@ -13149,6 +13570,9 @@ def main():
         help="Port to bind the local server (default: TABULAS_PORT env or 5000)",
     )
     parser.add_argument("--no-open", action="store_true", help="Start server without launching a new browser/desktop window")
+    parser.add_argument("--dev-sandbox", action="store_true", help="Run App_Sandbox in Hybrid Dev/Sandbox mode (read-only Prod reference assets, Sandbox_Data writes)")
+    parser.add_argument("--sandbox", action="store_true", help="Run with isolated Sandbox_Data writes")
+    parser.add_argument("--wait-port-release", type=float, default=0.0, help="Seconds to wait for port release during environment handoff")
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
 
@@ -13166,6 +13590,7 @@ def main():
         port=args.port,
         force_browser=bool(args.browser),
         open_window=not bool(args.no_open),
+        wait_port_release=float(args.wait_port_release or 0.0),
     )
 
 

@@ -332,7 +332,10 @@ def atomic_write_text(path: Path | str, text: str, encoding: str = "utf-8") -> P
 
 def atomic_write_json(path: Path | str, data: Any, *, indent: int = 2) -> Path:
     """Atomic JSON write so pollers never observe a torn/0-byte state file."""
-    return atomic_write_text(path, json.dumps(data, indent=indent, ensure_ascii=False, default=str))
+    from Core.config import assert_sandbox_write_allowed
+
+    safe_p = assert_sandbox_write_allowed(path)
+    return atomic_write_text(safe_p, json.dumps(data, indent=indent, ensure_ascii=False, default=str))
 
 
 _STATUS_MAP = {

@@ -799,6 +799,11 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         hub._DIR_MEM_CACHE["mtime"] = -1.0
         hub._CHK_MASTER_CACHE["mtime"] = -1.0
         hub._CHK_SET_CACHE.clear()
+        hub._INV_DF_MEM_CACHE["mtime"] = -1.0
+        hub._INV_DF_MEM_CACHE["df"] = None
+        hub._COMPLETION_RESP_CACHE.clear()
+        hub._PURCHASE_PLANNER_CACHE.clear()
+        hub._invalidate_quarantined_multifeeds_cache()
 
     server = hub._QuietThreadingHTTPServer(("127.0.0.1", 0), _TestableHubHandler)
     port = server.server_address[1]
@@ -1282,6 +1287,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/health/full",
         "/api/jobs/live",
         "/api/sandbox/status",
+        "/api/system/prewarm-status",
         "/api/market/active-supply?sku=1000001",
         "/api/notifications",
         "/api/sold-cards",
@@ -1532,6 +1538,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     st_hr, b_hr = hit("POST", "/api/system/hard-refresh", {"path": "/"})
     assert st_hr == 200 and b_hr.get("success") is True and b_hr.get("mode") in ("pywebview", "client_reload")
     hit("POST", "/api/sandbox/toggle", {"enabled": False, "confirm": True})
+    st_sw, b_sw = hit("POST", "/api/sandbox/switch-dev", {"target": "invalid"})
+    assert st_sw == 400 and b_sw.get("ok") is False
     hit("POST", "/api/health/fix/stale_temp", {})
     st_sf, b_sf = hit("POST", "/api/health/fix/stale_temp_files", {})
     assert st_sf == 200 and b_sf.get("ok") is True
