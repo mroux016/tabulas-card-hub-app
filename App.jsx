@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.11";
+const APP_VERSION = "0.29.0-beta.12";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -237,7 +237,7 @@ const DEFAULT_BATCH_COL_WIDTHS = Object.freeze({
   print_run: 72,
   grade: 120,
   notes: 150,
-  del: 52,
+  actions: 148,
 });
 
 const BATCH_REVIEW_AUTOFIT_SPECS = Object.freeze([
@@ -255,7 +255,7 @@ const BATCH_REVIEW_AUTOFIT_SPECS = Object.freeze([
   { key: 'print_run', width: 68, minWidth: 58, maxWidth: 84 },
   { key: 'grade', width: 112, minWidth: 96, maxWidth: 140 },
   { key: 'notes', flex: 1.1, minWidth: 95, maxWidth: 200 },
-  { key: 'del', width: 52, minWidth: 44, maxWidth: 64 },
+  { key: 'actions', width: 148, minWidth: 120, maxWidth: 220 },
 ]);
 
 const INV_STACK_AUTOFIT_SPECS = Object.freeze([
@@ -270,7 +270,7 @@ const INV_STACK_AUTOFIT_SPECS = Object.freeze([
   { key: 'grade', width: 128, minWidth: 114, maxWidth: 155 },
   { key: 'status', width: 152, minWidth: 136, maxWidth: 195 },
   { key: 'pricing', width: 236, minWidth: 218, maxWidth: 290 },
-  { key: 'actions', width: 100, minWidth: 92, maxWidth: 120 },
+  { key: 'actions', width: 172, minWidth: 152, maxWidth: 215 },
 ]);
 
 const INV_FLAT_AUTOFIT_SPECS = Object.freeze([
@@ -290,8 +290,9 @@ const INV_FLAT_AUTOFIT_SPECS = Object.freeze([
   { key: 'grade', width: 105, minWidth: 90, maxWidth: 125 },
   { key: 'raw', width: 74, minWidth: 64, maxWidth: 88 },
   { key: 'min', width: 74, minWidth: 64, maxWidth: 88 },
-  { key: 'sale', width: 82, minWidth: 72, maxWidth: 98 },
-  { key: 'action', width: 102, minWidth: 88, maxWidth: 124 },
+  { key: 'sale', width: 112, minWidth: 96, maxWidth: 132 },
+  { key: 'mailing', width: 86, minWidth: 74, maxWidth: 112 },
+  { key: 'action', width: 132, minWidth: 110, maxWidth: 175 },
   { key: 'print_label', width: 82, minWidth: 72, maxWidth: 102 },
 ]);
 
@@ -2076,8 +2077,23 @@ const setChecklistCacheRef = { current: new Map() };
 const _sharedCardParallelsMapMemo = new Map();
 const _inFlightCardParallelsMap = new Map();
 const _failedCardParallelsMap = new Map();
+const _negativeTemplateLookupMemo = new Map();
 const _cardParallelsListeners = new Set();
 const CARD_PARALLELS_FAIL_COOLDOWN_MS = 15000;
+const TEMPLATE_LOOKUP_NEG_TTL_MS = 60000;
+const CARD_PARALLELS_MAX_CONCURRENT = 4;
+let _cardParallelsActiveCount = 0;
+const _cardParallelsQueue = [];
+
+function _drainCardParallelsQueue() {
+  while (_cardParallelsActiveCount < CARD_PARALLELS_MAX_CONCURRENT && _cardParallelsQueue.length > 0) {
+    const task = _cardParallelsQueue.shift();
+    if (typeof task === 'function') {
+      _cardParallelsActiveCount += 1;
+      task();
+    }
+  }
+}
 
 function _normParallelLookupKey(val) {
   return String(val || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -2124,56 +2140,64 @@ function prefetchCardParallelsMap(setName, cardNumber, opts = {}) {
     _failedCardParallelsMap.delete(ck);
   }
   const qs = new URLSearchParams({ set_name: cleanSet, card_number: cleanCn });
-  const req = fetch(`${NODE_API_BASE}/templates/card-parallels-map?${qs.toString()}`)
-    .then((r) => {
-      if (!r.ok) {
-        const err = new Error(`HTTP ${r.status}`);
-        err.status = r.status;
-        throw err;
-      }
-      return r.json();
-    })
-    .then((d) => {
-      if (!d || d.ok === false || d.success === false) {
-        throw new Error(d?.error || 'card-parallels-map failed');
-      }
-      _failedCardParallelsMap.delete(ck);
-      const mapObj = (d && (d.parallels || d.map)) || {};
-      const byPar = (d && d.by_parallel) || {};
-      const stored = { map: mapObj, byParallel: byPar, fetchedAt: Date.now() };
-      _sharedCardParallelsMapMemo.set(ck, stored);
-      if (typeof _sharedParallelPreviewMemo !== 'undefined' && _sharedParallelPreviewMemo instanceof Map) {
-        Object.entries(byPar).forEach(([subName, info]) => {
-          if (info && typeof info === 'object') {
-            _sharedParallelPreviewMemo.set(`${cleanSet}::${cleanCn}::${subName}`, {
-              ok: true,
-              found: Boolean(info.front_url || info.back_url),
-              exact_card_match: Boolean(info.exact_card_match),
-              match_type: info.match_type || '',
-              front_url: info.front_url || '',
-              back_url: info.back_url || '',
-              base_front_url: info.base_front_url || '',
-              base_back_url: info.base_back_url || '',
-              sample_label: info.sample_label || '',
+  const req = new Promise((resolve) => {
+    const runFetch = () => {
+      fetch(`${NODE_API_BASE}/templates/card-parallels-map?${qs.toString()}`)
+        .then((r) => {
+          if (!r.ok) {
+            const err = new Error(`HTTP ${r.status}`);
+            err.status = r.status;
+            throw err;
+          }
+          return r.json();
+        })
+        .then((d) => {
+          if (!d || d.ok === false || d.success === false) {
+            throw new Error(d?.error || 'card-parallels-map failed');
+          }
+          _failedCardParallelsMap.delete(ck);
+          const mapObj = (d && (d.parallels || d.map)) || {};
+          const byPar = (d && d.by_parallel) || {};
+          const stored = { map: mapObj, byParallel: byPar, fetchedAt: Date.now() };
+          _sharedCardParallelsMapMemo.set(ck, stored);
+          if (typeof _sharedParallelPreviewMemo !== 'undefined' && _sharedParallelPreviewMemo instanceof Map) {
+            Object.entries(byPar).forEach(([subName, info]) => {
+              if (info && typeof info === 'object') {
+                _sharedParallelPreviewMemo.set(`${cleanSet}::${cleanCn}::${subName}`, {
+                  ok: true,
+                  found: Boolean(info.front_url || info.back_url),
+                  exact_card_match: Boolean(info.exact_card_match),
+                  match_type: info.match_type || '',
+                  front_url: info.front_url || '',
+                  back_url: info.back_url || '',
+                  base_front_url: info.base_front_url || '',
+                  base_back_url: info.base_back_url || '',
+                  sample_label: info.sample_label || '',
+                });
+              }
             });
           }
+          resolve(stored);
+        })
+        .catch((err) => {
+          _failedCardParallelsMap.set(ck, {
+            failedAt: Date.now(),
+            status: Number(err?.status || 0),
+          });
+          resolve(null);
+        })
+        .finally(() => {
+          _inFlightCardParallelsMap.delete(ck);
+          _cardParallelsActiveCount = Math.max(0, _cardParallelsActiveCount - 1);
+          _drainCardParallelsQueue();
+          _cardParallelsListeners.forEach((fn) => {
+            try { fn(ck); } catch (_) {}
+          });
         });
-      }
-      _cardParallelsListeners.forEach((fn) => {
-        try { fn(ck); } catch (_) {}
-      });
-      return stored;
-    })
-    .catch((err) => {
-      _failedCardParallelsMap.set(ck, {
-        failedAt: Date.now(),
-        status: Number(err?.status || 0),
-      });
-      return null;
-    })
-    .finally(() => {
-      _inFlightCardParallelsMap.delete(ck);
-    });
+    };
+    _cardParallelsQueue.push(runFetch);
+    _drainCardParallelsQueue();
+  });
   _inFlightCardParallelsMap.set(ck, req);
   return req;
 }
@@ -2251,6 +2275,12 @@ function SideBySideCardComparison({
 
   // 0ms synchronous RAM lookup whenever `Validated Subset / Parallel` switches or `parallelsMap` completes!
   const mapLoadedForCard = Boolean(targetKey && _sharedCardParallelsMapMemo.has(targetKey));
+  const mapInFlightForCard = Boolean(targetKey && _inFlightCardParallelsMap.has(targetKey));
+  const mapFailedRecently = Boolean(
+    targetKey &&
+    _failedCardParallelsMap.has(targetKey) &&
+    (Date.now() - Number(_failedCardParallelsMap.get(targetKey)?.failedAt || 0)) < CARD_PARALLELS_FAIL_COOLDOWN_MS
+  );
   const memParallelHit = lookupCardParallelUrlsSync(setName, cardNumber, cleanCurSub);
   const hasMapAuthoritativeHit = Boolean(mapLoadedForCard && memParallelHit);
   const hasInitialPreResolved = Boolean(
@@ -2258,28 +2288,34 @@ function SideBySideCardComparison({
     isOnInitialIdentity &&
     (preResolvedTcdbFrontUrl || preResolvedTcdbBackUrl || preResolvedBaseFrontUrl || preResolvedBaseBackUrl)
   );
-  const skipLookupFetch = hasMapAuthoritativeHit || hasInitialPreResolved;
+  const negLookupKey = `${String(setName || '').trim().toLowerCase()}::${cleanCurSub.toLowerCase()}::${cleanCardNum.toLowerCase()}`;
+  const negLookupTs = _negativeTemplateLookupMemo.get(negLookupKey) || 0;
+  const hasRecentNegativeLookup = Boolean(negLookupTs && (Date.now() - negLookupTs) < TEMPLATE_LOOKUP_NEG_TTL_MS);
+  const waitForParallelsMap = Boolean(targetKey && !mapLoadedForCard && !mapFailedRecently);
+  const skipLookupFetch = hasMapAuthoritativeHit || hasInitialPreResolved || waitForParallelsMap || mapInFlightForCard || hasRecentNegativeLookup;
 
   useEffect(() => {
     if (!setName || setName === 'Unknown Set') return undefined;
     if (skipLookupFetch) {
-      setTmplRef((prev) => (
-        prev.is_synthetic_preview || prev.front_data_url || prev.front_rel || prev.back_rel
-          ? {
-              front_rel: '',
-              back_rel: '',
-              cid_tag: '',
-              front_data_url: '',
-              is_synthetic_preview: false,
-              synthetic_peer_count: 0,
-              exact_card_match: false,
-              match_type: '',
-              sample_label: '',
-              base_front_url: '',
-              base_back_url: '',
-            }
-          : prev
-      ));
+      if (hasMapAuthoritativeHit || hasInitialPreResolved) {
+        setTmplRef((prev) => (
+          prev.is_synthetic_preview || prev.front_data_url || prev.front_rel || prev.back_rel
+            ? {
+                front_rel: '',
+                back_rel: '',
+                cid_tag: '',
+                front_data_url: '',
+                is_synthetic_preview: false,
+                synthetic_peer_count: 0,
+                exact_card_match: false,
+                match_type: '',
+                sample_label: '',
+                base_front_url: '',
+                base_back_url: '',
+              }
+            : prev
+        ));
+      }
       return undefined;
     }
     let active = true;
@@ -2305,25 +2341,40 @@ function SideBySideCardComparison({
     if (tcdbCid && isOnInitialIdentity) params.set('tcdbCid', String(tcdbCid));
     fetch(`${NODE_API_BASE}/templates/lookup?${params.toString()}`, { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then((res) => active && res && setTmplRef({
-        front_rel: res.front_rel || '',
-        back_rel: res.back_rel || '',
-        cid_tag: res.cid_tag || '',
-        front_data_url: res.front_data_url || '',
-        is_synthetic_preview: Boolean(res.is_synthetic_preview),
-        synthetic_peer_count: Number(res.synthetic_peer_count || 0),
-        exact_card_match: Boolean(res.exact_card_match || res.match_kind === 'exact_card'),
-        match_type: res.match_type || (res.match_kind === 'exact_card' ? 'exact_cid' : (res.match_kind === 'subset_exemplar' ? 'parallel_sample' : '')),
-        sample_label: res.sample_label || '',
-        base_front_url: res.base_front_url || '',
-        base_back_url: res.base_back_url || '',
-      }))
+      .then((res) => {
+        if (!active) return;
+        if (!res) {
+          _negativeTemplateLookupMemo.set(negLookupKey, Date.now());
+          return;
+        }
+        const hasAnyUrl = Boolean(
+          res.front_rel || res.back_rel || res.front_data_url || res.base_front_url || res.base_back_url
+        );
+        if (!hasAnyUrl) {
+          _negativeTemplateLookupMemo.set(negLookupKey, Date.now());
+        } else {
+          _negativeTemplateLookupMemo.delete(negLookupKey);
+        }
+        setTmplRef({
+          front_rel: res.front_rel || '',
+          back_rel: res.back_rel || '',
+          cid_tag: res.cid_tag || '',
+          front_data_url: res.front_data_url || '',
+          is_synthetic_preview: Boolean(res.is_synthetic_preview),
+          synthetic_peer_count: Number(res.synthetic_peer_count || 0),
+          exact_card_match: Boolean(res.exact_card_match || res.match_kind === 'exact_card'),
+          match_type: res.match_type || (res.match_kind === 'exact_card' ? 'exact_cid' : (res.match_kind === 'subset_exemplar' ? 'parallel_sample' : '')),
+          sample_label: res.sample_label || '',
+          base_front_url: res.base_front_url || '',
+          base_back_url: res.base_back_url || '',
+        });
+      })
       .catch(() => {});
     return () => {
       active = false;
       controller.abort();
     };
-  }, [setName, cleanCurSub, cleanCardNum, tcdbCid, skipLookupFetch, isOnInitialIdentity]);
+  }, [setName, cleanCurSub, cleanCardNum, tcdbCid, skipLookupFetch, isOnInitialIdentity, hasMapAuthoritativeHit, hasInitialPreResolved, negLookupKey]);
 
   // Authoritative resolution state — NEVER stays stuck on stale row URLs once `parallelsMap` loads or identity changes!
   let effExact = false;
@@ -3606,8 +3657,8 @@ function BatchRowParallelCell({ card, onSelectParallel, onChangeParallelText }) 
       onChangeText={(txt) => {
         if (onChangeParallelText) onChangeParallelText(txt);
       }}
-      inputClassName="w-40 bg-transparent hover:bg-slate-950 border border-transparent focus:border-sky-700 rounded pl-1.5 pr-6 py-0.5 text-xs font-semibold text-white focus:outline-none"
-      wrapperClassName="flex items-center w-40"
+      inputClassName="w-full bg-transparent hover:bg-slate-950 border border-transparent focus:border-sky-700 rounded pl-1.5 pr-6 py-0.5 text-xs font-semibold text-white focus:outline-none"
+      wrapperClassName="flex items-center w-full min-w-0"
       minWidth={340}
     />
   );
@@ -3967,6 +4018,8 @@ function Step1BToolbar({
   executeRedetectParallels,
   executeRestackBatch,
   restackBusy,
+  executeStackSelectedCards,
+  stackSelectedBusy,
   below190Skus,
   triggerJob,
   preselectCardSize,
@@ -4001,7 +4054,7 @@ function Step1BToolbar({
   const [bulkEditBusy, setBulkEditBusy] = useState(false);
   const [bulkEditError, setBulkEditError] = useState('');
   const [bulkApplyToStack, setBulkApplyToStack] = useState(true);
-  const [bulkEnSubset, setBulkEnSubset] = useState(true);
+  const [bulkEnSubset, setBulkEnSubset] = useState(false);
   const [bulkSubsetVal, setBulkSubsetVal] = useState('Base');
   const [bulkEnSet, setBulkEnSet] = useState(false);
   const [bulkSetVal, setBulkSetVal] = useState('');
@@ -4239,12 +4292,43 @@ function Step1BToolbar({
           disabled={isCurrentLocked || bulkEditBusy}
           onClick={() => {
             setBulkEditError('');
+            setBulkEnSubset(false);
+            setBulkEnSet(false);
+            setBulkEnAttr(false);
+            setBulkEnPrintRun(false);
+            setBulkEnReview(false);
+            const selSet = new Set(batchSelectedSkus);
+            const commonSets = Array.from(
+              new Set(
+                [...(activeViewCards || []), ...(filteredBatchCards || [])]
+                  .filter((c) => c && selSet.has(c.SKU))
+                  .map((c) => String(c.Set || '').trim())
+                  .filter(Boolean)
+              )
+            );
+            setBulkSetVal(commonSets.length === 1 ? commonSets[0] : '');
             setShowBulkEditModal(true);
           }}
           title="Bulk edit Subset/Parallel, Set, Attributes, Print Run, or Review Status across selected cards"
           className="px-2.5 py-1.5 rounded-xl bg-sky-900/90 hover:bg-sky-800 disabled:opacity-50 border border-sky-500/80 text-sky-100 font-bold text-xs shadow-sm"
         >
           ✏️ Bulk Edit ({batchSelectedSkus.length})
+        </button>
+      )}
+      {typeof executeStackSelectedCards === 'function' && (
+        <button
+          type="button"
+          data-testid="stack-selected-cards-btn"
+          disabled={batchSelectedSkus.length < 2 || isCurrentLocked || Boolean(stackSelectedBusy)}
+          onClick={() => executeStackSelectedCards(batchSelectedSkus, activeViewCards, currentBatchObj?.batchName || '')}
+          title={
+            batchSelectedSkus.length < 2
+              ? 'Select 2 or more cards/stacks to combine them into a Copy Stack'
+              : `Stack ${batchSelectedSkus.length} selected cards/stacks together`
+          }
+          className="px-2.5 py-1.5 rounded-xl bg-indigo-900/90 hover:bg-indigo-800 disabled:opacity-45 border border-indigo-500/80 text-indigo-100 font-bold text-xs shadow-sm"
+        >
+          {stackSelectedBusy ? '⏳ Stacking...' : `📚 Stack Selected Cards (${batchSelectedSkus.length})`}
         </button>
       )}
       {batchSelectedSkus.length > 0 && !isCurrentParkedBatch && typeof executeParkBatchCards === 'function' && (
@@ -4520,7 +4604,14 @@ function Step1BToolbar({
         const submitBulkModal = () => {
           const fields = {};
           if (bulkEnSubset) fields.Subset_Parallel = String(bulkSubsetVal || '').trim() || 'Base';
-          if (bulkEnSet) fields.Set = String(bulkSetVal || '').trim();
+          if (bulkEnSet) {
+            const trimmedSet = String(bulkSetVal || '').trim();
+            if (!trimmedSet) {
+              setBulkEditError('Set cannot be blank when Set is checked.');
+              return;
+            }
+            fields.Set = trimmedSet;
+          }
           if (bulkEnAttr) fields.Attributes = String(bulkAttrVal || '').trim();
           if (bulkEnPrintRun) {
             const prTrim = String(bulkPrintRunVal || '').trim();
@@ -4619,7 +4710,7 @@ function Step1BToolbar({
                     className="flex-1 bg-slate-950 border border-slate-700 disabled:opacity-45 rounded-lg px-2.5 py-1.5 text-xs text-white"
                   />
                   <datalist id="bulk-edit-set-options">
-                    {(Array.isArray(dynamicSets) ? dynamicSets : []).slice(0, 300).map((s) => (
+                    {(Array.isArray(dynamicSets) ? dynamicSets : []).map((s) => (
                       <option key={s} value={s} />
                     ))}
                   </datalist>
@@ -24595,7 +24686,22 @@ function DevToolsChecklistCleanupPanel({ skin, pushNotification, onChecklistClea
   };
 
   useEffect(() => {
-    fetchPreview(true);
+    let active = true;
+    fetch(`${API_ORIGIN}/api/dev/checklist-cleanup/rules`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (!active || !res || res.ok === false || res.success === false) return;
+        const rulesObj = res.rules && typeof res.rules === 'object' ? res.rules : {};
+        const ruleCats = rulesObj.categories && typeof rulesObj.categories === 'object' ? rulesObj.categories : {};
+        setAutoCleanOnRebuild(rulesObj.auto_clean_on_rebuild !== false);
+        const nextSel = {};
+        CANONICAL_CAT_ORDER.forEach((k) => {
+          nextSel[k] = ruleCats[k] !== undefined ? Boolean(ruleCats[k]) : true;
+        });
+        setSelectedCats(nextSel);
+      })
+      .catch(() => {});
+    return () => { active = false; };
   }, []);
 
   const persistRules = (nextAuto, nextCatMap) => {
@@ -24892,6 +24998,14 @@ function DevToolsChecklistCleanupPanel({ skin, pushNotification, onChecklistClea
             {lastActionBanner.dev_log_path && <div className="text-[10px] text-cyan-300">Log: {lastActionBanner.dev_log_path}</div>}
           </div>
           <button type="button" onClick={() => setLastActionBanner(null)} className="text-emerald-300 hover:text-white font-bold shrink-0">✖</button>
+        </div>
+      )}
+
+      {!scanData && !loadingScan && (
+        <div className="px-3 py-2.5 rounded-xl bg-slate-950/75 border border-slate-800 text-[11px] text-slate-300 flex items-center justify-between gap-2">
+          <span>
+            Click <strong className="text-sky-300">🔄 Scan Master Checklist</strong> above to inspect <code>Master_Checklist.csv</code> on demand (auto-scan on open is disabled to keep Dev Tools fast).
+          </span>
         </div>
       )}
 
@@ -25425,27 +25539,51 @@ function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction
 
       {/* LOADED CACHES & WORKERS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
-        <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+        <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2 min-w-0 overflow-hidden">
           <div className="font-bold text-slate-200">📦 Loaded Caches Summary</div>
           {Object.keys(cachesObj).length === 0 ? (
             <div className="text-[11px] text-slate-500">No cache telemetry reported yet.</div>
           ) : (
-            <div className="flex flex-wrap gap-1.5">
-              {Object.entries(cachesObj).map(([k, v]) => (
-                <span key={k} className="px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300">
-                  <span className="text-cyan-300">{k}:</span> {typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}
-                </span>
-              ))}
+            <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+              {Object.entries(cachesObj).map(([k, v]) => {
+                if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+                  const subEntries = Object.entries(v);
+                  return (
+                    <div key={k} className="p-1.5 rounded-lg bg-slate-900/80 border border-slate-800/80 space-y-1 min-w-0">
+                      <div className="text-[10px] font-bold font-mono text-cyan-300 truncate">{k}</div>
+                      {subEntries.length === 0 ? (
+                        <span className="text-[10px] font-mono text-slate-500">empty</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1 min-w-0">
+                          {subEntries.map(([sk, sv]) => (
+                            <span key={sk} className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-[10px] font-mono text-slate-300 break-words max-w-full">
+                              <span className="text-slate-400">{sk}:</span>{' '}
+                              <span className="text-emerald-300 font-semibold">
+                                {typeof sv === 'object' && sv !== null ? JSON.stringify(sv) : String(sv)}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+                return (
+                  <span key={k} className="inline-block mr-1.5 px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300 break-words max-w-full">
+                    <span className="text-cyan-300">{k}:</span> {String(v)}
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>
 
-        <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+        <div className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2 min-w-0 overflow-hidden">
           <div className="font-bold text-slate-200">⚙️ Worker Subprocesses ({workersList.length})</div>
           {workersList.length === 0 ? (
             <div className="text-[11px] text-slate-500">No active/tracked worker subprocesses.</div>
           ) : (
-            <div className="max-h-28 overflow-y-auto">
+            <div className="max-h-36 overflow-auto min-w-0">
               <table className="w-full text-left text-[10.5px] font-mono">
                 <thead className="text-slate-400 border-b border-slate-800">
                   <tr><th className="py-1 pr-2">Slot</th><th className="py-1 pr-2">PID</th><th className="py-1 pr-2">Status</th><th className="py-1 text-right">RSS</th></tr>
@@ -27279,11 +27417,11 @@ function App() {
   const [monitorPageTab, setMonitorPageTab] = useState('workers');
   const [pendingEditScopeBatch, setPendingEditScopeBatch] = useState('');
 
-  const batchCols = useResizableColumns('tabulas.colWidths.batches.v2', DEFAULT_BATCH_COL_WIDTHS, BATCH_REVIEW_AUTOFIT_SPECS);
+  const batchCols = useResizableColumns('tabulas.colWidths.batches.v3', DEFAULT_BATCH_COL_WIDTHS, BATCH_REVIEW_AUTOFIT_SPECS);
   const colWidths = batchCols.widths;
   const setColWidths = batchCols.setColWidths;
 
-  const invCols = useResizableColumns('tabulas.colWidths.inventory.v1', {
+  const invCols = useResizableColumns('tabulas.colWidths.inventory.v2', {
     sel: 42,
     sku: 148,
     status: 96,
@@ -27300,8 +27438,9 @@ function App() {
     grade: 105,
     raw: 74,
     min: 74,
-    sale: 82,
-    action: 102,
+    sale: 112,
+    mailing: 86,
+    action: 132,
     print_label: 82,
   }, INV_FLAT_AUTOFIT_SPECS);
 
@@ -27582,6 +27721,118 @@ function App() {
         });
       });
   }, []);
+
+  const [stackSelectedBusy, setStackSelectedBusy] = useState(false);
+
+  const executeStackSelectedCards = useCallback((selectedSkusList = [], cardsPool = [], defaultBatchName = '') => {
+    if (stackSelectedBusy) return Promise.resolve(false);
+    const reqList = Array.from(new Set((Array.isArray(selectedSkusList) ? selectedSkusList : []).map((s) => String(s || '').trim()).filter(Boolean)));
+    if (reqList.length < 2) {
+      pushNotification('Select 2+ Cards', 'Select at least 2 cards or stacks to stack together.', 'Batch', 'warning');
+      return Promise.resolve(false);
+    }
+    const byBatch = {};
+    reqList.forEach((sk) => {
+      const cObj = (Array.isArray(cardsPool) ? cardsPool : []).find((x) => x && x.SKU === sk);
+      const bn = String(cObj?._BatchName || defaultBatchName || '').trim();
+      if (bn) {
+        if (!byBatch[bn]) byBatch[bn] = [];
+        byBatch[bn].push(sk);
+      }
+    });
+    const qualifying = Object.entries(byBatch).filter(([, sks]) => sks.length >= 2);
+    if (qualifying.length === 0) {
+      pushNotification('Same-Batch Required', 'Select at least 2 cards/stacks within the same batch to stack.', 'Batch', 'warning');
+      return Promise.resolve(false);
+    }
+    setStackSelectedBusy(true);
+    return Promise.all(
+      qualifying.map(([bn, skList]) =>
+        fetch(`${NODE_API_BASE}/batches/stack-selected`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            batch_name: bn,
+            skus: skList,
+            expand_selected_stacks: true,
+          }),
+        }).then((r) =>
+          r.text().then((rawTxt) => {
+            let parsed = null;
+            try {
+              parsed = rawTxt ? JSON.parse(rawTxt) : {};
+            } catch (_e) {
+              parsed = { ok: false, success: false, error: `HTTP ${r.status}` };
+            }
+            return { bn, skList, httpOk: r.ok, httpStatus: r.status, res: parsed };
+          })
+        )
+      )
+    )
+      .then((results) => {
+        const okItems = results.filter(({ httpOk, res }) => httpOk && (res?.ok || res?.success));
+        const failItem = results.find(({ httpOk, res }) => !(httpOk && (res?.ok || res?.success)));
+        if (okItems.length > 0) {
+          const allTouched = new Set();
+          okItems.forEach(({ bn, skList, res }) => {
+            skList.forEach((s) => allTouched.add(s));
+            (res?.member_skus || []).forEach((s) => allTouched.add(s));
+            if (Array.isArray(res?.cards)) {
+              setBatches((prev) =>
+                prev.map((b) =>
+                  b.batchName === bn
+                    ? {
+                        ...b,
+                        cards: res.cards.map((x) => ({ ...x, _BatchName: bn })),
+                        needsReviewCount: res.cards.filter((x) => String(x.Needs_Review).toLowerCase() === 'true').length,
+                      }
+                    : b
+                )
+              );
+            }
+          });
+          setBatchDraftEdits((prev) => {
+            const cp = { ...prev };
+            allTouched.forEach((s) => delete cp[s]);
+            return cp;
+          });
+          setBatchSelectedSkus((prev) => prev.filter((s) => !allTouched.has(s)));
+          loadBatchesFromDisk(activeBatchNameRef.current || okItems[0].bn, { manualRefresh: true });
+          const modeLabels = {
+            merge_stacks: 'Merged Stacks',
+            create_stack: 'Created Stack',
+            add_to_stack: 'Added to Stack',
+            mixed: 'Combined Into Stack',
+          };
+          const firstRes = okItems[0].res || {};
+          const modeTitle = modeLabels[firstRes.mode] || 'Stacked Selected Cards';
+          pushNotification(
+            `📚 ${modeTitle} (×${firstRes.stack_count || allTouched.size})`,
+            `Leader SKU ${firstRes.leader_sku || '—'} • ${okItems.length === 1 ? `${(firstRes.member_skus || []).length || allTouched.size} card(s)` : `${okItems.length} batches updated`}.`,
+            'Batch',
+            'success',
+            { toastOnly: true }
+          );
+        }
+        if (failItem) {
+          pushNotification(
+            'Stack Selected Failed',
+            failItem.res?.error || `HTTP ${failItem.httpStatus || 400} stacking selected cards.`,
+            'Batch',
+            'error'
+          );
+          return okItems.length > 0;
+        }
+        return okItems[0]?.res || true;
+      })
+      .catch((err) => {
+        pushNotification('Stack Selected Error', err?.message || 'Network error stacking selected cards.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setStackSelectedBusy(false);
+      });
+  }, [stackSelectedBusy]);
 
   const executeMergeBatchStack = useCallback((batchName, targetLeaderSku, memberSkus = []) => {
     const cleanBn = String(batchName || '').trim();
@@ -30337,8 +30588,14 @@ function App() {
     });
   }, []);
 
+  const liveJobsInFlightRef = useRef(false);
+
   const fetchLiveJobs = useCallback(() => {
-    return fetch(`${NODE_API_BASE}/jobs/live`)
+    if (liveJobsInFlightRef.current) return Promise.resolve(null);
+    liveJobsInFlightRef.current = true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    return fetch(`${NODE_API_BASE}/jobs/live`, controller ? { signal: controller.signal } : {})
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d && d.ok !== false && Array.isArray(d.jobs)) {
@@ -30350,7 +30607,11 @@ function App() {
         }
         return d;
       })
-      .catch(() => null);
+      .catch(() => null)
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        liveJobsInFlightRef.current = false;
+      });
   }, []);
 
   const handleLiveJobPauseResume = useCallback((jobObj, action) => {
@@ -30588,13 +30849,30 @@ function App() {
 
   const triggerHardRefreshUI = useCallback(() => {
     if (typeof window === 'undefined') return;
-    try {
-      const u = new URL(window.location.href);
-      u.searchParams.set('_hard_refresh', String(Date.now()));
-      window.location.replace(u.toString());
-    } catch (_err) {
-      window.location.reload();
-    }
+    const clientFallbackReload = () => {
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set('_hard_refresh', String(Date.now()));
+        window.location.replace(u.toString());
+      } catch (_err) {
+        window.location.reload();
+      }
+    };
+    fetch(`${NODE_API_BASE}/system/hard-refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: window.location.pathname || '/' }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (res && res.reloaded && res.mode === 'pywebview') {
+          return;
+        }
+        clientFallbackReload();
+      })
+      .catch(() => {
+        clientFallbackReload();
+      });
   }, []);
 
   useEffect(() => {
@@ -31135,7 +31413,8 @@ function App() {
 
   const anyLaneRunning = Object.values(liveLanes).some((l) => l?.status === 'RUNNING')
     || liveInlineTasks.some((t) => t?.status === 'RUNNING')
-    || localActiveTasks.some((t) => t?.status === 'RUNNING');
+    || localActiveTasks.some((t) => t?.status === 'RUNNING')
+    || (Array.isArray(liveJobsState?.jobs) && liveJobsState.jobs.some((j) => ['running', 'paused'].includes(String(j?.status || '').toLowerCase())));
 
   const getLaneElapsedSec = (st) => computeLaneElapsedSecAt(st, Date.now() / 1000);
   const getSubElapsedSec = (st) => computeSubElapsedSecAt(st, Date.now() / 1000);
@@ -31221,7 +31500,11 @@ function App() {
     pushNotification('Recommended Prices Assigned', `Updated Sale Price for ${targetSet ? targetSet.size : inventory.length} card(s).`, 'Inventory', 'info', { toastOnly: true });
   };
 
+  const invSaveInFlightRef = useRef(false);
+
   const persistInventoryToDisk = (rowsToSave = inventory, msgTitle = 'Inventory Saved') => {
+    if (invSaveInFlightRef.current) return Promise.resolve(false);
+    invSaveInFlightRef.current = true;
     return fetch(`${NODE_API_BASE}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rowsToSave) })
       .then((r) => r.json())
       .then((res) => {
@@ -31237,6 +31520,9 @@ function App() {
       .catch((e) => {
         pushNotification('Save Error', e.message, 'Inventory', 'error');
         return false;
+      })
+      .finally(() => {
+        invSaveInFlightRef.current = false;
       });
   };
 
@@ -32640,9 +32926,51 @@ function App() {
             );
           };
 
-          const activeInlineTasks = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).filter(
-            (t) => t && (t.status === 'RUNNING' || t.status === 'PAUSED')
-          );
+          const activeSlotKeys = new Set(activeEntries.map(([lk]) => lk));
+          const activeInlineIds = new Set();
+          const activeInlineTasks = [];
+          (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).forEach((t) => {
+            if (!t || (t.status !== 'RUNNING' && t.status !== 'PAUSED')) return;
+            const tid = String(t.task_id || t.run_id || t.job_type || '').trim();
+            if (tid) activeInlineIds.add(tid);
+            activeInlineTasks.push(t);
+          });
+          const liveJobsArr = Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : [];
+          liveJobsArr.forEach((jb) => {
+            if (!jb) return;
+            const jid = String(jb.job_id || '').trim();
+            const jLane = String(jb.lane || '').trim();
+            const jSt = String(jb.status || '').toLowerCase();
+            if (!['running', 'paused', 'queued'].includes(jSt)) return;
+            if (jLane && activeSlotKeys.has(jLane)) return;
+            if ((jid && activeInlineIds.has(jid)) || (jLane && activeInlineIds.has(jLane))) return;
+            if (jid) activeInlineIds.add(jid);
+            activeInlineTasks.push({
+              task_id: jid || jLane || jb.job_type,
+              job_id: jid,
+              job_type: jb.job_type || 'background',
+              job_icon: jb.icon || '⚙️',
+              title: jb.title || jb.job_type || 'Background Task',
+              detail: jb.stage || '',
+              current: Number(jb.completed || 0),
+              total: Number(jb.total || 0),
+              percent: Number(jb.percent || 0),
+              elapsed_seconds: Number(jb.elapsed_seconds || 0),
+              updated_at: jb.updated_at || '',
+              status: jSt === 'paused' ? 'PAUSED' : 'RUNNING',
+              is_background: true,
+              logs: Array.isArray(jb.recent_logs) ? jb.recent_logs : [],
+            });
+          });
+          const recentLiveJobEntries = liveJobsArr.filter((jb) => {
+            if (!jb) return false;
+            const jid = String(jb.job_id || '').trim();
+            const jLane = String(jb.lane || '').trim();
+            const jSt = String(jb.status || '').toLowerCase();
+            if (['running', 'paused', 'queued'].includes(jSt)) return false;
+            if (jLane && liveLanes[jLane] && liveLanes[jLane].status !== 'IDLE') return false;
+            return Boolean(jid && Array.isArray(jb.recent_logs) && jb.recent_logs.length > 0);
+          });
 
           const renderInlineTaskCard = (t, layoutMode = 'sidebar') => {
             const tid = t.task_id || t.run_id || t.job_type || 'inline_task';
@@ -32732,9 +33060,19 @@ function App() {
                     <span>💤 All 8 parallel workers are idle.</span>
                     <span className="font-mono text-[10px] text-slate-500">0/8 active</span>
                   </div>
-                  {recentLogEntries.length > 0 && (
+                  {(recentLogEntries.length > 0 || recentLiveJobEntries.length > 0) && (
                     <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-slate-800/80">
                       <span className="text-[10px] text-slate-500 mr-1">Recent logs:</span>
+                      {recentLiveJobEntries.slice(0, 3).map((jb) => (
+                        <button
+                          key={jb.job_id}
+                          onClick={() => setSelectedMonitorLane(jb.job_id)}
+                          title={`${jb.title || jb.job_type} (${jb.status})`}
+                          className={`px-2 py-0.5 rounded-lg border text-[10px] truncate max-w-[180px] ${selectedMonitorLane === jb.job_id ? skin.accentActive : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'}`}
+                        >
+                          {jb.icon || '🛠️'} {jb.title || jb.job_type}
+                        </button>
+                      ))}
                       {recentLogEntries.slice(0, 4).map(([lk, meta]) => {
                         const st = liveLanes[lk] || {};
                         const lbl = st.process_name || st.title || meta.shortName;
@@ -32765,9 +33103,19 @@ function App() {
             return (
               <div className="px-4 py-3 rounded-xl bg-slate-950/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
                 <span>💤 All 8 parallel workers are currently idle and ready for tasks.</span>
-                {recentLogEntries.length > 0 && (
+                {(recentLogEntries.length > 0 || recentLiveJobEntries.length > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[10.5px] text-slate-500">Recent finished logs:</span>
+                    {recentLiveJobEntries.slice(0, 3).map((jb) => (
+                      <button
+                        key={jb.job_id}
+                        onClick={() => setSelectedMonitorLane(jb.job_id)}
+                        title={`${jb.title || jb.job_type} (${jb.status})`}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold truncate max-w-[240px] ${selectedMonitorLane === jb.job_id ? skin.accentActive : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'}`}
+                      >
+                        {jb.icon || '🛠️'} {jb.title || jb.job_type} ({String(jb.status || '').toUpperCase()})
+                      </button>
+                    ))}
                     {recentLogEntries.slice(0, 5).map(([lk, meta]) => {
                       const st = liveLanes[lk] || {};
                       const lbl = st.process_name || st.title || meta.shortName;
@@ -32881,12 +33229,23 @@ function App() {
             const matchedInline = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
               (t) => t && (t.task_id === selectedMonitorLane || t.run_id === selectedMonitorLane || t.job_type === selectedMonitorLane)
             );
-            const fallbackInline = !matchedInline && !liveLogs[selectedMonitorLane]
+            const matchedLiveJob = (Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : []).find(
+              (j) => j && (j.job_id === selectedMonitorLane || j.lane === selectedMonitorLane) && Array.isArray(j.recent_logs) && j.recent_logs.length > 0
+            );
+            const fallbackInline = !matchedInline && !matchedLiveJob && !liveLogs[selectedMonitorLane]
               ? (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find((t) => t && Array.isArray(t.logs) && t.logs.length > 0)
               : null;
+            const fallbackLiveJob = !matchedInline && !matchedLiveJob && !fallbackInline && !liveLogs[selectedMonitorLane]
+              ? (Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : []).find(
+                  (j) => j && ['running', 'paused'].includes(String(j.status || '').toLowerCase()) && Array.isArray(j.recent_logs) && j.recent_logs.length > 0
+                )
+              : null;
             const inlineSrc = matchedInline || fallbackInline;
+            const liveJobSrc = matchedLiveJob || fallbackLiveJob;
             const lines = inlineSrc && Array.isArray(inlineSrc.logs) && inlineSrc.logs.length > 0
               ? inlineSrc.logs.filter(Boolean)
+              : liveJobSrc && Array.isArray(liveJobSrc.recent_logs) && liveJobSrc.recent_logs.length > 0
+              ? liveJobSrc.recent_logs.filter(Boolean)
               : (liveLogs[selectedMonitorLane] || 'Ready.').split(/\r?\n/).filter(Boolean);
             const orderedLines = invertTerminalLogs ? [...lines].reverse() : lines;
             return orderedLines.map((ln, idx) => {
@@ -33182,7 +33541,8 @@ function App() {
               return (
                 <div
                   data-testid="top-live-monitor-pill"
-                  className={`rounded-xl border px-2.5 py-1 flex items-center gap-2 shrink-0 shadow-md max-w-[540px] ${
+                  title={`${activeLiveJob.title || activeLiveJob.task_type || 'Active Job'}${activeLiveJob.stage ? ` • ${activeLiveJob.stage}` : ''} (${jTot > 0 ? `${jComp}/${jTot}` : `${Math.round(jPct)}%`})`}
+                  className={`rounded-xl border px-2.5 py-1 flex items-center gap-2 flex-1 min-w-0 max-w-[680px] shadow-md ${
                     isJobPaused
                       ? 'bg-amber-950/85 border-amber-500/75 text-amber-100'
                       : 'bg-slate-900/95 border-cyan-500/65 text-slate-100'
@@ -33191,8 +33551,8 @@ function App() {
                   <button
                     type="button"
                     onClick={() => openMonitorPage(activeLiveJob.lane || 'slot_1')}
-                    title="Open Full-Page Live Monitor"
-                    className="flex items-center gap-1.5 min-w-0 text-left"
+                    title={`${activeLiveJob.title || activeLiveJob.task_type || 'Active Job'}${activeLiveJob.stage ? ` — ${activeLiveJob.stage}` : ''} — Click to open Full-Page Live Monitor`}
+                    className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
                   >
                     {isJobPaused ? (
                       <span className="text-xs shrink-0">⏸️</span>
@@ -33201,11 +33561,11 @@ function App() {
                     ) : (
                       <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
                     )}
-                    <span className="font-bold text-[11px] text-white truncate max-w-[155px]">
+                    <span className="font-bold text-[11px] text-white truncate max-w-[260px]" title={activeLiveJob.title || activeLiveJob.task_type || 'Active Job'}>
                       {activeLiveJob.title || activeLiveJob.task_type || 'Active Job'}
                     </span>
                     {activeLiveJob.stage && (
-                      <span className="text-[10px] text-cyan-200/90 truncate max-w-[140px] hidden md:inline">
+                      <span className="text-[10px] text-cyan-200/90 truncate max-w-[220px] hidden md:inline" title={activeLiveJob.stage}>
                         • {activeLiveJob.stage}
                       </span>
                     )}
@@ -33281,7 +33641,10 @@ function App() {
             ) : (
               (() => {
                 const { ordered, primaryRunningKey } = getOrderedLanes();
+                const primaryLiveLane = String(activeLiveJob?.lane || '').trim();
+                const primaryLiveJobId = String(activeLiveJob?.job_id || '').trim();
                 const runningTopBar = ordered.filter(([lk]) => {
+                  if (primaryLiveLane && lk === primaryLiveLane) return false;
                   const st = liveLanes[lk] || {};
                   return st.status === 'RUNNING' || st.status === 'PAUSED';
                 });
@@ -33295,10 +33658,36 @@ function App() {
                 const hiddenActiveCount = Math.max(0, runningTopBar.length - visibleTopWorkers.length);
                 const isCompactTopBar = runningTopBar.length >= 3;
                 const seenInlineTypes = new Set();
+                const extraLiveBgTasks = liveJobsList
+                  .filter((jb) => {
+                    if (!jb) return false;
+                    const jid = String(jb.job_id || '').trim();
+                    const jLane = String(jb.lane || '').trim();
+                    const jSt = String(jb.status || '').toLowerCase();
+                    if (!['running', 'paused', 'queued'].includes(jSt)) return false;
+                    if ((primaryLiveJobId && jid === primaryLiveJobId) || (primaryLiveLane && jLane === primaryLiveLane)) return false;
+                    if (jLane && ordered.some(([lk]) => lk === jLane)) return false;
+                    return true;
+                  })
+                  .map((jb) => ({
+                    task_id: jb.job_id || jb.lane,
+                    job_type: jb.job_type || 'background',
+                    job_icon: jb.icon || '⚙️',
+                    title: jb.title || jb.job_type || 'Background Task',
+                    detail: jb.stage || '',
+                    current: jb.completed,
+                    total: jb.total,
+                    percent: jb.percent,
+                    elapsed_seconds: jb.elapsed_seconds,
+                    updated_at: jb.updated_at,
+                    status: String(jb.status || '').toLowerCase() === 'paused' ? 'PAUSED' : 'RUNNING',
+                  }));
                 const mergedInlineTasks = [];
-                [...liveInlineTasks, ...localActiveTasks].forEach((t) => {
+                [...liveInlineTasks, ...localActiveTasks, ...extraLiveBgTasks].forEach((t) => {
                   if (!t) return;
-                  const jt = String(t.job_type || t.task_id || '');
+                  const tid = String(t.task_id || '').trim();
+                  if ((primaryLiveJobId && tid === primaryLiveJobId) || (primaryLiveLane && tid === primaryLiveLane)) return;
+                  const jt = String(t.task_id || t.job_type || '');
                   if (jt && seenInlineTypes.has(jt)) return;
                   if (jt) seenInlineTypes.add(jt);
                   mergedInlineTasks.push(t);
@@ -33329,8 +33718,8 @@ function App() {
                           ) : (
                             <span className="inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full animate-spin shrink-0" />
                           )}
-                          <span className="text-xs">{t.job_icon || '⚙️'}</span>
-                          <span className="font-bold text-[10.5px] text-white max-w-[190px] truncate">{t.title || 'Running...'}</span>
+                          <span className="text-xs shrink-0">{t.job_icon || '⚙️'}</span>
+                          <span className="font-bold text-[10.5px] text-white max-w-[240px] min-w-0 truncate" title={t.title || 'Running...'}>{t.title || 'Running...'}</span>
                           {isPausedInlineTop ? (
                             <span className="font-mono font-extrabold text-[10px] text-amber-300 shrink-0">PAUSED</span>
                           ) : (
@@ -33367,9 +33756,9 @@ function App() {
                           : 'bg-emerald-950/60 border-emerald-600/60 text-emerald-200 px-2 py-1'
                       }`}
                     >
-                      <span className="text-xs">{bIcon}</span>
-                      <div className="flex items-center gap-1.5 text-[10.5px]">
-                        <span className={`font-bold text-white truncate ${isCompactTopBar ? 'max-w-[115px]' : 'max-w-[165px]'}`}>{bTitle}</span>
+                      <span className="text-xs shrink-0">{bIcon}</span>
+                      <div className="flex items-center gap-1.5 text-[10.5px] min-w-0">
+                        <span className={`font-bold text-white truncate min-w-0 ${isCompactTopBar ? 'max-w-[165px]' : 'max-w-[220px]'}`} title={bTitle}>{bTitle}</span>
                         <span className={`font-mono font-extrabold ${isPausedTop ? 'text-amber-300' : 'text-emerald-300'}`}>{isPausedTop ? 'PAUSED' : `${st.percent || 0}%`}</span>
                         {!isCompactTopBar && (
                           <div className="w-10 h-1.5 bg-slate-900 rounded-full overflow-hidden hidden xl:block">
@@ -33641,18 +34030,18 @@ function App() {
                 </button>
               </div>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-2.5 font-mono text-[11px] space-y-0.5">
+            <div className="flex-1 min-h-0 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-2.5 font-mono text-[11px] space-y-0.5 whitespace-pre-wrap break-words">
               {Array.isArray(drawerLiveJob?.recent_logs) && drawerLiveJob.recent_logs.length > 0 ? (
                 drawerLiveJob.recent_logs.map((ln, idx) => (
                   <div
                     key={idx}
-                    className={
+                    className={`whitespace-pre-wrap break-words ${
                       String(ln).includes('ERROR') || String(ln).includes('FAIL')
                         ? 'text-rose-300'
                         : String(ln).includes('WARN') || String(ln).includes('CLOUDFLARE')
                           ? 'text-amber-300'
                           : 'text-emerald-300'
-                    }
+                    }`}
                   >
                     {String(ln)}
                   </div>
@@ -35165,6 +35554,8 @@ function App() {
                           executeRedetectParallels={executeRedetectParallels}
                           executeRestackBatch={executeRestackBatch}
                           restackBusy={restackBusy}
+                          executeStackSelectedCards={executeStackSelectedCards}
+                          stackSelectedBusy={stackSelectedBusy}
                           below190Skus={below190Skus}
                           triggerJob={triggerJob}
                           preselectCardSize={preselectCardSize}
@@ -35538,7 +35929,7 @@ function App() {
                                 setColWidths(freshColWidths);
                                 try {
                                   if (typeof window !== 'undefined' && window.localStorage) {
-                                    window.localStorage.setItem('tabulas.colWidths.batches.v2', JSON.stringify(freshColWidths));
+                                    window.localStorage.setItem('tabulas.colWidths.batches.v3', JSON.stringify(freshColWidths));
                                   }
                                 } catch (_) {}
                                 pushNotification(
@@ -35618,7 +36009,7 @@ function App() {
                               <col style={{ width: `${colWidths.print_run}px` }} />
                               <col style={{ width: `${colWidths.grade}px` }} />
                               <col style={{ width: `${colWidths.notes}px` }} />
-                              <col style={{ width: `${colWidths.del}px` }} />
+                              <col style={{ width: `${colWidths.actions}px` }} />
                             </colgroup>
                             <thead className="bg-slate-950 text-slate-400 sticky top-0 z-10">
                               <tr>
@@ -35636,7 +36027,7 @@ function App() {
                                 <ResizableTh colKey="print_run" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Print Run</ResizableTh>
                                 <ResizableTh colKey="grade" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Est PSA / BGS</ResizableTh>
                                 <ResizableTh colKey="notes" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2">Grading Notes</ResizableTh>
-                                <ResizableTh colKey="del" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2 text-right">Del</ResizableTh>
+                                <ResizableTh colKey="actions" widths={batchCols.widths} onStartResize={batchCols.startResize} onResetCol={batchCols.resetColumn} className="p-2 text-right">Actions</ResizableTh>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/80">
@@ -35734,33 +36125,6 @@ function App() {
                                             </span>
                                           )}
                                           {tier.parCorrected && <span className="px-1 py-0.5 rounded bg-violet-950 border border-violet-600 text-violet-200 text-[9.5px] font-bold">✨ParFix</span>}
-                                          {isUnknownRow && (
-                                            <button
-                                              type="button"
-                                              disabled={isCardSightRowBusy}
-                                              onClick={() => executeCardSightIdentify(rowBatch, [c.SKU])}
-                                              title="Identify this Unknown card with CardSightAI"
-                                              className="px-1.5 py-0.5 rounded bg-amber-600/90 hover:bg-amber-500 disabled:opacity-50 text-white text-[9.5px] font-sans font-bold"
-                                            >
-                                              {isCardSightRowBusy ? '⏳...' : '🔍 Identify with CardSightAI'}
-                                            </button>
-                                          )}
-                                          {isUnknownRow && rowBatch !== '_Parked_Unknowns' && (
-                                            <button
-                                              type="button"
-                                              disabled={Boolean(parkBusy)}
-                                              onClick={() => executeParkBatchCards({
-                                                batchName: rowBatch,
-                                                skus: [c.SKU],
-                                                note: 'Missing TCDB Set',
-                                                applyToStack: stackSyncOnRowEdit,
-                                              })}
-                                              title="Park this Unknown card into _Parked_Unknowns while keeping its exact 7-digit SKU"
-                                              className="px-1.5 py-0.5 rounded bg-amber-950/95 hover:bg-amber-700 disabled:opacity-50 border border-amber-500/80 text-amber-200 text-[9.5px] font-sans font-bold"
-                                            >
-                                              🅿️ Park
-                                            </button>
-                                          )}
                                           {rowBatch === '_Parked_Unknowns' && String(c.Original_Batch || '').trim() && (
                                             <span
                                               title={`Parked from '${c.Original_Batch}'${c.Parked_Note ? ` — ${c.Parked_Note}` : ''}`}
@@ -35816,34 +36180,63 @@ function App() {
                                       <td className="px-1.5 py-1 text-[11px] text-slate-400 overflow-hidden whitespace-nowrap" style={{ whiteSpace: 'nowrap' }} title={c.Grading_Notes || ''}>
                                         <div className="truncate whitespace-nowrap">{c.Grading_Notes || '—'}</div>
                                       </td>
-                                      <td className="p-1.5 text-right">
-                                        {confirmDeleteRowSku === c.SKU ? (
-                                          <span className="inline-flex items-center gap-1">
+                                      <td className="p-1.5 text-right overflow-hidden">
+                                        <div className="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                                          {isUnknownRow && (
                                             <button
                                               type="button"
-                                              onClick={() => executeDeleteBatchCards([{ batchName: rowBatch, sku: c.SKU }])}
-                                              className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold"
+                                              disabled={isCardSightRowBusy}
+                                              onClick={() => executeCardSightIdentify(rowBatch, [c.SKU])}
+                                              title="Identify this Unknown card with CardSightAI"
+                                              className="px-1.5 py-0.5 rounded bg-amber-600/90 hover:bg-amber-500 disabled:opacity-50 text-white text-[9.5px] font-sans font-bold"
                                             >
-                                              Del?
+                                              {isCardSightRowBusy ? '⏳...' : '🔍 CardSight'}
                                             </button>
+                                          )}
+                                          {isUnknownRow && rowBatch !== '_Parked_Unknowns' && (
                                             <button
                                               type="button"
-                                              onClick={() => setConfirmDeleteRowSku('')}
-                                              className="px-1 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]"
+                                              disabled={Boolean(parkBusy)}
+                                              onClick={() => executeParkBatchCards({
+                                                batchName: rowBatch,
+                                                skus: [c.SKU],
+                                                note: 'Missing TCDB Set',
+                                                applyToStack: stackSyncOnRowEdit,
+                                              })}
+                                              title="Park this Unknown card into _Parked_Unknowns while keeping its exact 7-digit SKU"
+                                              className="px-1.5 py-0.5 rounded bg-amber-950/95 hover:bg-amber-700 disabled:opacity-50 border border-amber-500/80 text-amber-200 text-[9.5px] font-sans font-bold"
                                             >
-                                              ✖
+                                              🅿️ Park
                                             </button>
-                                          </span>
-                                        ) : (
-                                          <button
-                                            type="button"
-                                            onClick={() => setConfirmDeleteRowSku(c.SKU)}
-                                            title={`Remove SKU ${c.SKU} from batch '${rowBatch}'`}
-                                            className="px-1.5 py-0.5 rounded bg-rose-950/60 hover:bg-rose-800 text-rose-300 text-[11px]"
-                                          >
-                                            🗑️
-                                          </button>
-                                        )}
+                                          )}
+                                          {confirmDeleteRowSku === c.SKU ? (
+                                            <span className="inline-flex items-center gap-1">
+                                              <button
+                                                type="button"
+                                                onClick={() => executeDeleteBatchCards([{ batchName: rowBatch, sku: c.SKU }])}
+                                                className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold"
+                                              >
+                                                Del?
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => setConfirmDeleteRowSku('')}
+                                                className="px-1 py-0.5 rounded bg-slate-800 text-slate-400 text-[10px]"
+                                              >
+                                                ✖
+                                              </button>
+                                            </span>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={() => setConfirmDeleteRowSku(c.SKU)}
+                                              title={`Remove SKU ${c.SKU} from batch '${rowBatch}'`}
+                                              className="px-1.5 py-0.5 rounded bg-rose-950/60 hover:bg-rose-800 text-rose-300 text-[11px]"
+                                            >
+                                              🗑️
+                                            </button>
+                                          )}
+                                        </div>
                                       </td>
                                     </tr>
                                     {isExpandedStack &&
@@ -36654,7 +37047,6 @@ function App() {
                     const cardStackInfo = card._stackInfo || gStacksIndex.getForCard(card, cBatch);
                     const cardCandStacks = gStacksIndex.candidateStacksByBatch.get(cBatch) || [];
                     const effDraft = batchDraftEdits[card.SKU] || card;
-                    prefetchCardParallelsMap(effDraft.Set || card.Set, effDraft.Card_Number || card.Card_Number);
                     return (
                       <GuidedReviewCardItem
                         key={`${cBatch}-${card.SKU}`}
@@ -37761,6 +38153,7 @@ function App() {
                   <>
                     <div ref={invCols.containerRef} className="flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60">
                       <table
+                        data-testid="unified-inventory-flat-table"
                         className="text-left text-xs whitespace-nowrap"
                         style={{
                           tableLayout: 'fixed',
@@ -37768,6 +38161,28 @@ function App() {
                           minWidth: '100%',
                         }}
                       >
+                        <colgroup>
+                          <col style={{ width: `${invCols.widths.sel}px` }} />
+                          <col style={{ width: `${invCols.widths.sku}px` }} />
+                          <col style={{ width: `${invCols.widths.status}px` }} />
+                          <col style={{ width: `${invCols.widths.hold}px` }} />
+                          <col style={{ width: `${invCols.widths.set}px` }} />
+                          <col style={{ width: `${invCols.widths.subset}px` }} />
+                          <col style={{ width: `${invCols.widths.card_num}px` }} />
+                          <col style={{ width: `${invCols.widths.player}px` }} />
+                          <col style={{ width: `${invCols.widths.team}px` }} />
+                          <col style={{ width: `${invCols.widths.print_run}px` }} />
+                          <col style={{ width: `${invCols.widths.attrs}px` }} />
+                          <col style={{ width: `${invCols.widths.copy}px` }} />
+                          <col style={{ width: `${invCols.widths.centering}px` }} />
+                          <col style={{ width: `${invCols.widths.grade}px` }} />
+                          <col style={{ width: `${invCols.widths.raw}px` }} />
+                          <col style={{ width: `${invCols.widths.min}px` }} />
+                          <col style={{ width: `${invCols.widths.sale}px` }} />
+                          <col style={{ width: `${invCols.widths.mailing}px` }} />
+                          <col style={{ width: `${invCols.widths.action}px` }} />
+                          <col style={{ width: `${invCols.widths.print_label}px` }} />
+                        </colgroup>
                         <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                           <tr>
                             <ResizableTh colKey="sel" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sel</ResizableTh>
@@ -37787,7 +38202,8 @@ function App() {
                             <ResizableTh colKey="raw" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Raw ($)</ResizableTh>
                             <ResizableTh colKey="min" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Min ($)</ResizableTh>
                             <ResizableTh colKey="sale" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Sale Price ($)</ResizableTh>
-                            <ResizableTh colKey="action" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Action</ResizableTh>
+                            <ResizableTh colKey="mailing" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Mailing</ResizableTh>
+                            <ResizableTh colKey="action" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Actions</ResizableTh>
                             <ResizableTh colKey="print_label" widths={invCols.widths} onStartResize={invCols.startResize} onResetCol={invCols.resetColumn} className="p-2">Print Label</ResizableTh>
                           </tr>
                         </thead>
@@ -37845,19 +38261,21 @@ function App() {
                                     <button type="button" onClick={() => handleOpenCompAudit(card)} title="Open 📊 Comp Audit & Grading ROI Drawer" className="px-1.5 py-0.5 rounded bg-cyan-950 hover:bg-cyan-800 border border-cyan-700/70 text-cyan-200 text-[10px] font-bold">📊</button>
                                   </div>
                                 </td>
-                                <td className="p-1.5 text-[11px] text-sky-300">
-                                  <div className="inline-flex items-center gap-1">
-                                    <button type="button" onClick={() => handleOpenCompAudit(card)} className="hover:underline text-left">
+                                <td className="p-1.5 overflow-hidden">
+                                  <span className="inline-block px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 font-semibold truncate max-w-full" title={resolveShippingBadge(card).label}>
+                                    {resolveShippingBadge(card).label}
+                                  </span>
+                                </td>
+                                <td className="p-1.5 text-[11px] text-sky-300 overflow-hidden">
+                                  <div className="inline-flex items-center gap-1 max-w-full">
+                                    <button type="button" onClick={() => handleOpenCompAudit(card)} className="hover:underline text-left truncate">
                                       {card.Recommended_Action || resolveCompSourceBadge(card).label}
                                     </button>
-                                    <span className="px-1 py-0.5 rounded bg-slate-900 border border-slate-700 text-[9.5px] text-slate-300 font-semibold">
-                                      {resolveShippingBadge(card).label}
-                                    </span>
                                     {isRipCardRow(card) && (
                                       <button
                                         type="button"
                                         onClick={() => handleToggleCardRipStatus(card, resolveCardRipStatus(card) === 'Ripped' ? 'Unripped' : 'Ripped')}
-                                        className="px-1 py-0.5 rounded bg-emerald-950 border border-emerald-600 text-[9.5px] text-emerald-200 font-bold"
+                                        className="px-1 py-0.5 rounded bg-emerald-950 border border-emerald-600 text-[9.5px] text-emerald-200 font-bold shrink-0"
                                       >
                                         {resolveCardRipStatus(card)}
                                       </button>

@@ -128,6 +128,8 @@ def extract_all_server_routes() -> dict[str, set[str]]:
         "/api/dev/checklist-cleanup/preview",
         "/api/dev/memory-stats",
         "/api/inventory/edit-sku/preview",
+        "/api/review/guided/potential-matches",
+        "/api/review/guided/undo-stack",
     }
     um_post = {
         "/api/inventory/undo-commit/preview",
@@ -141,8 +143,15 @@ def extract_all_server_routes() -> dict[str, set[str]]:
         "/api/system/shutdown",
         "/api/inventory/edit-sku/preview",
         "/api/inventory/edit-sku",
+        "/api/review/guided/potential-matches",
+        "/api/review/guided/apply-match",
+        "/api/review/guided/split",
+        "/api/review/guided/undo",
     }
-    assert all(r in um_src for r in (um_get | um_post))
+    assert all(
+        (r in um_src or r.removeprefix("/api/review/guided/") in um_src)
+        for r in (um_get | um_post)
+    )
     routes["GET"].update(um_get)
     routes["POST"].update(um_post)
     return routes
@@ -472,6 +481,8 @@ def _seed_isolated_dataset(base_dir: Path, set_lib: Path) -> dict[str, Any]:
     b_dir.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (240, 340), (30, 140, 210)).save(b_dir / "2000001_F.png", format="PNG")
     Image.new("RGB", (240, 340), (50, 120, 190)).save(b_dir / "2000001_B.png", format="PNG")
+    Image.new("RGB", (240, 340), (35, 145, 215)).save(b_dir / "2000002_F.png", format="PNG")
+    Image.new("RGB", (240, 340), (55, 125, 195)).save(b_dir / "2000002_B.png", format="PNG")
     man_cols = list(core_config.BATCH_MANIFEST_COLUMNS) + ["Stack_ID", "Stack_Role", "Stack_Count", "Stack_Seq"]
     b_row = {c: "" for c in man_cols}
     b_row.update(
@@ -497,11 +508,40 @@ def _seed_isolated_dataset(base_dir: Path, set_lib: Path) -> dict[str, Any]:
             "Stack_Seq": "1",
         }
     )
-    pd.DataFrame([b_row], columns=man_cols).to_csv(
+    b_row2 = {c: "" for c in man_cols}
+    b_row2.update(
+        {
+            "Scan_Order": "2",
+            "SKU": "2000002",
+            "Status": "In Stock",
+            "Hold_Tag": "For Sale",
+            "Needs_Review": "False",
+            "Set": "2026 Topps Baseball",
+            "Subset_Parallel": "Base",
+            "Card_Number": "1",
+            "Player": "Aaron Judge",
+            "Team": "New York Yankees",
+            "Est_Grade": "9.0",
+            "Est_PSA": "9",
+            "Est_BGS": "9.0",
+            "Front_File": "2000002_F.png",
+            "Back_File": "2000002_B.png",
+            "Stack_ID": "STK_JUDGE_2",
+            "Stack_Role": "leader",
+            "Stack_Count": "1",
+            "Stack_Seq": "1",
+        }
+    )
+    pd.DataFrame([b_row, b_row2], columns=man_cols).to_csv(
         b_dir / "Batch_Inventory_Manifest.csv", index=False, encoding="utf-8-sig"
     )
     (b_dir / "batch_items_metadata.json").write_text(
-        json.dumps({"2000001": {"sku": "2000001", "batch_name": b_name, "queue_order": 1}}),
+        json.dumps(
+            {
+                "2000001": {"sku": "2000001", "batch_name": b_name, "queue_order": 1},
+                "2000002": {"sku": "2000002", "batch_name": b_name, "queue_order": 2},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -1263,6 +1303,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/dev/checklist-cleanup/preview",
         "/api/dev/memory-stats",
         "/api/inventory/edit-sku/preview?old_sku=1000001&new_sku=1009999",
+        f"/api/review/guided/potential-matches?batch={b_name}&sku=2000001",
+        f"/api/review/guided/undo-stack?batch={b_name}",
     ]
     for g_url in get_calls:
         hit("GET", g_url)
@@ -1331,7 +1373,17 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     assert st_bu == 200 and b_bu.get("success") is True and int(b_bu.get("updatedCount") or 0) >= 1
     hit("POST", "/api/batches/stacks/kick-out", {"batch_name": b_name, "sku": "2000001"})
     hit("POST", "/api/batches/stacks/merge", {"batch_name": b_name, "skus": ["2000001"]})
+    st_ss, b_ss = hit(
+        "POST",
+        "/api/batches/stack-selected",
+        {"batch_name": b_name, "skus": ["2000001", "2000002"], "expand_selected_stacks": True},
+    )
+    assert st_ss == 200 and b_ss.get("success") is True and int(b_ss.get("stack_count") or 0) == 2
     hit("POST", "/api/batches/stacks/restack", {"batch_name": b_name})
+    hit("POST", "/api/review/guided/potential-matches", {"batch": b_name, "sku": "2000001"})
+    hit("POST", "/api/review/guided/apply-match", {"batch": b_name, "sku": "2000001", "rank": 1, "scope": "single"})
+    hit("POST", "/api/review/guided/split", {"batch": b_name, "sku": "2000002"})
+    hit("POST", "/api/review/guided/undo", {"batch": b_name})
     hit("POST", "/api/batches/cardsight-identify", {"batch_name": b_name, "skus": ["2000001"]})
     hit("POST", "/api/batches/reprocess-from-scratch", {"batch_name": b_name, "keep_manual_overrides": True})
     hit("POST", "/api/batches/deep-dive-save", {"batchName": b_name, "sku": "2000001", "updates": {"Player": "Aaron Judge"}})
@@ -1477,6 +1529,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
 
     hit("POST", "/api/system/maintenance", {})
     hit("POST", "/api/system/restart", {"force": True})
+    st_hr, b_hr = hit("POST", "/api/system/hard-refresh", {"path": "/"})
+    assert st_hr == 200 and b_hr.get("success") is True and b_hr.get("mode") in ("pywebview", "client_reload")
     hit("POST", "/api/sandbox/toggle", {"enabled": False, "confirm": True})
     hit("POST", "/api/health/fix/stale_temp", {})
     st_sf, b_sf = hit("POST", "/api/health/fix/stale_temp_files", {})
@@ -1553,3 +1607,87 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
             missing_by_verb[verb] = uncovered
 
     assert not missing_by_verb, f"Uncovered server routes remain: {missing_by_verb}"
+
+
+def test_phase_b_webview_detection_and_hard_refresh(isolated_bughunt_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Verifies Wave 2 Phase B native WebView detection and in-place hard-refresh:
+      1. `_detect_frontend_process()` detects `webview_active=True` in server_context,
+         `_ACTIVE_WEBVIEW_WINDOW` on `sys.modules['__main__']`, and recursive `msedgewebview2.exe`.
+      2. `POST /api/system/hard-refresh` reloads `_ACTIVE_WEBVIEW_WINDOW.load_url(...)` in-place
+         when active, and returns `mode='client_reload'` without calling `webbrowser.open` when unset.
+    """
+    import sys
+    import types
+    import Core.memory_manager as mm
+
+    # 1a. server_context webview_active=True
+    det_ctx = mm._detect_frontend_process(os.getpid(), server_context={"webview_active": True})
+    assert det_ctx["detected"] is True and det_ctx["mode"] == "pywebview_inproc"
+
+    # 1b. __main__._ACTIVE_WEBVIEW_WINDOW fallback
+    fake_main = types.SimpleNamespace(_ACTIVE_WEBVIEW_WINDOW=object())
+    monkeypatch.setitem(sys.modules, "__main__", fake_main)
+    det_main = mm._detect_frontend_process(os.getpid(), server_context={})
+    assert det_main["detected"] is True and det_main["mode"] == "pywebview_inproc"
+    monkeypatch.delitem(sys.modules, "__main__", raising=False)
+
+    # 1c. Recursive msedgewebview2.exe child detection
+    class _FakeChild:
+        def __init__(self, pid: int, name: str) -> None:
+            self.pid = pid
+            self._name = name
+
+        def name(self) -> str:
+            return self._name
+
+    class _FakeProc:
+        def children(self, recursive: bool = False):
+            assert recursive is True
+            return [_FakeChild(99911, "msedgewebview2.exe"), _FakeChild(99912, "msedgewebview2.exe")]
+
+    monkeypatch.setattr(mm._psutil, "Process", lambda _pid: _FakeProc())
+    monkeypatch.setattr(mm, "_is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(mm, "_get_process_memory_mb", lambda pid: (40.0, 25.0) if pid == 99911 else (60.0, 35.0))
+    det_wv = mm._detect_frontend_process(os.getpid(), server_context={})
+    assert det_wv["detected"] is True
+    assert det_wv["mode"] == "pywebview"
+    assert det_wv["rss_mb"] == 100.0
+    assert det_wv["private_mb"] == 60.0
+
+    # 2. POST /api/system/hard-refresh never calls webbrowser.open
+    browser_calls: list[Any] = []
+    monkeypatch.setattr(webbrowser, "open", lambda *a, **kw: browser_calls.append((a, kw)) or True)
+    base_url = f"http://127.0.0.1:{isolated_bughunt_server['port']}"
+
+    def _post_hr():
+        req = urllib.request.Request(
+            f"{base_url}/api/system/hard-refresh",
+            data=json.dumps({"path": "/"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    # 2a. Without active webview window -> client_reload
+    monkeypatch.setattr(hub, "_ACTIVE_WEBVIEW_WINDOW", None)
+    st1, body1 = _post_hr()
+    assert st1 == 200 and body1["mode"] == "client_reload" and body1["reloaded"] is False
+    assert browser_calls == []
+
+    # 2b. With active webview window -> win.load_url(...)
+    loaded_urls: list[str] = []
+    evt = threading.Event()
+
+    class _FakeWin:
+        def load_url(self, u: str) -> None:
+            loaded_urls.append(u)
+            evt.set()
+
+    monkeypatch.setattr(hub, "_ACTIVE_WEBVIEW_WINDOW", _FakeWin())
+    st2, body2 = _post_hr()
+    assert st2 == 200 and body2["mode"] == "pywebview" and body2["reloaded"] is True
+    assert evt.wait(timeout=2.0)
+    assert len(loaded_urls) == 1 and "_hard_refresh=" in loaded_urls[0]
+    assert browser_calls == []

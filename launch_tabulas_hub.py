@@ -1256,6 +1256,7 @@ def _build_undo_memory_server_context() -> dict:
         "stop_http_server": _stop_http_server,
         "shutdown_event": _SHUTDOWN_EVENT,
         "server_pid": os.getpid(),
+        "webview_active": _ACTIVE_WEBVIEW_WINDOW is not None,
     }
 
 
@@ -12209,6 +12210,48 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(res_r, status=status_code)
             return
 
+        if route == "/api/system/hard-refresh":
+            port = int(_ACTIVE_SERVER_PORT or os.environ.get("TABULAS_PORT", 5000) or 5000)
+            raw_path = str((payload or {}).get("path") or "/").strip() if isinstance(payload, dict) else "/"
+            rel_path = raw_path if (raw_path.startswith("/") and not raw_path.startswith("//")) else "/"
+            sep = "&" if "?" in rel_path else "?"
+            refresh_url = f"http://localhost:{port}{rel_path}{sep}_hard_refresh={int(time.time() * 1000)}"
+            win = _ACTIVE_WEBVIEW_WINDOW
+            if win is not None:
+                def _reload_webview():
+                    try:
+                        time.sleep(0.05)
+                        win.load_url(refresh_url)
+                    except Exception:
+                        pass
+                threading.Thread(target=_reload_webview, daemon=True, name="tabulas-webview-hard-refresh").start()
+                _log_ui_action_to_file("System", "Hard Refresh UI", "mode=pywebview")
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "mode": "pywebview",
+                        "reloaded": True,
+                        "url": refresh_url,
+                    },
+                    status=200,
+                    no_cache=True,
+                )
+                return
+            _log_ui_action_to_file("System", "Hard Refresh UI", "mode=client_reload")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "mode": "client_reload",
+                    "reloaded": False,
+                    "url": refresh_url,
+                },
+                status=200,
+                no_cache=True,
+            )
+            return
+
         if route == "/api/compute/settings" and isinstance(payload, dict):
             from Core.compute_backend import probe_system_hardware, save_compute_settings
             saved_cs = save_compute_settings(payload)
@@ -13041,6 +13084,12 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
             return
         except Exception as e:
             print(f"  [Window] pywebview unavailable ({e}); trying standalone Edge Desktop App window...")
+            _log_master_safe(
+                "WEBVIEW_INIT_ERROR",
+                f"pywebview unavailable: {e}",
+                level="WARNING",
+                extra={"error": str(e), "traceback": traceback.format_exc()[-1500:]},
+            )
 
         # Mode 2: Standalone Chromeless Desktop Window via MS Edge --app (not Chrome!)
         edge_exe = _find_edge_executable()
@@ -13048,7 +13097,7 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
             profile_dir = RUNTIME_DIR / ".desktop_app_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
             print(f"  [Window] Opening Standalone Desktop App Window via Edge --app ({edge_exe})...")
-            subprocess.Popen(
+            edge_proc = subprocess.Popen(
                 [
                     edge_exe,
                     f"--app={url}",
@@ -13059,6 +13108,12 @@ def launch_zero_node_python_react_server(port: int = 5000, force_browser: bool =
                 ],
                 cwd=str(HUB_DIR),
             )
+            try:
+                from Core.memory_manager import register_frontend_pid
+
+                register_frontend_pid(edge_proc.pid)
+            except Exception:
+                pass
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

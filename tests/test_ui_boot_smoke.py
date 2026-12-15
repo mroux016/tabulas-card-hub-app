@@ -170,7 +170,15 @@ def _seed_isolated_ui_smoke_dataset(base_dir: Path, set_lib: Path) -> dict[str, 
             "Stack_Seq": "1",
         }
     )
-    pd.DataFrame([b_row]).to_csv(batch_dir / "Batch_Manifest.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([b_row]).to_csv(batch_dir / "Batch_Inventory_Manifest.csv", index=False, encoding="utf-8-sig")
+    from PIL import Image
+
+    Image.new("RGB", (200, 280), (40, 120, 200)).save(batch_dir / "2000001_F.png", format="PNG")
+    Image.new("RGB", (200, 280), (60, 130, 190)).save(batch_dir / "2000001_B.png", format="PNG")
+    (batch_dir / "batch_items_metadata.json").write_text(
+        json.dumps({"2000001": {"sku": "2000001", "batch_name": "Smoke_Batch_001", "queue_order": 1}}),
+        encoding="utf-8",
+    )
 
     return {
         "inv_file": inv_file,
@@ -368,12 +376,13 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
     browser_exe = chrome_exe if chrome_exe.exists() else (edge_exe if edge_exe.exists() else None)
 
     base_url = str(isolated_ui_boot_server["base_url"])
-    expected_version = str(app_version.APP_VERSION).strip()
-    assert expected_version == "0.29.0-beta.11"
+    expected_version = str(app_version.DEFAULT_FALLBACK_VERSION).strip()
+    assert str(app_version.APP_VERSION).strip() == expected_version
 
     page_errors: list[str] = []
     console_errors: list[str] = []
     client_error_reports: list[str] = []
+    cleanup_preview_requests: list[str] = []
 
     with playwright_sync.sync_playwright() as p:
         launch_kwargs: dict[str, Any] = {"headless": True}
@@ -382,10 +391,13 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
         browser = p.chromium.launch(**launch_kwargs)
         try:
             context = browser.new_context(viewport={"width": 1440, "height": 900})
+            context.add_init_script("try { window.localStorage.setItem('tabulas_dev_mode', 'true'); } catch (_) {}")
 
             def _route_handler(route) -> None:
                 url = route.request.url
                 if url.startswith(base_url):
+                    if "/api/dev/checklist-cleanup/preview" in url:
+                        cleanup_preview_requests.append(url)
                     route.continue_()
                     return
                 if "tailwindcss" in url or url.endswith(".js"):
@@ -431,17 +443,26 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
             assert "Tabulas" in root_text
             assert expected_version in root_text
 
-            # Smoke-navigate into Batch Scan Processor (exercises Step1BToolbar + dynamicSetsNewestFirst)
-            # and Checklist Builder (exercises Tracked Sets health & handlers).
-            for nav_label in ("Batch Scan Processor", "Checklist Builder"):
+            # Smoke-navigate into Batch Scan Processor (exercises Step1BToolbar + Uncommitted Batch Review),
+            # Checklist Builder (exercises Tracked Sets health & handlers),
+            # Live Monitor, and Developer Tools (asserting zero auto-scan preview on mount).
+            for nav_label in ("Batch Scan Processor", "Checklist Builder", "Live Monitor", "🧪 Dev"):
                 btn = page.locator(f"button:has-text('{nav_label}')").first
                 if btn.count() > 0 and btn.is_visible():
                     btn.click()
-                    page.wait_for_timeout(300)
+                    page.wait_for_timeout(350)
                     nav_root_text = page.evaluate("() => (document.getElementById('root')?.innerText || '')")
                     assert "React Root Render Error" not in nav_root_text, (
                         f"React Root Render Error after clicking {nav_label}:\n{nav_root_text[:800]}"
                     )
+                    if nav_label == "Batch Scan Processor":
+                        assert page.locator("[data-testid='stack-selected-cards-btn']").count() > 0
+                    if nav_label == "🧪 Dev":
+                        assert "Loaded Caches Summary" in nav_root_text
+                        assert "Worker Subprocesses" in nav_root_text
+                        assert cleanup_preview_requests == [], (
+                            f"DevToolsChecklistCleanupPanel auto-scanned on mount: {cleanup_preview_requests}"
+                        )
                     assert page_errors == [], f"Uncaught page errors after {nav_label}: {page_errors}"
                     assert console_errors == [], f"Console errors after {nav_label}: {console_errors}"
                     assert client_error_reports == [], f"Client errors after {nav_label}: {client_error_reports}"

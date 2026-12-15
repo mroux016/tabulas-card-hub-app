@@ -480,7 +480,7 @@ def test_item6_unified_jobs_etag_cooldown_checklist_log_rotation_and_no_fitz(tmp
     # Zero fitz imports remain in repo
     import subprocess
 
-    proc = subprocess.run(["git", "grep", "-n", "-E", "(import fitz|from fitz)"], cwd=str(REPO_ROOT), capture_output=True, text=True)
+    proc = subprocess.run(["git", "grep", "-n", "-E", r"^\s*(import fitz|from fitz)"], cwd=str(REPO_ROOT), capture_output=True, text=True)
     assert proc.stdout.strip() == ""
 
     # Presweep tombstone written on time-budget abort so subsequent 32-card slices do not loop

@@ -600,33 +600,50 @@ def _detect_frontend_process(server_pid: int, server_context: Optional[dict[str,
     if _psutil is not None and _is_pid_alive(server_pid):
         try:
             srv_proc = _psutil.Process(server_pid)
-            for ch in srv_proc.children(recursive=False):
+            webview_children = []
+            edge_app_cand = None
+            for ch in srv_proc.children(recursive=True):
                 cname = str(ch.name() or "").lower()
                 if "msedgewebview2" in cname:
-                    rss_mb, priv_mb = _get_process_memory_mb(ch.pid)
-                    return {
-                        "detected": True,
-                        "pid": int(ch.pid),
-                        "rss_mb": rss_mb,
-                        "private_mb": priv_mb,
-                        "mode": "pywebview",
-                    }
-                if cname in ("msedge.exe", "msedge", "chrome.exe", "chrome"):
+                    webview_children.append(ch)
+                elif edge_app_cand is None and cname in ("msedge.exe", "msedge", "chrome.exe", "chrome"):
                     cmd_s = " ".join(str(x) for x in (ch.cmdline() or [])).lower()
                     if "--app=" in cmd_s and ("127.0.0.1" in cmd_s or "localhost" in cmd_s):
-                        rss_mb, priv_mb = _get_process_memory_mb(ch.pid)
-                        return {
-                            "detected": True,
-                            "pid": int(ch.pid),
-                            "rss_mb": rss_mb,
-                            "private_mb": priv_mb,
-                            "mode": "edge_app",
-                        }
+                        edge_app_cand = ch
+            if webview_children:
+                sum_rss = 0.0
+                sum_priv = 0.0
+                for wch in webview_children:
+                    w_rss, w_priv = _get_process_memory_mb(wch.pid)
+                    sum_rss += float(w_rss or 0.0)
+                    sum_priv += float(w_priv or 0.0)
+                return {
+                    "detected": True,
+                    "pid": int(webview_children[0].pid),
+                    "rss_mb": round(sum_rss, 2),
+                    "private_mb": round(sum_priv, 2),
+                    "mode": "pywebview",
+                }
+            if edge_app_cand is not None:
+                rss_mb, priv_mb = _get_process_memory_mb(edge_app_cand.pid)
+                return {
+                    "detected": True,
+                    "pid": int(edge_app_cand.pid),
+                    "rss_mb": rss_mb,
+                    "private_mb": priv_mb,
+                    "mode": "edge_app",
+                }
         except Exception:
             pass
 
-    hub_mod = sys.modules.get("launch_tabulas_hub")
-    if hub_mod is not None and getattr(hub_mod, "_ACTIVE_WEBVIEW_WINDOW", None) is not None:
+    webview_inproc = bool((server_context or {}).get("webview_active"))
+    if not webview_inproc:
+        for mod_name in ("launch_tabulas_hub", "__main__"):
+            hub_mod = sys.modules.get(mod_name)
+            if hub_mod is not None and getattr(hub_mod, "_ACTIVE_WEBVIEW_WINDOW", None) is not None:
+                webview_inproc = True
+                break
+    if webview_inproc:
         return {
             "detected": True,
             "pid": server_pid,

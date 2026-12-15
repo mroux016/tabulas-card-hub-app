@@ -3,6 +3,29 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.12",
+      "date": "2026-12-14",
+      "title": "Wave 2 (Phases A & B): Multifeed/OCR & Bulk Set Rename Fixes, Fast Commit/Template Paths, Stack Selected Cards, Dedicated Review/Inventory Columns, Unified Live Monitor & Native WebView Hard Refresh",
+      "summary": "Wave 2 Phase A backend + Phase B frontend, native WebView/hard-refresh, and 100% route coverage release for v0.29.0-beta.12: hardens multifeed allowlist persistence, PIL post-OCR skip, SKU reuse, and duplicate stat-table filtering; fixes Subset='True' boolean literal leakage, manual centering override preservation, and NTFS case-only Set renames; eliminates template substitution on Base/missing checklist pairs and speeds up Phase-1 commits (O(K) Copy_Number + deferred Phase-2 sales strategy); adds POST /api/batches/stack-selected and wires the Stack Selected Cards toolbar button; gives Uncommitted Batch Review and Unified Inventory dedicated Actions and Mailing columns; fixes Bulk Edit defaults, Lookup double fan-out throttling, DevToolsChecklistCleanupPanel mount scan, and persistInventoryToDisk re-entrancy; unifies /api/jobs/live background/utility tasks, top-bar pills, and cache-summary wrapping; fixes _detect_frontend_process() and adds in-place POST /api/system/hard-refresh for pywebview; and reaches 0 uncovered routes with extended Playwright UI boot smoke coverage.",
+      "sections": {
+        "Bug Fixes": [
+          "Multifeed Allowlist, Post-OCR PIL Skip & Stat-Table Filtering (Core/multifeed_detector.py, Core/batch_processor.py, Core/review_api_helpers.py): Persisted multifeed allowlists cleanly, skipped post-OCR PIL.Image multifeed checks, preserved SKU reuse without counter decrement, and tightened duplicate_stat_table_headers.",
+          "Subset='True' Guard, Manual Centering & Case-Only Set Rename (Core/review_api_helpers.py, Core/database.py, App.jsx): Guarded apply_manifest_overrides_and_rename against boolean literal Subset='True', preserved Centering_Manual_Override, and fixed NTFS 2-step case-safe Set renames.",
+          "Bulk Edit Modal Defaults & Lookup Fan-Out Throttle (App.jsx): Defaulted bulkEnSubset to false (preserving the 1-click green Set -> Base action), pre-filled common Set, rejected blank Set when checked, removed .slice(0, 300) datalist truncation, removed render-time prefetchCardParallelsMap inside gSlice.map(), added MAX_CONCURRENT=4 queue + negative memoization, and gated /api/templates/lookup behind in-flight card-parallels-map.",
+          "DevTools Mount Scan & Inventory Save Guard (App.jsx): Switched DevToolsChecklistCleanupPanel mount to rules-only GET /api/dev/checklist-cleanup/rules (explicit Scan button for preview) and added invSaveInFlightRef guard to persistInventoryToDisk.",
+          "Native WebView Detection & In-Place Hard Refresh (Core/memory_manager.py, launch_tabulas_hub.py, App.jsx): Updated _detect_frontend_process() to check launch_tabulas_hub/__main__, server_context['webview_active'], and recursive msedgewebview2.exe children; registered Mode 2 Edge --app PID and logged Mode 1 pywebview init exceptions; added POST /api/system/hard-refresh reloading _ACTIVE_WEBVIEW_WINDOW in-place without launching Chrome."
+        ],
+        "Features & Improvements": [
+          "Stack Selected Cards End-to-End (Core/review_api_helpers.py, launch_tabulas_hub.py, App.jsx): Added stack_selected_batch_cards() + POST /api/batches/stack-selected (merge_stacks, create_stack, add_to_stack, mixed) and wired the Stack Selected Cards toolbar button in Uncommitted Batch Review.",
+          "Unified Live Monitor, Top-Bar Pills & Overflow Fixes (Core/health_checks.py, App.jsx): Streamed all /api/jobs/live background/utility tasks and Phase-2 commits into Active Processes and Monitor logs; added liveJobsInFlightRef + 5s AbortController timeout and whitespace-pre-wrap break-words on live-log-drawer; widened and deduplicated top-bar pills; and wrapped Loaded Caches Summary & Worker Subprocesses in scrollable min-w-0 overflow-hidden containers.",
+          "100% Route Coverage & Dynamic UI Boot Smoke (tests/test_bughunt_all_endpoints.py, tests/test_ui_boot_smoke.py): Added coverage for POST /api/batches/stack-selected, POST /api/system/hard-refresh, and all 5 /api/review/guided/* routes (0 uncovered routes); synced UI smoke test dynamically to DEFAULT_FALLBACK_VERSION and extended Playwright navigation to Uncommitted Batch Review, Live Monitor, and Developer Tools."
+        ],
+        "UI & Workflow": [
+          "Dedicated Actions & Mailing Columns (App.jsx): Moved inline CardSight/Park/Delete buttons into a dedicated Actions column in Uncommitted Batch Review (widening BatchRowParallelCell from w-40 to w-full), split Mailing out of Action in Unified Inventory Flat SKUs, and widened Actions in Inventory Stacks."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.11",
       "date": "2026-12-14",
       "title": "Wave 1 (Phases A & B): RAM Leak Fix, Strict Scope + Image Variation(s), Bulk Batch Editor, Guided Review Rarity/Filters, Tracked Sets Recovery & Pack Odds UI",
