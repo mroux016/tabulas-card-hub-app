@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
+import json
+import math
 import os
 import re
 import signal
@@ -9,7 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -22,6 +25,10 @@ _SPAWNED_WIREPROXY_PIDS: set[int] = set()
 _PIDS_LOCK = threading.Lock()
 _LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
+
+PROXY_QUARANTINE_COOLDOWNS_S: tuple[int, ...] = (900, 1800, 3600)  # 15m -> 30m -> 60m
+PROXY_QUARANTINE_STRIKE_DECAY_S: float = 6 * 3600.0
+_QUARANTINE_LOCK = threading.RLock()
 
 
 def normalize_proxy_url(proxy_url: str) -> str:
@@ -183,6 +190,12 @@ def discover_wireproxy_configs(proxy_dir: Optional[str | Path] = None) -> dict:
     `http(s)/socks5://<host>:<port> -> conf_path`.
     """
     pdir = Path(proxy_dir) if proxy_dir is not None else Path(cfg.PROXY_DIR)
+    if proxy_dir is None and (not pdir.is_dir() or (not (pdir / "wireproxy.exe").is_file() and not any(pdir.glob("wp*.conf")))):
+        for cand_root in (cfg.get_live_base_dir(), Path(cfg.BASE_DIR)):
+            cand_pdir = Path(cand_root) / "Proxy"
+            if cand_pdir.is_dir() and ((cand_pdir / "wireproxy.exe").is_file() or any(cand_pdir.glob("wp*.conf"))):
+                pdir = cand_pdir
+                break
     exe_path = pdir / "wireproxy.exe"
     proxies: dict[str, str] = {}
     configs: dict[str, dict] = {}
@@ -494,6 +507,347 @@ def _attach_profile_metadata(results: list[dict], pool: list[str], configs: Opti
     return profiles_map
 
 
+def get_proxy_quarantine_path(quarantine_file: Optional[str | Path] = None) -> Path:
+    """Resolves `Cache/System/proxy_quarantine.json` honoring sandbox & test overrides."""
+    if quarantine_file is not None:
+        return Path(quarantine_file)
+    live_base = Path(cfg.get_live_base_dir())
+    raw_p = live_base / "Cache" / "System" / "proxy_quarantine.json"
+    return cfg.resolve_sandbox_write_path(raw_p)
+
+
+def format_cooldown_eta(remaining_seconds: int, now: Optional[float] = None) -> str:
+    """Formats a remaining cooldown duration with wall-clock ETA."""
+    rem = max(0, int(remaining_seconds or 0))
+    now_ts = float(now if now is not None else time.time())
+    eta_dt = datetime.fromtimestamp(now_ts + rem)
+    mins, secs = divmod(rem, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        dur_s = f"{hrs}h {mins}m {secs}s"
+    elif mins > 0:
+        dur_s = f"{mins}m {secs}s"
+    else:
+        dur_s = f"{secs}s"
+    return f"{dur_s} (ETA {eta_dt.strftime('%H:%M:%S')})"
+
+
+def load_proxy_quarantine(
+    quarantine_file: Optional[str | Path] = None,
+    now: Optional[float] = None,
+) -> dict[str, Any]:
+    """Loads persisted proxy WAF quarantine state safely under lock."""
+    _ = now
+    target = get_proxy_quarantine_path(quarantine_file)
+    lock_p = target.with_suffix(".json.lock")
+    with _QUARANTINE_LOCK, cfg.interprocess_file_lock(lock_p):
+        if target.exists():
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    profs = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+                    clean_profs: dict[str, dict[str, Any]] = {}
+                    for k, v in profs.items():
+                        norm_k = normalize_proxy_url(str(k or ""))
+                        if norm_k and isinstance(v, dict):
+                            clean_profs[norm_k] = dict(v)
+                    return {
+                        "schema_version": 1,
+                        "updated_at": float(raw.get("updated_at") or 0.0),
+                        "profiles": clean_profs,
+                    }
+            except Exception:
+                pass
+    return {"schema_version": 1, "updated_at": 0.0, "profiles": {}}
+
+
+def save_proxy_quarantine(
+    state: dict[str, Any],
+    quarantine_file: Optional[str | Path] = None,
+) -> Path:
+    """Atomically persists `Cache/System/proxy_quarantine.json` via `.tmp` + `os.replace`."""
+    target = get_proxy_quarantine_path(quarantine_file)
+    lock_p = target.with_suffix(".json.lock")
+    payload = {
+        "schema_version": 1,
+        "updated_at": float(state.get("updated_at") or time.time()),
+        "profiles": dict(state.get("profiles") or {}),
+    }
+    with _QUARANTINE_LOCK, cfg.interprocess_file_lock(lock_p):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cfg.atomic_write_text(target, json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return target
+
+
+def get_proxy_quarantine_info(
+    proxy_url: str,
+    *,
+    state: Optional[dict[str, Any]] = None,
+    quarantine_file: Optional[str | Path] = None,
+    now: Optional[float] = None,
+) -> dict[str, Any]:
+    """Returns per-proxy quarantine status and remaining cooldown seconds."""
+    norm_url = normalize_proxy_url(proxy_url)
+    now_ts = float(now if now is not None else time.time())
+    if not norm_url:
+        return {
+            "proxy_url": "",
+            "quarantined": False,
+            "remaining_seconds": 0,
+            "strikes": 0,
+            "cooldown_seconds": 0,
+            "quarantined_at": 0.0,
+            "quarantined_until": 0.0,
+            "reason": "",
+        }
+    st = state if isinstance(state, dict) else load_proxy_quarantine(quarantine_file=quarantine_file, now=now_ts)
+    ent = (st.get("profiles") or {}).get(norm_url)
+    if not isinstance(ent, dict):
+        return {
+            "proxy_url": norm_url,
+            "quarantined": False,
+            "remaining_seconds": 0,
+            "strikes": 0,
+            "cooldown_seconds": 0,
+            "quarantined_at": 0.0,
+            "quarantined_until": 0.0,
+            "reason": "",
+        }
+    q_until = float(ent.get("quarantined_until") or 0.0)
+    q_at = float(ent.get("quarantined_at") or 0.0)
+    strikes = max(0, int(ent.get("strikes") or 0))
+    cd_s = max(0, int(ent.get("cooldown_seconds") or 0))
+    reason = str(ent.get("reason") or "")
+    rem = max(0, int(math.ceil(q_until - now_ts))) if q_until > now_ts else 0
+    is_active = rem > 0
+    return {
+        "proxy_url": norm_url,
+        "quarantined": is_active,
+        "remaining_seconds": rem,
+        "strikes": strikes,
+        "cooldown_seconds": cd_s,
+        "quarantined_at": q_at,
+        "quarantined_until": q_until,
+        "reason": reason,
+    }
+
+
+def quarantine_proxy_profile(
+    proxy_url: str,
+    reason: str = "Cloudflare WAF hardblock",
+    *,
+    quarantine_file: Optional[str | Path] = None,
+    now: Optional[float] = None,
+    configs: Optional[dict] = None,
+    proxy_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """
+    Quarantines a proxy profile on Cloudflare WAF `[HARDBLOCK]` / `403_cf_block`
+    with escalating cooldowns (`15m` -> `30m` -> `60m`) persisted atomically.
+    """
+    norm_url = normalize_proxy_url(proxy_url)
+    now_ts = float(now if now is not None else time.time())
+    if not norm_url:
+        return {
+            "proxy_url": "",
+            "quarantined": False,
+            "remaining_seconds": 0,
+            "strikes": 0,
+            "cooldown_seconds": 0,
+            "quarantined_at": 0.0,
+            "quarantined_until": 0.0,
+            "reason": "",
+        }
+    target = get_proxy_quarantine_path(quarantine_file)
+    lock_p = target.with_suffix(".json.lock")
+    with _QUARANTINE_LOCK, cfg.interprocess_file_lock(lock_p):
+        st = load_proxy_quarantine(quarantine_file=target, now=now_ts)
+        profs = st.setdefault("profiles", {})
+        prev = profs.get(norm_url)
+        if isinstance(prev, dict):
+            prev_until = float(prev.get("quarantined_until") or 0.0)
+            if (now_ts - prev_until) <= PROXY_QUARANTINE_STRIKE_DECAY_S:
+                strikes = max(1, int(prev.get("strikes") or 0) + 1)
+            else:
+                strikes = 1
+        else:
+            strikes = 1
+
+        cd_idx = min(strikes - 1, len(PROXY_QUARANTINE_COOLDOWNS_S) - 1)
+        cooldown_s = int(PROXY_QUARANTINE_COOLDOWNS_S[cd_idx])
+        prof_meta = resolve_proxy_profile_label(norm_url, configs=configs, proxy_dir=proxy_dir)
+        entry = {
+            "proxy_url": norm_url,
+            "profile_id": prof_meta["id"],
+            "profile_name": prof_meta["name"],
+            "strikes": strikes,
+            "cooldown_seconds": cooldown_s,
+            "quarantined_at": now_ts,
+            "quarantined_until": now_ts + float(cooldown_s),
+            "reason": str(reason or "Cloudflare WAF hardblock").strip(),
+        }
+        profs[norm_url] = entry
+        st["updated_at"] = now_ts
+        save_proxy_quarantine(st, quarantine_file=target)
+    return {**entry, "quarantined": True, "remaining_seconds": cooldown_s}
+
+
+def clear_proxy_quarantine(
+    proxy_url: Optional[str] = None,
+    *,
+    quarantine_file: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Clears quarantine state for `proxy_url` (or all proxies when `proxy_url` is None)."""
+    target = get_proxy_quarantine_path(quarantine_file)
+    lock_p = target.with_suffix(".json.lock")
+    with _QUARANTINE_LOCK, cfg.interprocess_file_lock(lock_p):
+        st = load_proxy_quarantine(quarantine_file=target)
+        if proxy_url is None:
+            st["profiles"] = {}
+        else:
+            norm_url = normalize_proxy_url(proxy_url)
+            st.setdefault("profiles", {}).pop(norm_url, None)
+        st["updated_at"] = time.time()
+        save_proxy_quarantine(st, quarantine_file=target)
+        return st
+
+
+def record_proxy_healthy_success(
+    proxy_url: str,
+    *,
+    quarantine_file: Optional[str | Path] = None,
+    now: Optional[float] = None,
+) -> None:
+    """Resets expired strike history after a proxy proves healthy on TCDB."""
+    norm_url = normalize_proxy_url(proxy_url)
+    if not norm_url:
+        return
+    now_ts = float(now if now is not None else time.time())
+    target = get_proxy_quarantine_path(quarantine_file)
+    lock_p = target.with_suffix(".json.lock")
+    with _QUARANTINE_LOCK, cfg.interprocess_file_lock(lock_p):
+        st = load_proxy_quarantine(quarantine_file=target, now=now_ts)
+        profs = st.get("profiles") or {}
+        ent = profs.get(norm_url)
+        if isinstance(ent, dict) and float(ent.get("quarantined_until") or 0.0) <= now_ts:
+            profs.pop(norm_url, None)
+            st["updated_at"] = now_ts
+            save_proxy_quarantine(st, quarantine_file=target)
+
+
+def select_best_available_proxy(
+    configured_pool: Iterable[str] | str | None,
+    *,
+    preferred_index: int = 0,
+    quarantine_file: Optional[str | Path] = None,
+    now: Optional[float] = None,
+    health_scores: Optional[dict[str, float]] = None,
+) -> dict[str, Any]:
+    """
+    Partitions `configured_pool` into non-quarantined vs quarantined profiles,
+    routing to the healthiest non-quarantined profile first, or returning
+    `all_quarantined=True` with the earliest cooldown ETA if all are quarantined.
+    """
+    pool = _dedupe_pool(configured_pool)
+    now_ts = float(now if now is not None else time.time())
+    st = load_proxy_quarantine(quarantine_file=quarantine_file, now=now_ts)
+    q_map: dict[str, dict[str, Any]] = {}
+    available_indexed: list[tuple[int, str, dict[str, Any]]] = []
+    quarantined_list: list[dict[str, Any]] = []
+
+    for idx, p_url in enumerate(pool):
+        info = get_proxy_quarantine_info(p_url, state=st, now=now_ts)
+        q_map[p_url] = info
+        if info["quarantined"]:
+            quarantined_list.append(info)
+        else:
+            available_indexed.append((idx, p_url, info))
+
+    if available_indexed:
+        n_pool = max(1, len(pool))
+        pref = int(preferred_index or 0) % n_pool
+        scores = health_scores or {}
+
+        def _rank_key(item: tuple[int, str, dict[str, Any]]) -> tuple[int, float, int]:
+            idx, p_url, info = item
+            ent = (st.get("profiles") or {}).get(p_url) or {}
+            q_until = float(ent.get("quarantined_until") or 0.0)
+            recent_strikes = (
+                int(info.get("strikes") or 0)
+                if q_until > 0.0 and (now_ts - q_until) <= PROXY_QUARANTINE_STRIKE_DECAY_S
+                else 0
+            )
+            penalty = float(scores.get(p_url, 0.0) or 0.0)
+            rr_dist = (idx - pref) % n_pool
+            return (recent_strikes, penalty, rr_dist)
+
+        available_indexed.sort(key=_rank_key)
+        ranked = [item[1] for item in available_indexed]
+        return {
+            "selected_proxy": ranked[0],
+            "available_proxies": ranked,
+            "quarantined_proxies": quarantined_list,
+            "all_quarantined": False,
+            "min_cooldown_remaining_s": 0,
+            "next_available_at": 0.0,
+            "cooldown_eta_str": "",
+            "quarantine_map": q_map,
+        }
+
+    if pool and quarantined_list:
+        soonest_until = min(float(q["quarantined_until"]) for q in quarantined_list)
+        min_rem = max(1, int(math.ceil(soonest_until - now_ts)))
+        return {
+            "selected_proxy": "",
+            "available_proxies": [],
+            "quarantined_proxies": quarantined_list,
+            "all_quarantined": True,
+            "min_cooldown_remaining_s": min_rem,
+            "next_available_at": soonest_until,
+            "cooldown_eta_str": format_cooldown_eta(min_rem, now=now_ts),
+            "quarantine_map": q_map,
+        }
+
+    return {
+        "selected_proxy": "",
+        "available_proxies": [],
+        "quarantined_proxies": [],
+        "all_quarantined": False,
+        "min_cooldown_remaining_s": 0,
+        "next_available_at": 0.0,
+        "cooldown_eta_str": "",
+        "quarantine_map": q_map,
+    }
+
+
+def _attach_quarantine_metadata(
+    results: list[dict],
+    pool: list[str],
+    quarantine_file: Optional[str | Path] = None,
+    now: Optional[float] = None,
+) -> tuple[dict[str, dict[str, Any]], bool, int]:
+    """Attaches per-proxy quarantine state & remaining cooldown seconds to status results."""
+    now_ts = float(now if now is not None else time.time())
+    st = load_proxy_quarantine(quarantine_file=quarantine_file, now=now_ts)
+    q_map: dict[str, dict[str, Any]] = {}
+    for p in pool:
+        q_map[p] = get_proxy_quarantine_info(p, state=st, now=now_ts)
+    for res in results:
+        p_url = normalize_proxy_url(str(res.get("proxy") or ""))
+        info = q_map.get(p_url) or get_proxy_quarantine_info(p_url, state=st, now=now_ts)
+        if p_url:
+            q_map[p_url] = info
+        res["quarantined"] = bool(info["quarantined"])
+        res["quarantine_remaining_seconds"] = int(info["remaining_seconds"])
+        res["quarantine_strikes"] = int(info["strikes"])
+        res["quarantine_until"] = float(info["quarantined_until"])
+        res["quarantine_reason"] = str(info["reason"])
+    active_rems = [int(v["remaining_seconds"]) for v in q_map.values() if v.get("quarantined")]
+    all_q = bool(pool) and all(bool(q_map.get(p, {}).get("quarantined")) for p in pool)
+    min_rem = min(active_rems) if all_q and active_rems else 0
+    return q_map, all_q, min_rem
+
+
 def ensure_proxies_ready(
     configured_pool: Iterable[str] | str | None,
     proxy_dir: Optional[str | Path] = None,
@@ -510,7 +864,16 @@ def ensure_proxies_ready(
     local_proxies = [p for p in pool if is_localhost_proxy(p)]
     if not local_proxies:
         profiles_map = _attach_profile_metadata([], pool, configs={})
-        return {"healthy_proxies": list(pool), "results": [], "relaunched": False, "profiles": profiles_map}
+        q_map, all_q, min_rem = _attach_quarantine_metadata([], pool)
+        return {
+            "healthy_proxies": list(pool),
+            "results": [],
+            "relaunched": False,
+            "profiles": profiles_map,
+            "quarantine": q_map,
+            "all_quarantined": all_q,
+            "min_cooldown_remaining_s": min_rem,
+        }
 
     disc = discover_wireproxy_configs(proxy_dir=proxy_dir)
     disc_configs = disc.get("configs", {})
@@ -521,11 +884,15 @@ def ensure_proxies_ready(
         results = [validate_proxy(p, timeout=validate_timeout) for p in local_proxies]
         if all(r.get("ok") for r in results):
             profiles_map = _attach_profile_metadata(results, pool, configs=disc_configs)
+            q_map, all_q, min_rem = _attach_quarantine_metadata(results, pool)
             return {
                 "healthy_proxies": list(pool),
                 "results": results,
                 "relaunched": False,
                 "profiles": profiles_map,
+                "quarantine": q_map,
+                "all_quarantined": all_q,
+                "min_cooldown_remaining_s": min_rem,
             }
 
     healthy_local = {r["proxy"] for r in results if r.get("ok")}
@@ -571,6 +938,7 @@ def ensure_proxies_ready(
 
     results = [validate_proxy(p, timeout=validate_timeout) for p in local_proxies]
     profiles_map = _attach_profile_metadata(results, pool, configs=disc_configs)
+    q_map, all_q, min_rem = _attach_quarantine_metadata(results, pool)
     ok_map = {r["proxy"]: bool(r.get("ok")) for r in results}
     healthy_proxies = [p for p in pool if (not is_localhost_proxy(p)) or ok_map.get(p, False)]
     return {
@@ -578,6 +946,9 @@ def ensure_proxies_ready(
         "results": results,
         "relaunched": relaunched,
         "profiles": profiles_map,
+        "quarantine": q_map,
+        "all_quarantined": all_q,
+        "min_cooldown_remaining_s": min_rem,
     }
 
 
@@ -591,5 +962,13 @@ def get_proxies_status(
     disc_configs = discover_wireproxy_configs(proxy_dir=proxy_dir).get("configs", {}) if any(is_localhost_proxy(p) for p in pool) else {}
     results = [validate_proxy(p, timeout=timeout) for p in pool]
     profiles_map = _attach_profile_metadata(results, pool, configs=disc_configs)
+    q_map, all_q, min_rem = _attach_quarantine_metadata(results, pool)
     healthy = [r["proxy"] for r in results if r.get("ok")]
-    return {"healthy_proxies": healthy, "results": results, "profiles": profiles_map}
+    return {
+        "healthy_proxies": healthy,
+        "results": results,
+        "profiles": profiles_map,
+        "quarantine": q_map,
+        "all_quarantined": all_q,
+        "min_cooldown_remaining_s": min_rem,
+    }

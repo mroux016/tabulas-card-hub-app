@@ -102,11 +102,18 @@ from Core.config import (
     strip_accents,
 )
 from Core.proxy_manager import (
+    clear_proxy_quarantine,
     discover_wireproxy_configs,
     ensure_proxies_ready,
+    format_cooldown_eta,
     format_proxy_profile_display,
+    get_proxy_quarantine_info,
     is_localhost_proxy,
+    load_proxy_quarantine,
+    quarantine_proxy_profile,
+    record_proxy_healthy_success,
     resolve_proxy_profile_label,
+    select_best_available_proxy,
 )
 from Core.rate_learner import get_rate_learner
 from Core.tcdb_directory import (
@@ -397,6 +404,121 @@ def get_live_scraper_monitor_meta() -> dict:
     }
 
 
+def _resolve_session_proxy_url(req_session) -> str:
+    """Extracts the raw proxy URL bound to `req_session`, or empty string when direct."""
+    if req_session is None:
+        return ""
+    px = str(getattr(req_session, "_active_proxy", "") or "").strip()
+    if px:
+        return px
+    sess_proxies = getattr(req_session, "proxies", None) or {}
+    if isinstance(sess_proxies, dict):
+        return str(sess_proxies.get("https") or sess_proxies.get("http") or "").strip()
+    return ""
+
+
+def _quarantine_active_proxy(
+    proxy_url: str,
+    reason: str,
+    configs: Optional[dict] = None,
+) -> dict:
+    """Quarantines `proxy_url` in `Cache/System/proxy_quarantine.json` with escalating cooldown."""
+    px = str(proxy_url or "").strip()
+    if not px:
+        return {"quarantined": False, "proxy_url": "", "remaining_seconds": 0, "strikes": 0}
+    try:
+        q_ent = quarantine_proxy_profile(px, reason=reason, configs=configs)
+        prof = resolve_proxy_profile_label(px, configs=configs)
+        disp = format_proxy_profile_display(prof)
+        mins = float(q_ent.get("cooldown_seconds") or 0) / 60.0
+        strikes = int(q_ent.get("strikes") or 1)
+        log_msg(
+            f"  ⏳ [Proxy] [QUARANTINE] Profile '{disp}' quarantined for {mins:.0f}m "
+            f"(strike #{strikes}, reason={reason})"
+        )
+        _record_proxy_event(f"QUARANTINE: {disp} ({mins:.0f}m, strike #{strikes})")
+        return q_ent
+    except Exception:
+        return {"quarantined": False, "proxy_url": px, "remaining_seconds": 0, "strikes": 0}
+
+
+def initialize_configured_proxy(
+    proxy_pool: Optional[list[str]] = None,
+    *,
+    launch_local: bool = True,
+    proxy_dir: Optional[Union[str, Path]] = None,
+    reason: str = "startup auto-init",
+) -> dict:
+    """
+    Auto-attaches the healthiest non-quarantined configured proxy profile at Hub boot
+    or scraper worker start so configured pools never silently remain on Direct (No Proxy).
+    """
+    global _ACTIVE_PROXY_INDEX
+    pool = normalize_proxy_pool(
+        proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
+    )
+    if not pool:
+        return {
+            "attached": False,
+            "proxy_url": "",
+            "profile": get_active_proxy_profile(),
+            "healthy_proxies": [],
+            "all_quarantined": False,
+            "min_cooldown_remaining_s": 0,
+            "cooldown_eta_str": "",
+            "results": [],
+        }
+
+    disc_configs: dict = {}
+    results: list[dict] = []
+    healthy_pool = list(pool)
+    if any(is_localhost_proxy(p) for p in pool):
+        try:
+            disc_configs = discover_wireproxy_configs(proxy_dir=proxy_dir).get("configs", {}) or {}
+        except Exception:
+            disc_configs = {}
+        if launch_local:
+            try:
+                pm_res = ensure_proxies_ready(pool, proxy_dir=proxy_dir)
+                results = list((pm_res or {}).get("results") or [])
+                hp_list = list((pm_res or {}).get("healthy_proxies") or [])
+                if hp_list:
+                    healthy_pool = hp_list
+            except Exception:
+                pass
+
+    sel = select_best_available_proxy(healthy_pool or pool, preferred_index=_ACTIVE_PROXY_INDEX)
+    chosen = str(sel.get("selected_proxy") or "")
+    if chosen:
+        try:
+            _ACTIVE_PROXY_INDEX = (healthy_pool or pool).index(chosen)
+        except ValueError:
+            _ACTIVE_PROXY_INDEX = 0
+        prof = set_active_proxy_profile(chosen, configs=disc_configs, reason=reason)
+        log_msg(f"🌐 [Proxy] Auto-attached configured proxy profile: {prof['display']}")
+        return {
+            "attached": True,
+            "proxy_url": chosen,
+            "profile": prof,
+            "healthy_proxies": list(healthy_pool),
+            "all_quarantined": False,
+            "min_cooldown_remaining_s": 0,
+            "cooldown_eta_str": "",
+            "results": results,
+        }
+
+    return {
+        "attached": False,
+        "proxy_url": "",
+        "profile": get_active_proxy_profile(),
+        "healthy_proxies": list(healthy_pool),
+        "all_quarantined": bool(sel.get("all_quarantined")),
+        "min_cooldown_remaining_s": int(sel.get("min_cooldown_remaining_s") or 0),
+        "cooldown_eta_str": str(sel.get("cooldown_eta_str") or ""),
+        "results": results,
+    }
+
+
 def _resolve_session_proxy_display(req_session, configs: Optional[dict] = None) -> str:
     """Derives the display profile name for a session object, falling back to live monitor metadata."""
     if req_session is not None:
@@ -442,6 +564,10 @@ def reset_proxy_pool_state():
     global _ACTIVE_PROXY_PROFILE, _PROXY_SWITCH_COUNT, _LAST_PROXY_EVENT
     _ACTIVE_PROXY_INDEX = 0
     _LAST_PROXY_SELF_HEAL_TS = 0.0
+    try:
+        clear_proxy_quarantine()
+    except Exception:
+        pass
     with _MONITOR_META_LOCK:
         _ACTIVE_PROXY_PROFILE = _default_direct_proxy_profile()
         _PROXY_SWITCH_COUNT = 0
@@ -1272,10 +1398,44 @@ def connect_session(
         ):
             raise CloudflareEdgeBlockPaused(pause_msg)
 
-    if rotate_profile and len(effective_pool) > 1:
+    full_healthy_pool = list(effective_pool)
+    if full_healthy_pool:
+        pref_idx = (
+            (_ACTIVE_PROXY_INDEX + 1) % len(full_healthy_pool)
+            if (rotate_profile and len(full_healthy_pool) > 1)
+            else (_ACTIVE_PROXY_INDEX % len(full_healthy_pool))
+        )
+        sel = select_best_available_proxy(full_healthy_pool, preferred_index=pref_idx)
+        if sel["all_quarantined"]:
+            eta_s = sel.get("cooldown_eta_str") or format_cooldown_eta(sel.get("min_cooldown_remaining_s", 0))
+            pause_msg = (
+                f"Auto-paused: All {len(full_healthy_pool)} configured proxy profile(s) hard-blocked/quarantined "
+                f"by Cloudflare WAF — earliest cooldown expires in {eta_s}"
+            )
+            log_msg(f"  🛑 {pause_msg}")
+            mark_cloudflare_action_required(reason=pause_msg, proxy_profile=get_active_proxy_profile().get("display", ""))
+            request_auto_pause(pause_msg)
+            if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
+                resumed = wait_if_paused(reason=pause_msg)
+                if resumed:
+                    clear_cloudflare_action_required()
+                    full_healthy_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
+                    sel = select_best_available_proxy(full_healthy_pool, preferred_index=0)
+                    if sel["all_quarantined"]:
+                        raise CloudflareEdgeBlockPaused(pause_msg)
+                else:
+                    raise CloudflareEdgeBlockPaused(pause_msg)
+            else:
+                raise CloudflareEdgeBlockPaused(pause_msg)
+        effective_pool = list(sel["available_proxies"])
+        try:
+            _ACTIVE_PROXY_INDEX = full_healthy_pool.index(effective_pool[0])
+        except ValueError:
+            _ACTIVE_PROXY_INDEX = 0
+    elif rotate_profile and len(effective_pool) > 1:
         _ACTIVE_PROXY_INDEX = (_ACTIVE_PROXY_INDEX + 1) % len(effective_pool)
 
-    cur_proxy_idx = (_ACTIVE_PROXY_INDEX % len(effective_pool)) if effective_pool else 0
+    cur_proxy_idx = 0 if effective_pool else 0
     proxies_tried = 0
     local_proxy_self_healed = False
 
@@ -1377,6 +1537,7 @@ def connect_session(
                                     f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{active_prof['display']}' hit Cloudflare WAF hardblock — consider swapping this profile"
                                 )
                                 _record_proxy_event(f"HARDBLOCK: {active_prof['display']} (Cloudflare WAF)")
+                                _quarantine_active_proxy(active_proxy, "Cloudflare WAF hardblock", configs=discovered_configs)
                                 raise _CloudflareHardBlockError(f"Cloudflare WAF hard block ({title_s or 'HTTP 403'})")
                             if _is_browser_proxy_error(title_s, src_head):
                                 log_msg(
@@ -1459,13 +1620,16 @@ def connect_session(
                         f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{active_prof['display']}' hit Cloudflare hardblock/403 on /Images/Large/ pre-flight — consider swapping this profile"
                     )
                     _record_proxy_event(f"HARDBLOCK: {active_prof['display']} (HTTP 403 pre-flight)")
-                    raise RuntimeError(probe.get("message") or "Pre-flight /Images/Large/ returned HTTP 403")
+                    _quarantine_active_proxy(active_proxy, "403_cf_block", configs=discovered_configs)
+                    raise _CloudflareHardBlockError(probe.get("message") or "Pre-flight /Images/Large/ returned HTTP 403")
                 if probe.get("classification") == "network_error" and _is_local_proxy_connection_refused(probe.get("message", ""), active_proxy):
                     raise _LocalProxyUnreachableError(probe.get("message") or "Local proxy unreachable")
             elif run_preflight and not effective_require_image_probe:
                 log_msg("  ℹ️ Skipping /Images/Large/ pre-flight gate (checklist/HTML-only mode; require_image_probe=False).")
 
             clear_cloudflare_action_required()
+            if active_proxy:
+                record_proxy_healthy_success(active_proxy)
             if existing_session is not None:
                 log_msg("✅ Cloudflare session refreshed in-place!")
             else:
@@ -1540,21 +1704,37 @@ def connect_session(
                 raise CloudflareEdgeBlockPaused(pause_msg)
 
             if isinstance(e, _CloudflareHardBlockError):
-                if effective_pool and (proxies_tried + 1) < len(effective_pool):
-                    proxies_tried += 1
-                    cur_proxy_idx = (cur_proxy_idx + 1) % len(effective_pool)
-                    _ACTIVE_PROXY_INDEX = cur_proxy_idx
-                    rotate_profile = True
-                    active_prof = _switch_active_proxy_profile(
-                        active_prof,
-                        effective_pool[cur_proxy_idx],
-                        configs=discovered_configs,
-                        reason="Cloudflare WAF hardblock",
-                        pool_pos=(cur_proxy_idx + 1, len(effective_pool)),
+                pool_for_q = full_healthy_pool or effective_pool
+                if pool_for_q:
+                    sel_next = select_best_available_proxy(pool_for_q, preferred_index=_ACTIVE_PROXY_INDEX + 1)
+                    if sel_next.get("selected_proxy") and sel_next["selected_proxy"] != active_proxy:
+                        proxies_tried += 1
+                        effective_pool = list(sel_next["available_proxies"])
+                        cur_proxy_idx = 0
+                        try:
+                            _ACTIVE_PROXY_INDEX = pool_for_q.index(effective_pool[0])
+                        except ValueError:
+                            _ACTIVE_PROXY_INDEX = 0
+                        rotate_profile = True
+                        active_prof = _switch_active_proxy_profile(
+                            active_prof,
+                            effective_pool[0],
+                            configs=discovered_configs,
+                            reason="Cloudflare WAF hardblock",
+                            pool_pos=(_ACTIVE_PROXY_INDEX + 1, len(pool_for_q)),
+                        )
+                        time.sleep(min(4, 2 * attempt))
+                        continue
+                    eta_note = ""
+                    if sel_next.get("all_quarantined"):
+                        eta_str = sel_next.get("cooldown_eta_str") or format_cooldown_eta(sel_next.get("min_cooldown_remaining_s", 0))
+                        eta_note = f" (all {len(pool_for_q)} proxy profile(s) quarantined; earliest cooldown expires in {eta_str})"
+                    pause_msg = (
+                        f"Auto-paused after exhausting all {len(pool_for_q)} configured proxies: "
+                        f"IP hard-blocked by Cloudflare WAF{eta_note} — switch VPN node or wait for cooldown, then click Resume"
                     )
-                    time.sleep(min(4, 2 * attempt))
-                    continue
-                pause_msg = "Auto-paused: IP hard-blocked by Cloudflare WAF — switch VPN node or update proxy, then click Resume"
+                else:
+                    pause_msg = "Auto-paused: IP hard-blocked by Cloudflare WAF — switch VPN node or update proxy, then click Resume"
                 mark_cloudflare_action_required(reason=pause_msg, proxy_profile=active_prof["display"])
                 request_auto_pause(pause_msg)
                 if _PAUSE_CHECK_CALLBACK is not None and is_pause_requested():
@@ -1722,6 +1902,7 @@ class CloudflareImageCircuitBreaker:
                 f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare hardblock/403 on {url} — consider swapping this profile"
             )
             _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP 403)")
+            _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "HTTP 403 hardblock")
             log_msg(
                 f"  🛡️ [HTTP 403 Circuit Breaker] Burst #{self.consecutive_blocks} on {url} — "
                 f"Running single stealth-browser re-auth attempt (1/1)..."
@@ -1925,6 +2106,7 @@ def safe_get(
                                 f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare challenge/403 on {clean_url} — consider swapping this profile"
                             )
                             _record_proxy_event(f"HARDBLOCK: {prof_display} (CF challenge)")
+                            _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "CF challenge 200")
                             learner.record_cf_challenge(ep_key)
                             if circuit_breaker is not None:
                                 action = circuit_breaker.handle_block(403, clean_url, req_session)
@@ -1976,6 +2158,7 @@ def safe_get(
                     f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare hardblock/403 on {clean_url} — consider swapping this profile"
                 )
                 _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP 403)")
+                _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "HTTP 403")
                 log_msg(f"  🛡️ [HTTP 403 Forbidden | {elapsed_ms}ms] {clean_url} — Re-authenticating Cloudflare ({net_attempt}/{retries})")
                 connect_session(
                     existing_session=req_session,
@@ -2021,6 +2204,7 @@ def safe_get(
                     learner.record_cf_challenge(ep_key)
                     prof_display = _resolve_session_proxy_display(req_session)
                     _record_proxy_event(f"HARDBLOCK: {prof_display} (CF 503 challenge)")
+                    _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "CF 503 challenge")
                     if circuit_breaker is not None:
                         action = circuit_breaker.handle_block(503, clean_url, req_session)
                         if action == "retry":
@@ -5398,11 +5582,19 @@ def load_catalog(set_folder_name: str) -> dict:
     import Core.config as _c
 
     ensure_directories()
-    fname = f"{sanitize_filename_part(set_folder_name)}_catalog.json"
+    raw_name = str(set_folder_name or "").strip()
+    cand_names = [sanitize_filename_part(raw_name)]
+    alt_title = canonicalize_checklist_set_title(raw_name.replace("_", " ").strip()) if raw_name else ""
+    alt_part = sanitize_filename_part(alt_title) if alt_title else ""
+    if alt_part and alt_part not in cand_names:
+        cand_names.append(alt_part)
+
     cands = []
-    for cand_dir in (_catalog_dir(), SET_LIBRARY_CACHE_DIR):
-        cands.append(_c.resolve_sandbox_read_path(cand_dir / fname))
-        cands.append(cand_dir / fname)
+    for cname in cand_names:
+        fname = f"{cname}_catalog.json"
+        for cand_dir in (_catalog_dir(), SET_LIBRARY_CACHE_DIR):
+            cands.append(_c.resolve_sandbox_read_path(cand_dir / fname))
+            cands.append(cand_dir / fname)
     for path in cands:
         if path.exists():
             try:
@@ -5876,6 +6068,8 @@ def _trigger_visual_cache_refresh(
 def sync_set_library_download_status(
     target_set_name: Optional[str] = None,
     rebuild_master_checklist: bool = True,
+    target_set_names: Optional[list[str] | set[str] | tuple[str, ...]] = None,
+    trigger_visual_cache_refresh: bool = True,
 ) -> dict:
     """
     Single Source of Truth Tracker:
@@ -5883,28 +6077,84 @@ def sync_set_library_download_status(
     images on disk and updates `Front_Downloaded` ('Yes'/'No') and `Back_Downloaded` ('Yes'/'No')
     directly in `Checklists/Set_Checklists/<Set>.csv`, `Checklists/Master_Checklist.csv`, and
     `D:\\Tabulas Set Library\\logs\\<Set>_catalog.json`!
+    When `target_set_name` / `target_set_names` is provided, scopes disk scanning and CSV
+    rewrites strictly to the touched set(s) and skips rebuilding `Master_Checklist.csv` if 0 sets changed.
     """
     ensure_directories()
     t_sync0 = time.time()
+
+    scoped_keys: Optional[set[str]] = None
+    if target_set_names is not None or target_set_name:
+        scoped_keys = set()
+        if target_set_name:
+            sk_one = canonical_set_key(str(target_set_name))
+            if sk_one:
+                scoped_keys.add(sk_one)
+        for tn in (target_set_names or ()):
+            sk_n = canonical_set_key(str(tn or ""))
+            if sk_n:
+                scoped_keys.add(sk_n)
+        if target_set_names is not None and not scoped_keys:
+            return {
+                "updated_sets": 0,
+                "modified_sets": 0,
+                "total_rows": 0,
+                "fronts_downloaded": 0,
+                "backs_downloaded": 0,
+                "missing_backs": 0,
+                "skipped_clean": True,
+            }
+
     downloaded_by_cid_side: set[tuple[str, str]] = set()
     downloaded_by_design_side: set[tuple[str, str, str, str]] = set()
 
-    log_msg(f"🔄 Scanning Reference Library images on disk ({REFERENCE_TEMPLATES_DIR})...")
-    scanned_jpgs = 0
+    import Core.config as _c_scan
+    scan_roots: list[Path] = []
     if REFERENCE_TEMPLATES_DIR.exists():
-        for img_p in REFERENCE_TEMPLATES_DIR.rglob("*.jpg"):
-            scanned_jpgs += 1
-            parsed = parse_unified_card_filename(img_p.name)
-            if not parsed or not parsed.get("is_template"):
-                continue
-            side = parsed["side"]
-            cid_num = normalize_numeric_tcdb_cid(parsed.get("cid", ""))
-            if cid_num and cid_num != "0":
-                downloaded_by_cid_side.add((cid_num, side))
-            s_key = canonical_set_key(parsed["set"])
-            sub_c = canonical_subset_key(parsed["subset"], parsed["set"])
-            cn_n = norm(parsed["card_number"])
-            downloaded_by_design_side.add((s_key, sub_c, cn_n, side))
+        scan_roots.append(REFERENCE_TEMPLATES_DIR)
+    sb_ref_dir = _c_scan.resolve_sandbox_write_path(REFERENCE_TEMPLATES_DIR)
+    if sb_ref_dir != REFERENCE_TEMPLATES_DIR and sb_ref_dir.exists():
+        scan_roots.append(sb_ref_dir)
+
+    scope_desc = f" ({len(scoped_keys)} scoped set(s))" if scoped_keys is not None else ""
+    log_msg(f"🔄 Scanning Reference Library images on disk ({REFERENCE_TEMPLATES_DIR}){scope_desc}...")
+    scanned_jpgs = 0
+    for s_root in scan_roots:
+        if scoped_keys is not None:
+            for sub_dir in s_root.iterdir():
+                if not sub_dir.is_dir():
+                    continue
+                d_key_raw = canonical_set_key(sub_dir.name)
+                d_key_sp = canonical_set_key(sub_dir.name.replace("_", " "))
+                if d_key_raw not in scoped_keys and d_key_sp not in scoped_keys:
+                    continue
+                for img_p in sub_dir.rglob("*.jpg"):
+                    scanned_jpgs += 1
+                    parsed = parse_unified_card_filename(img_p.name)
+                    if not parsed or not parsed.get("is_template"):
+                        continue
+                    side = parsed["side"]
+                    cid_num = normalize_numeric_tcdb_cid(parsed.get("cid", ""))
+                    if cid_num and cid_num != "0":
+                        downloaded_by_cid_side.add((cid_num, side))
+                    s_key = canonical_set_key(parsed["set"])
+                    sub_c = canonical_subset_key(parsed["subset"], parsed["set"])
+                    cn_n = norm(parsed["card_number"])
+                    downloaded_by_design_side.add((s_key, sub_c, cn_n, side))
+        else:
+            for img_p in s_root.rglob("*.jpg"):
+                scanned_jpgs += 1
+                parsed = parse_unified_card_filename(img_p.name)
+                if not parsed or not parsed.get("is_template"):
+                    continue
+                side = parsed["side"]
+                cid_num = normalize_numeric_tcdb_cid(parsed.get("cid", ""))
+                if cid_num and cid_num != "0":
+                    downloaded_by_cid_side.add((cid_num, side))
+                s_key = canonical_set_key(parsed["set"])
+                sub_c = canonical_subset_key(parsed["subset"], parsed["set"])
+                cn_n = norm(parsed["card_number"])
+                downloaded_by_design_side.add((s_key, sub_c, cn_n, side))
     log_msg(
         f"  🗂️ Scanned {scanned_jpgs:,} .jpg file(s) in {time.time() - t_sync0:.2f}s "
         f"({len(downloaded_by_cid_side):,} CID-side pairs indexed)."
@@ -5913,6 +6163,8 @@ def sync_set_library_download_status(
     csv_files = sorted(SET_CHECKLISTS_DIR.glob("*.csv")) if SET_CHECKLISTS_DIR.exists() else []
     total_csvs = len(csv_files)
     updated_sets = 0
+    modified_sets_count = 0
+    modified_dfs: list[tuple[str, pd.DataFrame]] = []
     synced_set_titles: list[str] = []
     total_rows = 0
     fronts_yes = 0
@@ -5922,6 +6174,12 @@ def sync_set_library_download_status(
 
     for csv_idx, csv_p in enumerate(csv_files, 1):
         try:
+            if scoped_keys is not None:
+                stem_key = canonical_set_key(csv_p.stem.replace("_", " "))
+                stem_raw = canonical_set_key(csv_p.stem)
+                if stem_key not in scoped_keys and stem_raw not in scoped_keys:
+                    continue
+
             df = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
             if df.empty:
                 continue
@@ -5930,11 +6188,12 @@ def sync_set_library_download_status(
                     df[col] = ""
 
             set_title = canonicalize_checklist_set_title(df["Set"].iloc[0] if "Set" in df.columns else csv_p.stem)
-            if target_set_name and canonical_set_key(set_title) != canonical_set_key(target_set_name):
-                dfs_all.append(df[CHECKLIST_COLUMNS])
+            if scoped_keys is not None and canonical_set_key(set_title) not in scoped_keys:
                 continue
 
             s_key = canonical_set_key(set_title)
+            prev_f_flags = df["Front_Downloaded"].astype(str).tolist()
+            prev_b_flags = df["Back_Downloaded"].astype(str).tolist()
             f_flags = []
             b_flags = []
 
@@ -5962,18 +6221,25 @@ def sync_set_library_download_status(
                 if has_b:
                     backs_yes += 1
 
+            flags_changed = (f_flags != prev_f_flags) or (b_flags != prev_b_flags)
             df["Front_Downloaded"] = f_flags
             df["Back_Downloaded"] = b_flags
             df = df[CHECKLIST_COLUMNS]
-            import Core.config as _c_sync
 
-            write_csv_p = _c_sync.resolve_sandbox_write_path(csv_p)
-            write_csv_p.parent.mkdir(parents=True, exist_ok=True)
-            with interprocess_file_lock(write_csv_p.with_suffix(".csv.lock")):
-                atomic_write_bytes(
-                    write_csv_p,
-                    lambda tmp_p: df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
-                )
+            if flags_changed or scoped_keys is None:
+                import Core.config as _c_sync
+
+                write_csv_p = _c_sync.resolve_sandbox_write_path(csv_p)
+                write_csv_p.parent.mkdir(parents=True, exist_ok=True)
+                with interprocess_file_lock(write_csv_p.with_suffix(".csv.lock")):
+                    atomic_write_bytes(
+                        write_csv_p,
+                        lambda tmp_p: df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                    )
+
+            if flags_changed:
+                modified_sets_count += 1
+                modified_dfs.append((set_title, df))
 
             # Sync exact per-set card counts & downloaded image totals into the ETA telemetry cache
             try:
@@ -6001,7 +6267,7 @@ def sync_set_library_download_status(
             updated_sets += 1
             if set_title:
                 synced_set_titles.append(set_title)
-            if not target_set_name:
+            if scoped_keys is None:
                 f_set_now = sum(1 for x in f_flags if x == "Yes")
                 b_set_now = sum(1 for x in b_flags if x == "Yes")
                 log_msg(
@@ -6012,50 +6278,70 @@ def sync_set_library_download_status(
             log_msg(f"[{csv_idx}/{total_csvs}] [!] Sync error on {csv_p.name}: {e}")
             continue
 
-    if rebuild_master_checklist and dfs_all:
+    if rebuild_master_checklist:
         import Core.config as _c_chk
 
-        log_msg(f"📦 Rebuilding Master_Checklist.csv from {len(dfs_all)} set checklist(s)...")
-        master_df = pd.concat(dfs_all, ignore_index=True).drop_duplicates(
-            subset=["Set", "Subset", "Card Number", "Player", "TCDB_CID"], keep="first"
-        )
         eff_master_target = (
             _c_chk.get_sandbox_checklist_overlay_path()
             if _c_chk.is_dev_sandbox_overlay()
             else _c_chk.resolve_sandbox_write_path(CHECKLIST_PATH)
         )
-        try:
-            from Core.checklist_cleaner import apply_auto_clean_to_dataframe
-
-            master_df, _ = apply_auto_clean_to_dataframe(
-                master_df,
-                quarantine_path=eff_master_target.parent / "Master_Checklist_Quarantine.csv",
-                log_fn=log_msg,
-            )
-        except Exception as _ac_err:
-            log_msg(f"  [!] Auto-clean skipped during Master_Checklist rebuild: {_ac_err}")
-        eff_master_target.parent.mkdir(parents=True, exist_ok=True)
-        with interprocess_file_lock(eff_master_target.with_suffix(".csv.lock")):
-            atomic_write_bytes(
-                eff_master_target,
-                lambda tmp_p: master_df[CHECKLIST_COLUMNS].to_csv(tmp_p, index=False, encoding="utf-8-sig"),
-            )
-            if not _c_chk.is_dev_sandbox_overlay():
+        if scoped_keys is not None and modified_sets_count == 0 and eff_master_target.exists():
+            log_msg("⏭️ [Checklist Sync] 0 download-flag changes detected in scoped set(s) — skipping Master_Checklist.csv rebuild.")
+        elif scoped_keys is not None and eff_master_target.exists() and modified_dfs:
+            for mod_title, mod_df in modified_dfs:
+                _merge_set_checklist_into_master(mod_df, mod_title, replace_set_cleanly=True)
+        else:
+            if scoped_keys is not None:
+                # Full rebuild requested or Master_Checklist.csv missing: load all set CSVs cleanly
+                dfs_all = []
+                for csv_p in csv_files:
+                    try:
+                        df_other = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
+                        if not df_other.empty:
+                            for col in CHECKLIST_COLUMNS:
+                                if col not in df_other.columns:
+                                    df_other[col] = ""
+                            dfs_all.append(df_other[CHECKLIST_COLUMNS])
+                    except Exception:
+                        continue
+            if dfs_all:
+                log_msg(f"📦 Rebuilding Master_Checklist.csv from {len(dfs_all)} set checklist(s)...")
+                master_df = pd.concat(dfs_all, ignore_index=True).drop_duplicates(
+                    subset=["Set", "Subset", "Card Number", "Player", "TCDB_CID"], keep="first"
+                )
                 try:
-                    bak_target = _c_chk.resolve_sandbox_write_path(CHECKLIST_BACKUP_PATH)
-                    atomic_write_bytes(
-                        bak_target,
-                        lambda tmp_p: shutil.copy2(eff_master_target, tmp_p),
+                    from Core.checklist_cleaner import apply_auto_clean_to_dataframe
+
+                    master_df, _ = apply_auto_clean_to_dataframe(
+                        master_df,
+                        quarantine_path=eff_master_target.parent / "Master_Checklist_Quarantine.csv",
+                        log_fn=log_msg,
                     )
-                except Exception:
-                    pass
-        log_msg(f"  ✅ Wrote {len(master_df):,} total rows to {eff_master_target.name} in {time.time() - t_sync0:.2f}s.")
+                except Exception as _ac_err:
+                    log_msg(f"  [!] Auto-clean skipped during Master_Checklist rebuild: {_ac_err}")
+                eff_master_target.parent.mkdir(parents=True, exist_ok=True)
+                with interprocess_file_lock(eff_master_target.with_suffix(".csv.lock")):
+                    atomic_write_bytes(
+                        eff_master_target,
+                        lambda tmp_p: master_df[CHECKLIST_COLUMNS].to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                    )
+                    if not _c_chk.is_dev_sandbox_overlay():
+                        try:
+                            bak_target = _c_chk.resolve_sandbox_write_path(CHECKLIST_BACKUP_PATH)
+                            atomic_write_bytes(
+                                bak_target,
+                                lambda tmp_p: shutil.copy2(eff_master_target, tmp_p),
+                            )
+                        except Exception:
+                            pass
+                log_msg(f"  ✅ Wrote {len(master_df):,} total rows to {eff_master_target.name} in {time.time() - t_sync0:.2f}s.")
 
     log_msg(
         f"📊 Set Library Status Synced ({updated_sets} sets, {total_rows:,} rows): "
         f"{fronts_yes:,} Fronts downloaded, {backs_yes:,} Backs downloaded, {missing_backs_cnt:,} missing backs."
     )
-    if updated_sets > 0:
+    if trigger_visual_cache_refresh and (modified_sets_count > 0 or (scoped_keys is None and updated_sets > 0)):
         _trigger_visual_cache_refresh(
             reason="tcdb_reference_download",
             changed_sets=synced_set_titles or ([target_set_name] if target_set_name else None),
@@ -6063,6 +6349,7 @@ def sync_set_library_download_status(
         )
     return {
         "updated_sets": updated_sets,
+        "modified_sets": modified_sets_count,
         "total_rows": total_rows,
         "fronts_downloaded": fronts_yes,
         "backs_downloaded": backs_yes,
@@ -6579,10 +6866,10 @@ def _update_catalog_from_parsed_rows(
             "attributes": str(r.get("Attributes") or "").strip(),
             "front_file": f_fname,
             "back_file": b_fname,
-            "url_rep_front": f_urls.get("rep", prev_entry.get("url_rep_front", "")),
-            "url_std_front": f_urls.get("std", prev_entry.get("url_std_front", "")),
-            "url_rep_back": b_urls.get("rep", prev_entry.get("url_rep_back", "")),
-            "url_std_back": b_urls.get("std", prev_entry.get("url_std_back", "")),
+            "url_rep_front": f_urls.get("rep") or str(r.get("url_rep_front") or "") or prev_entry.get("url_rep_front", ""),
+            "url_std_front": f_urls.get("std") or str(r.get("url_std_front") or "") or prev_entry.get("url_std_front", ""),
+            "url_rep_back": b_urls.get("rep") or str(r.get("url_rep_back") or "") or prev_entry.get("url_rep_back", ""),
+            "url_std_back": b_urls.get("std") or str(r.get("url_std_back") or "") or prev_entry.get("url_std_back", ""),
             "front_thumb": f_thumb or prev_entry.get("front_thumb", ""),
             "back_thumb": b_thumb or prev_entry.get("back_thumb", ""),
             "front_tier_hint": f_hint or prev_entry.get("front_tier_hint", ""),
@@ -7339,6 +7626,7 @@ def prescan_queue_card_metrics(
         per_set_metrics[set_url] = {
             "total_cards": set_cards,
             "base_cards": base_c or 300,
+            "verified_base_cards": int(base_c or 0),
             "total_subsets": set_subs,
             "subset_card_counts": known_sub_counts,
             "est_remaining_dl": rem_dl,
@@ -7407,6 +7695,8 @@ def scrape_tcdb_checklist_set(
     breather_every_cards: Optional[int] = None,
     breather_duration_range: Optional[tuple[float, float]] = None,
     pacer_sleep_fn: Optional[Callable[[float], None]] = None,
+    meta_out: Optional[dict] = None,
+    defer_cache_refresh: bool = False,
 ) -> tuple[pd.DataFrame, list[dict]]:
     """
     Single-Pass Unified Crawler:
@@ -7415,7 +7705,11 @@ def scrape_tcdb_checklist_set(
     Supports incremental subset-level checkpointing, existing-CSV bootstrap, and
     catalog-driven image downloads for unchanged subsets.
     """
+    if isinstance(meta_out, dict):
+        meta_out.update({"dirty": False, "pre_release": False, "subsets_fetched": 0, "subsets_skipped": 0, "images_downloaded": 0, "rows_count": 0})
     if prefetched_base_html and _is_tcdb_checklist_not_available_html(prefetched_base_html):
+        if isinstance(meta_out, dict):
+            meta_out["pre_release"] = True
         log_msg(f"  [SKIP: PRE-RELEASE] '{checklist_set_name}' checklist is not yet available on TCDB — preserving existing local data.")
         return pd.DataFrame(columns=CHECKLIST_COLUMNS), []
 
@@ -7883,7 +8177,7 @@ def scrape_tcdb_checklist_set(
             card_callback=_card_progress_wrapper,
             page_info_callback=_on_page_info,
             prefetched_page1_html=pre_page1_html,
-            known_subset_total=sub_state["pre_est"],
+            known_subset_total=int(expected_cards or 0),
             parent_cards=parent_cards,
             existing_local_by_cid=existing_local_by_cid,
             interpolation_stats_out=interpolation_stats_out,
@@ -8027,7 +8321,10 @@ def scrape_tcdb_checklist_set(
         save_set_checkpoint(checklist_set_name, checkpoint)
 
     base_sid = extract_tcdb_sid(urls["checklist"]) or "base"
-    base_expected = int(p_ctx.get("active_set_base_cards") or known_sub_counts.get("Base", 0) or 0)
+    if "active_set_verified_base_cards" in p_ctx:
+        base_expected = int(p_ctx.get("active_set_verified_base_cards") or 0)
+    else:
+        base_expected = int(p_ctx.get("active_set_base_cards") or 0)
     base_skip_t0 = time.time()
     base_skip, local_base_rows, base_reason, base_detail = _subset_is_complete_and_unchanged(base_sid, urls["checklist"], "Base", base_expected, is_base=True)
     if base_skip:
@@ -8082,6 +8379,8 @@ def scrape_tcdb_checklist_set(
                 status_out=base_status_out,
             )
             if base_status_out.get("checklist_unavailable"):
+                if isinstance(meta_out, dict):
+                    meta_out["pre_release"] = True
                 log_msg(
                     f"  [SKIP: PRE-RELEASE] '{checklist_set_name}' checklist not yet available — aborting set cleanly without overwriting existing data."
                 )
@@ -8162,7 +8461,7 @@ def scrape_tcdb_checklist_set(
                 if is_stop_requested() or not wait_if_paused(reason="Paused between subsets"):
                     break
                 fallback_label = clean_tcdb_subset_title(sub_label, checklist_set_name=checklist_set_name) or f"Subset_{sid_k}"
-                exp_ins_cards = int(ins_counts_map.get(sid_k, 0) or known_sub_counts.get(fallback_label, 0) or 0)
+                exp_ins_cards = int(ins_counts_map.get(sid_k, 0) or 0)
                 sub_skip_t0 = time.time()
                 sub_skip, local_sub_rows, sub_reason, sub_detail = _subset_is_complete_and_unchanged(sid_k, ins_url, fallback_label, exp_ins_cards)
                 if sub_skip:
@@ -8274,17 +8573,37 @@ def scrape_tcdb_checklist_set(
     if not all_raw_rows:
         return pd.DataFrame(columns=CHECKLIST_COLUMNS), []
 
+    dl_total_set = img_stats["front_dl"] + img_stats["back_dl"]
+    set_dirty = bool(
+        subsets_fetched > 0
+        or changed_since_flush > 0
+        or dl_total_set > 0
+        or force_refresh
+        or (not set_csv_checkpoint.exists())
+    )
+
+    cat_before_cnt = sum(
+        1 for v in catalog.values() if isinstance(v, dict)
+        for ck, ent in v.items() if not str(ck).startswith("_") and isinstance(ent, dict)
+    )
     _update_catalog_from_parsed_rows(catalog, checklist_set_name, all_raw_rows)
-    save_catalog(cat_key, catalog)
+    cat_after_cnt = sum(
+        1 for v in catalog.values() if isinstance(v, dict)
+        for ck, ent in v.items() if not str(ck).startswith("_") and isinstance(ent, dict)
+    )
+    cat_path_chk = _c_set.resolve_sandbox_write_path(_catalog_dir()) / f"{sanitize_filename_part(cat_key)}_catalog.json"
+    if set_dirty or cat_after_cnt != cat_before_cnt or not cat_path_chk.exists():
+        save_catalog(cat_key, catalog)
     checkpoint["last_verified_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    save_set_checkpoint(checklist_set_name, checkpoint)
+    if set_dirty:
+        save_set_checkpoint(checklist_set_name, checkpoint)
     if dead_backs_dirty:
         save_dead_backs_cache(dead_backs)
     if dead_fronts_dirty:
         save_dead_fronts_cache(dead_fronts)
 
     final_df = apply_excel_formulas_and_combine(all_raw_rows, checklist_set_name)
-    if not final_df.empty and changed_since_flush > 0:
+    if not final_df.empty and (changed_since_flush > 0 or (set_dirty and not set_csv_checkpoint.exists())):
         try:
             set_csv_checkpoint.parent.mkdir(parents=True, exist_ok=True)
             with interprocess_file_lock(set_csv_checkpoint.with_suffix(".csv.lock")):
@@ -8356,7 +8675,16 @@ def scrape_tcdb_checklist_set(
             f"(Subsets: {subsets_fetched} fetched, {subsets_skipped} skipped, "
             f"{subsets_interpolated} interpolated, {pages_saved_by_interpolation} page(s) saved)!"
         )
-    if not final_df.empty or (img_stats["front_dl"] + img_stats["back_dl"]) > 0:
+    if isinstance(meta_out, dict):
+        meta_out.update({
+            "dirty": set_dirty,
+            "pre_release": False,
+            "subsets_fetched": subsets_fetched,
+            "subsets_skipped": subsets_skipped,
+            "images_downloaded": dl_total_set,
+            "rows_count": len(final_df),
+        })
+    if set_dirty and not defer_cache_refresh and (not final_df.empty or dl_total_set > 0):
         _trigger_visual_cache_refresh(
             reason="tcdb_reference_download",
             changed_sets=[checklist_set_name],
@@ -8415,10 +8743,12 @@ def run_tcdb_checklist_pipeline(
             "est_remaining_dl_cards": None,
             "mode_key": "checklist_only",
         }
+        dirty_sets: list[str] = []
         for idx, (set_url, folder_name) in enumerate(queue_items, 1):
             set_m = (pre["per_set_metrics"] or {}).get(set_url, {})
             p_ctx["set_index"] = idx
             p_ctx["active_set_base_cards"] = set_m.get("base_cards", 0)
+            p_ctx["active_set_verified_base_cards"] = set_m.get("verified_base_cards", 0)
             p_ctx["active_set_subset_counts"] = set_m.get("subset_card_counts", {})
             try:
                 rem_queue = {u_r: fn_r for u_r, fn_r in queue_items[idx - 1 :]}
@@ -8433,6 +8763,7 @@ def run_tcdb_checklist_pipeline(
                 pass
             chk_title = canonicalize_checklist_set_title(folder_name.replace("_", " ").strip())
             log_msg(f"[{idx}/{total}] Building TCDB Checklist + CIDs for '{chk_title}' ({set_m.get('total_cards', 0):,} est. cards)...")
+            set_meta: dict = {}
             df_set, _ = scrape_tcdb_checklist_set(
                 req_session,
                 set_url,
@@ -8446,19 +8777,36 @@ def run_tcdb_checklist_pipeline(
                 incremental=incremental,
                 force_refresh=force_refresh,
                 clean_slate_reset=clean_slate_reset,
+                meta_out=set_meta,
+                defer_cache_refresh=True,
             )
-            if not df_set.empty:
+            if set_meta.get("dirty") and not df_set.empty:
                 _merge_set_checklist_into_master(df_set, chk_title, replace_set_cleanly=True)
+                dirty_sets.append(chk_title)
+            else:
+                reason_skip = "pre-release" if set_meta.get("pre_release") else "0 changes"
+                log_msg(f"  ⏭️ [SKIP MASTER REBUILD] '{chk_title}' ({reason_skip}) — skipping CSV/Master_Checklist rewrite & cache refresh.")
             if idx < total:
                 time.sleep(1.5)
         clear_resume_state()
     finally:
         cleanup_orphaned_drivers()
 
-    sync_set_library_download_status(rebuild_master_checklist=True)
-
-    from Core.database import load_master_checklist
-    load_master_checklist(CHECKLIST_PATH, force_reload=True)
+    if dirty_sets:
+        sync_set_library_download_status(
+            target_set_names=dirty_sets,
+            rebuild_master_checklist=True,
+            trigger_visual_cache_refresh=False,
+        )
+        _trigger_visual_cache_refresh(
+            reason="tcdb_checklist_pipeline",
+            changed_sets=dirty_sets,
+            log_fn=log_msg,
+        )
+        from Core.database import load_master_checklist
+        load_master_checklist(CHECKLIST_PATH, force_reload=True)
+    else:
+        log_msg("⏭️ [Checklist Pipeline] 0 changed sets — skipped Master_Checklist.csv rebuild & visual cache refresh.")
     log_msg(f"🎉 Completed TCDB Master Checklist + CID build for {total} set(s)!")
     if CHECKLIST_PATH.exists():
         try:
@@ -8697,6 +9045,118 @@ def mode_scraping_pipeline(
     )
 
 
+def _inspect_set_catalog_hydration_need(
+    set_url: str,
+    folder_name: str,
+    dead_backs: dict[str, float],
+    dead_fronts: dict[str, float],
+) -> dict:
+    """
+    Inspects `<set>_catalog.json`, local `Set_Checklists/<Set>.csv`, `Reference_Library` disk JPEGs,
+    and TCDB directory `Image_Pct` to detect sets whose catalog JSON is empty/incomplete while
+    cards are still missing on disk (preventing false `[FAST-SKIP]`s in `Download Images Only`).
+    """
+    chk_title = canonicalize_checklist_set_title(str(folder_name or "").replace("_", " ").strip())
+    catalog = load_catalog(folder_name)
+    set_dir = REFERENCE_TEMPLATES_DIR / sanitize_filename_part(folder_name)
+    disk_idx = _index_existing_set_dir_by_cid(set_dir)
+
+    cat_front_url_count = 0
+    cat_pending_f = 0
+    cat_pending_b = 0
+    for _, cards_dict in catalog.items():
+        if not isinstance(cards_dict, dict):
+            continue
+        for cid, entry in cards_dict.items():
+            if str(cid).startswith("_") or not isinstance(entry, dict):
+                continue
+            cid_n = normalize_numeric_tcdb_cid(cid)
+            has_f_url = bool(entry.get("url_rep_front") or entry.get("url_std_front"))
+            has_b_url = bool(entry.get("url_rep_back") or entry.get("url_std_back"))
+            if not has_f_url:
+                continue
+            cat_front_url_count += 1
+            f_file = str(entry.get("front_file") or "")
+            b_file = str(entry.get("back_file") or "")
+            has_f_disk = (cid_n, "F") in disk_idx or (f_file and (set_dir / f_file).exists())
+            has_b_disk = (cid_n, "B") in disk_idx or (b_file and (set_dir / b_file).exists())
+            if not has_f_disk and cid_n not in dead_fronts and str(cid) not in dead_fronts:
+                cat_pending_f += 1
+            if (has_f_disk or cid_n not in dead_fronts) and has_b_url and not has_b_disk and cid_n not in dead_backs and str(cid) not in dead_backs:
+                cat_pending_b += 1
+
+    rows_by_sub, _, _ = _load_local_set_csv_rows_by_subset(chk_title, folder_name=folder_name)
+    total_csv_rows = 0
+    csv_missing_f = 0
+    csv_missing_b = 0
+    csv_explicit_imaged_missing_f = 0
+    for sub_rows in rows_by_sub.values():
+        for r in sub_rows:
+            total_csv_rows += 1
+            cid_n = normalize_numeric_tcdb_cid(r.get("TCDB_CID", ""))
+            if not cid_n or cid_n == "0":
+                continue
+            img_stat_low = str(r.get("TCDB_Image_Status") or "").strip().lower()
+            has_f_disk = (cid_n, "F") in disk_idx or str(r.get("Front_Downloaded") or "").strip().lower() == "yes"
+            has_b_disk = (cid_n, "B") in disk_idx or str(r.get("Back_Downloaded") or "").strip().lower() == "yes"
+            if img_stat_low != "no image on tcdb":
+                if not has_f_disk and cid_n not in dead_fronts:
+                    csv_missing_f += 1
+                    if "front" in img_stat_low:
+                        csv_explicit_imaged_missing_f += 1
+                if has_f_disk and not has_b_disk and cid_n not in dead_backs and "back" in img_stat_low and "no back" not in img_stat_low:
+                    csv_missing_b += 1
+
+    dir_pct = _get_directory_image_pct(set_url=set_url, chk_title=chk_title)
+    needs_hydration = False
+    if cat_front_url_count == 0:
+        if csv_missing_f > 0 or csv_missing_b > 0:
+            needs_hydration = True
+        elif dir_pct is not None and dir_pct > 0.0 and total_csv_rows == 0:
+            needs_hydration = True
+    elif csv_explicit_imaged_missing_f > cat_pending_f:
+        needs_hydration = True
+
+    eff_f = max(cat_pending_f, csv_missing_f if needs_hydration else 0)
+    eff_b = max(cat_pending_b, csv_missing_b if needs_hydration else 0)
+    if needs_hydration and eff_f == 0 and eff_b == 0 and dir_pct is not None and dir_pct > 0.0:
+        eff_f = 1
+
+    return {
+        "cat_front_url_count": cat_front_url_count,
+        "cat_pending_f": cat_pending_f,
+        "cat_pending_b": cat_pending_b,
+        "csv_missing_f": csv_missing_f,
+        "csv_missing_b": csv_missing_b,
+        "dir_pct": dir_pct,
+        "needs_hydration": needs_hydration,
+        "effective_pending_f": eff_f,
+        "effective_pending_b": eff_b,
+    }
+
+
+def _hydrate_set_catalog_urls(
+    req_session,
+    set_url: str,
+    folder_name: str,
+    chk_title: str,
+) -> dict:
+    """Hydrates `<set>_catalog.json` image URLs from TCDB checklist pages without writing image JPEGs."""
+    log_msg(f"🔄 [Catalog Hydrate] '{folder_name}': hydrating image URLs from TCDB into <set>_catalog.json...")
+    scrape_tcdb_checklist_set(
+        req_session,
+        set_url,
+        chk_title,
+        folder_name=folder_name,
+        include_inserts=True,
+        download_images_card_by_card=False,
+        incremental=False,
+        force_refresh=True,
+        defer_cache_refresh=True,
+    )
+    return load_catalog(folder_name)
+
+
 def _count_pending_catalog_downloads(
     queue_items: list[tuple[str, str]],
     dead_backs: dict[str, float],
@@ -8705,29 +9165,10 @@ def _count_pending_catalog_downloads(
     """Zero-network local pre-scan returning `(pending_fronts, pending_backs)` across `queue_items`."""
     pending_f = 0
     pending_b = 0
-    for _, folder_name in queue_items:
-        catalog = load_catalog(folder_name)
-        set_dir = REFERENCE_TEMPLATES_DIR / sanitize_filename_part(folder_name)
-        disk_idx = _index_existing_set_dir_by_cid(set_dir)
-        for _, cards_dict in catalog.items():
-            if not isinstance(cards_dict, dict):
-                continue
-            for cid, entry in cards_dict.items():
-                if str(cid).startswith("_") or not isinstance(entry, dict):
-                    continue
-                cid_n = normalize_numeric_tcdb_cid(cid)
-                has_f_url = bool(entry.get("url_rep_front") or entry.get("url_std_front"))
-                has_b_url = bool(entry.get("url_rep_back") or entry.get("url_std_back"))
-                if not has_f_url:
-                    continue
-                f_file = str(entry.get("front_file") or "")
-                b_file = str(entry.get("back_file") or "")
-                has_f_disk = (cid_n, "F") in disk_idx or (f_file and (set_dir / f_file).exists())
-                has_b_disk = (cid_n, "B") in disk_idx or (b_file and (set_dir / b_file).exists())
-                if not has_f_disk and cid_n not in dead_fronts and str(cid) not in dead_fronts:
-                    pending_f += 1
-                if (has_f_disk or cid_n not in dead_fronts) and has_b_url and not has_b_disk and cid_n not in dead_backs and str(cid) not in dead_backs:
-                    pending_b += 1
+    for set_url, folder_name in queue_items:
+        info = _inspect_set_catalog_hydration_need(set_url, folder_name, dead_backs, dead_fronts)
+        pending_f += int(info["effective_pending_f"])
+        pending_b += int(info["effective_pending_b"])
     return pending_f, pending_b
 
 
@@ -8789,6 +9230,11 @@ def mode_download_all_catalog_images(
             set_dir = REFERENCE_TEMPLATES_DIR / sanitize_filename_part(folder_name)
             set_dir.mkdir(parents=True, exist_ok=True)
             catalog = load_catalog(folder_name)
+            dead_backs = load_dead_backs_cache()
+            dead_fronts = load_dead_fronts_cache()
+            hyd_info = _inspect_set_catalog_hydration_need(set_url, folder_name, dead_backs, dead_fronts)
+            if hyd_info.get("needs_hydration"):
+                catalog = _hydrate_set_catalog_urls(req_session, set_url, folder_name, chk_title)
 
             grouped_by_sub: list[tuple[str, list[tuple[str, dict]]]] = []
             total_cards_set = 0
@@ -8811,7 +9257,7 @@ def mode_download_all_catalog_images(
                     grouped_by_sub.append((sub_name, sub_items))
                     total_cards_set += len(sub_items)
 
-            dir_pct_dl = _get_directory_image_pct(set_url=set_url, chk_title=chk_title)
+            dir_pct_dl = hyd_info.get("dir_pct")
             if total_cards_set == 0:
                 pct_note = " (TCDB Directory confirms 0% images)" if dir_pct_dl == 0.0 else ""
                 log_msg(
@@ -8821,8 +9267,6 @@ def mode_download_all_catalog_images(
                 continue
 
             disk_cid_index = _index_existing_set_dir_by_cid(set_dir)
-            dead_backs = load_dead_backs_cache()
-            dead_fronts = load_dead_fronts_cache()
             dead_backs_dirty = False
             dead_fronts_dirty = False
 
@@ -9088,7 +9532,8 @@ def mode_download_all_catalog_images(
                 save_dead_backs_cache(dead_backs)
             if dead_fronts_dirty:
                 save_dead_fronts_cache(dead_fronts)
-            sync_set_library_download_status(target_set_name=chk_title, rebuild_master_checklist=True)
+            if (dl_f + dl_b) > 0:
+                sync_set_library_download_status(target_set_name=chk_title, rebuild_master_checklist=True)
             learner.record_set_run_timing(
                 set_key=set_stats_key,
                 mode_key="images_only",
@@ -9150,10 +9595,12 @@ def mode_checklist_and_images_card_by_card(
             "est_remaining_dl_cards": pre["est_remaining_dl_cards"],
             "mode_key": "checklist_and_images",
         }
+        dirty_sets_cb: list[str] = []
         for idx, (set_url, folder_name) in enumerate(queue_items, 1):
             set_m = (pre["per_set_metrics"] or {}).get(set_url, {})
             p_ctx["set_index"] = idx
             p_ctx["active_set_base_cards"] = set_m.get("base_cards", 0)
+            p_ctx["active_set_verified_base_cards"] = set_m.get("verified_base_cards", 0)
             p_ctx["active_set_subset_counts"] = set_m.get("subset_card_counts", {})
             try:
                 import Core.config as _c_res
@@ -9173,6 +9620,7 @@ def mode_checklist_and_images_card_by_card(
             set_dir.mkdir(parents=True, exist_ok=True)
             log_msg(f"[{idx}/{total_sets}] Combined Card-by-Card Scrape & Image Download: '{chk_title}' ({set_m.get('total_cards', 0):,} est. cards) -> {set_dir}")
 
+            set_meta: dict = {}
             df_set, _ = scrape_tcdb_checklist_set(
                 req_session,
                 set_url,
@@ -9188,10 +9636,26 @@ def mode_checklist_and_images_card_by_card(
                 incremental=incremental,
                 force_refresh=force_refresh,
                 clean_slate_reset=clean_slate_reset,
+                meta_out=set_meta,
+                defer_cache_refresh=True,
             )
-            if not df_set.empty:
-                _merge_set_checklist_into_master(df_set, chk_title, replace_set_cleanly=True)
-            sync_set_library_download_status(target_set_name=chk_title, rebuild_master_checklist=True)
+            if set_meta.get("dirty"):
+                if not df_set.empty:
+                    _merge_set_checklist_into_master(df_set, chk_title, replace_set_cleanly=True)
+                sync_set_library_download_status(
+                    target_set_name=chk_title,
+                    rebuild_master_checklist=True,
+                    trigger_visual_cache_refresh=False,
+                )
+                _trigger_visual_cache_refresh(
+                    reason="tcdb_reference_download",
+                    changed_sets=[chk_title],
+                    log_fn=log_msg,
+                )
+                dirty_sets_cb.append(chk_title)
+            else:
+                reason_skip = "pre-release" if set_meta.get("pre_release") else "0 changes"
+                log_msg(f"  ⏭️ [SKIP MASTER REBUILD] '{chk_title}' ({reason_skip}) — skipping CSV/Master_Checklist rewrite & cache refresh.")
 
             if set_url in meta_map:
                 meta_map[set_url]["last_scraped"] = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -9203,8 +9667,9 @@ def mode_checklist_and_images_card_by_card(
     finally:
         cleanup_orphaned_drivers()
 
-    from Core.database import load_master_checklist
-    load_master_checklist(CHECKLIST_PATH, force_reload=True)
+    if dirty_sets_cb:
+        from Core.database import load_master_checklist
+        load_master_checklist(CHECKLIST_PATH, force_reload=True)
     log_msg(f"🎉 Completed Combined Card-by-Card Checklist + Images for {total_sets} set(s)!")
 
 

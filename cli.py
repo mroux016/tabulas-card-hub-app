@@ -426,6 +426,15 @@ def _is_tcdb_rate_limited_job(job_type: str, payload: Optional[dict] = None, tit
     return False
 
 
+def _normalize_hook_set_name(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith(("http://", "https://")) or "tcdb.com/" in s.lower():
+        return ""
+    return re.sub(r"\s+", " ", s.replace("_", " ")).strip()
+
+
 def _run_incremental_prototype_hook_after_tcdb_scrape(
     job_type: str,
     payload: Optional[dict],
@@ -439,19 +448,35 @@ def _run_incremental_prototype_hook_after_tcdb_scrape(
     pl = payload if isinstance(payload, dict) else {}
     raw_tq = pl.get("target_queue") if pl.get("target_queue") is not None else pl.get("selected_tcdb_sets")
     set_names: Optional[list[str]] = None
+    extracted: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add_name(cand: str) -> None:
+        clean_n = _normalize_hook_set_name(cand)
+        if clean_n and clean_n.lower() not in seen_low:
+            seen_low.add(clean_n.lower())
+            extracted.append(clean_n)
+
     if isinstance(raw_tq, dict) and raw_tq:
-        set_names = [str(k).strip() for k in raw_tq.keys() if str(k or "").strip()]
+        # `target_queue` maps `{tcdb_url: folder_or_set_name}` — extract values (not URL keys)
+        for k_item, v_item in raw_tq.items():
+            if isinstance(v_item, dict):
+                _add_name(str(v_item.get("folder_name") or v_item.get("set_name") or v_item.get("Set") or v_item.get("name") or ""))
+            else:
+                v_str = str(v_item or "").strip()
+                if v_str and not v_str.lower().startswith(("http://", "https://")):
+                    _add_name(v_str)
+                elif not str(k_item or "").strip().lower().startswith(("http://", "https://")):
+                    _add_name(str(k_item or ""))
     elif isinstance(raw_tq, (list, tuple)) and raw_tq:
-        extracted: list[str] = []
         for item in raw_tq:
             if isinstance(item, dict):
-                nm = str(item.get("set_name") or item.get("Set") or item.get("name") or "").strip()
-                if nm:
-                    extracted.append(nm)
+                _add_name(str(item.get("folder_name") or item.get("set_name") or item.get("Set") or item.get("name") or ""))
             elif str(item or "").strip():
-                extracted.append(str(item).strip())
-        if extracted:
-            set_names = extracted
+                _add_name(str(item))
+
+    if extracted:
+        set_names = extracted
 
     try:
         from Core.prototype_composites import rebuild_prototype_composites
@@ -6016,69 +6041,110 @@ def run_background_job_from_file(payload_path: Path):
         elif job_type == "deduplicate_tracked_sets":
             _worker_log_cb("🧹 Starting Tracked Sets & TCDB Directory Deduplication and Uniform Naming Cleanup...")
             deduplicate_tracked_sets_and_directory()
-        elif job_type == "tcdb_scrape":
-            mode_scraping_pipeline(
-                target_queue=payload.get("target_queue"),
-                cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
-                download_all_cataloged=True,
-                incremental=bool(payload.get("incremental", True)),
-                force_refresh=bool(payload.get("force_refresh", False)),
-            )
-            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
-        elif job_type == "tcdb_download_all_images":
-            raw_max = payload.get("max_cards_per_run", DEFAULT_MAX_CARDS_PER_RUN)
-            max_cards = None if raw_max in (None, "", 0, "0") else int(raw_max)
-            mode_download_all_catalog_images(
-                target_queue=payload.get("target_queue"),
-                max_cards_per_run=max_cards,
-            )
-            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
-        elif job_type == "tcdb_checklist_and_images":
-            from Core.scraper_engine import filter_sets_by_era_guardrail
-            from Core.tcdb_directory import normalize_era_mode
-            raw_tq = payload.get("target_queue") or payload.get("selected_tcdb_sets")
-            eff_era = normalize_era_mode(
-                payload.get("era_mode"),
-                vintage_pre_1952=bool(payload.get("vintage_pre_1952", False)),
-                default="modern",
-            )
-            if isinstance(raw_tq, dict) and raw_tq:
-                filtered_tq, skipped_era = filter_sets_by_era_guardrail(
-                    raw_tq,
-                    era_mode=eff_era,
-                    vintage_pre_1952=(eff_era == "pre_1952_vintage"),
-                )
-                if skipped_era:
+        elif job_type in (
+            "tcdb_scrape",
+            "tcdb_download_all_images",
+            "tcdb_checklist_and_images",
+            "tcdb_upgrade",
+            "tcdb_missing_back",
+            "tcdb_resume",
+            "tcdb_checklist_scrape",
+            "crawl_tcdb_directory",
+        ) or (job_type == "repair_tcdb_directory" and bool(payload.get("fetch_missing_image_pct", False))):
+            try:
+                from Core.scraper_engine import initialize_configured_proxy
+
+                init_px = initialize_configured_proxy(launch_local=True, reason=f"worker start ({job_type})")
+                if init_px.get("attached"):
+                    _worker_log_cb(f"🌐 [Proxy] Worker auto-attached profile: {init_px['profile'].get('display')}")
+                elif init_px.get("all_quarantined"):
                     _worker_log_cb(
-                        f"🛡️ Era guardrail ({eff_era}) skipped {len(skipped_era)} set(s) in checklist+images queue."
+                        f"⏳ [Proxy] All configured proxies quarantined (earliest cooldown: {init_px.get('cooldown_eta_str')})"
                     )
-                raw_tq = filtered_tq
-            mode_checklist_and_images_card_by_card(
-                target_queue=raw_tq,
-                clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
-                cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
-                incremental=bool(payload.get("incremental", True)),
-                force_refresh=bool(payload.get("force_refresh", False)),
-            )
-            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, {**payload, "target_queue": raw_tq}, _worker_log_cb)
-        elif job_type == "tcdb_upgrade":
-            mode_image_update_pipeline(target_queue=payload.get("target_queue"))
-            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
-        elif job_type == "tcdb_missing_back":
-            mode_missing_back_audit(target_queue=payload.get("target_queue"))
-            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
-        elif job_type == "tcdb_resume":
-            resume_saved_run()
-            _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
-        elif job_type == "tcdb_checklist_scrape":
-            run_tcdb_checklist_pipeline(
-                selected_tcdb_sets=payload.get("selected_tcdb_sets"),
-                clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
-                incremental=bool(payload.get("incremental", True)),
-                force_refresh=bool(payload.get("force_refresh", False)),
-                era_mode=str(payload.get("era_mode") or "modern"),
-                vintage_pre_1952=bool(payload.get("vintage_pre_1952", False)),
-            )
+            except Exception as _px_err:
+                _worker_log_cb(f"⚠️ [Proxy] Worker proxy auto-init note: {_px_err}")
+
+            if job_type == "tcdb_scrape":
+                mode_scraping_pipeline(
+                    target_queue=payload.get("target_queue"),
+                    cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
+                    download_all_cataloged=True,
+                    incremental=bool(payload.get("incremental", True)),
+                    force_refresh=bool(payload.get("force_refresh", False)),
+                )
+                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
+            elif job_type == "tcdb_download_all_images":
+                raw_max = payload.get("max_cards_per_run", DEFAULT_MAX_CARDS_PER_RUN)
+                max_cards = None if raw_max in (None, "", 0, "0") else int(raw_max)
+                mode_download_all_catalog_images(
+                    target_queue=payload.get("target_queue"),
+                    max_cards_per_run=max_cards,
+                )
+                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
+            elif job_type == "tcdb_checklist_and_images":
+                from Core.scraper_engine import filter_sets_by_era_guardrail
+                from Core.tcdb_directory import normalize_era_mode
+                raw_tq = payload.get("target_queue") or payload.get("selected_tcdb_sets")
+                eff_era = normalize_era_mode(
+                    payload.get("era_mode"),
+                    vintage_pre_1952=bool(payload.get("vintage_pre_1952", False)),
+                    default="modern",
+                )
+                if isinstance(raw_tq, dict) and raw_tq:
+                    filtered_tq, skipped_era = filter_sets_by_era_guardrail(
+                        raw_tq,
+                        era_mode=eff_era,
+                        vintage_pre_1952=(eff_era == "pre_1952_vintage"),
+                    )
+                    if skipped_era:
+                        _worker_log_cb(
+                            f"🛡️ Era guardrail ({eff_era}) skipped {len(skipped_era)} set(s) in checklist+images queue."
+                        )
+                    raw_tq = filtered_tq
+                mode_checklist_and_images_card_by_card(
+                    target_queue=raw_tq,
+                    clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
+                    cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
+                    incremental=bool(payload.get("incremental", True)),
+                    force_refresh=bool(payload.get("force_refresh", False)),
+                )
+                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, {**payload, "target_queue": raw_tq}, _worker_log_cb)
+            elif job_type == "tcdb_upgrade":
+                mode_image_update_pipeline(target_queue=payload.get("target_queue"))
+                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
+            elif job_type == "tcdb_missing_back":
+                mode_missing_back_audit(target_queue=payload.get("target_queue"))
+                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
+            elif job_type == "tcdb_resume":
+                resume_saved_run()
+                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
+            elif job_type == "tcdb_checklist_scrape":
+                run_tcdb_checklist_pipeline(
+                    selected_tcdb_sets=payload.get("selected_tcdb_sets"),
+                    clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
+                    incremental=bool(payload.get("incremental", True)),
+                    force_refresh=bool(payload.get("force_refresh", False)),
+                    era_mode=str(payload.get("era_mode") or "modern"),
+                    vintage_pre_1952=bool(payload.get("vintage_pre_1952", False)),
+                )
+            elif job_type == "crawl_tcdb_directory":
+                eff_vintage = bool(payload.get("vintage_pre_1952", False)) or str(payload.get("era_mode") or "").strip().lower() == "pre_1952_vintage"
+                default_sy = 1886 if eff_vintage else 2020
+                default_ey = 1951 if eff_vintage else datetime.now().year
+                crawl_tcdb_master_set_directory(
+                    sports=payload.get("sports") or ["Baseball", "Football", "Basketball"],
+                    start_year=int(payload.get("start_year", default_sy)),
+                    end_year=int(payload.get("end_year", default_ey)),
+                    fetch_set_image_pct=bool(payload.get("fetch_set_image_pct", True)),
+                    max_image_pct_fetches=int(payload.get("max_image_pct_fetches", 150)),
+                    era_mode="pre_1952_vintage" if eff_vintage else str(payload.get("era_mode") or "modern"),
+                    vintage_pre_1952=eff_vintage,
+                )
+            elif job_type == "repair_tcdb_directory":
+                repair_tcdb_set_directory(
+                    fetch_missing_image_pct=bool(payload.get("fetch_missing_image_pct", False)),
+                    max_live_fetches=int(payload.get("max_live_fetches", 120)),
+                )
         elif job_type == "repair_checklists":
             repair_corrupted_checklists_and_processed_cards()
         elif job_type == "clean_reference_library":
@@ -6090,19 +6156,6 @@ def run_background_job_from_file(payload_path: Path):
             )
         elif job_type == "sync_set_library_status":
             sync_set_library_download_status(rebuild_master_checklist=True)
-        elif job_type == "crawl_tcdb_directory":
-            eff_vintage = bool(payload.get("vintage_pre_1952", False)) or str(payload.get("era_mode") or "").strip().lower() == "pre_1952_vintage"
-            default_sy = 1886 if eff_vintage else 2020
-            default_ey = 1951 if eff_vintage else datetime.now().year
-            crawl_tcdb_master_set_directory(
-                sports=payload.get("sports") or ["Baseball", "Football", "Basketball"],
-                start_year=int(payload.get("start_year", default_sy)),
-                end_year=int(payload.get("end_year", default_ey)),
-                fetch_set_image_pct=bool(payload.get("fetch_set_image_pct", True)),
-                max_image_pct_fetches=int(payload.get("max_image_pct_fetches", 150)),
-                era_mode="pre_1952_vintage" if eff_vintage else str(payload.get("era_mode") or "modern"),
-                vintage_pre_1952=eff_vintage,
-            )
         elif job_type in ("price_cards", "refresh_market_valuations"):
             unvalued_only = bool(payload.get("unvalued_only", False)) or str(payload.get("scope") or "").strip().lower() == "unvalued_only"
             force_refresh = bool(payload.get("force_refresh", False))

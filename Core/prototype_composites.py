@@ -1953,7 +1953,7 @@ def _scan_set_folder_fingerprints(ref_root: Path) -> dict[str, dict[str, Any]]:
                         cnt, max_mt = _scan_dir_tree(Path(ent.path))
                         if cnt > 0:
                             fps[ent.name] = {
-                                "set_key": canonical_set_key(ent.name),
+                                "set_key": canonical_set_key(ent.name.replace("_", " ")),
                                 "jpg_count": int(cnt),
                                 "max_mtime_ns": int(max_mt),
                                 "is_flat": False,
@@ -2016,6 +2016,90 @@ def _discover_set_template_pairs_in_folders(
     return merged
 
 
+def _normalize_target_set_names(
+    set_names: Optional[list[str] | tuple[str, ...] | set[str]],
+    current_fps: dict[str, dict[str, Any]],
+) -> tuple[Optional[set[str]], list[str], list[str], list[str]]:
+    """
+    Normalizes `set_names` (replacing `_` with spaces, mapping accidental TCDB URLs via
+    tracked-set metadata or URL slug, and diagnosing unmatched targets).
+    Returns `(target_set_keys, matched_targets, unmatched_targets, url_inputs_detected)`.
+    """
+    if not set_names:
+        return None, [], [], []
+
+    cur_set_keys = {str(v.get("set_key") or "") for v in current_fps.values()}
+    for folder_nm in current_fps.keys():
+        cur_set_keys.add(canonical_set_key(str(folder_nm).replace("_", " ")))
+    cur_set_keys.discard("")
+
+    url_to_folder: dict[str, str] = {}
+    url_inputs: list[str] = []
+    raw_items = [str(s or "").strip() for s in set_names if str(s or "").strip()]
+    if any(
+        it.lower().startswith(("http://", "https://")) or "tcdb.com/" in it.lower() or "viewset.cfm" in it.lower()
+        for it in raw_items
+    ):
+        try:
+            from Core.scraper_engine import load_tracked_sets_meta
+
+            meta = load_tracked_sets_meta(prioritize=False) or {}
+            for u, info in meta.items():
+                fn = str((info or {}).get("folder_name") or "").strip()
+                if u and fn:
+                    url_to_folder[str(u).strip().rstrip("/").lower()] = fn.replace("_", " ").strip()
+        except Exception:
+            pass
+
+    target_keys: set[str] = set()
+    matched_targets: list[str] = []
+    unmatched_targets: list[str] = []
+
+    for raw_s in raw_items:
+        low_s = raw_s.lower()
+        is_url = low_s.startswith(("http://", "https://")) or "tcdb.com/" in low_s or "viewset.cfm" in low_s
+        resolved_name = ""
+        if is_url:
+            url_inputs.append(raw_s)
+            mapped = url_to_folder.get(raw_s.rstrip("/").lower(), "")
+            if mapped:
+                resolved_name = mapped
+            else:
+                m_slug = re.search(r"/sid/\d+/([^/?#]+)", raw_s, re.IGNORECASE)
+                if m_slug:
+                    resolved_name = m_slug.group(1).replace("-", " ").replace("_", " ").strip()
+        else:
+            resolved_name = re.sub(r"\s+", " ", raw_s.replace("_", " ")).strip()
+
+        sk = canonical_set_key(resolved_name) if resolved_name else ""
+        if sk:
+            target_keys.add(sk)
+            if sk in cur_set_keys:
+                matched_targets.append(resolved_name)
+            else:
+                unmatched_targets.append(raw_s)
+        else:
+            unmatched_targets.append(raw_s)
+
+    if url_inputs:
+        print(
+            f"  ⚠️ [Prototype Hook] Normalized {len(url_inputs)} URL target(s) -> {len(matched_targets)} matched, {len(unmatched_targets)} unmatched.",
+            flush=True,
+        )
+    elif unmatched_targets:
+        print(
+            f"  ⚠️ [Prototype Hook] {len(unmatched_targets)} target set(s) not found in Reference Library: {unmatched_targets[:5]}",
+            flush=True,
+        )
+
+    # Defensive fallback: if caller passed TCDB URLs that couldn't be resolved, fall back to
+    # fingerprint-based incremental detection so changed sets still rebuild (`rebuilt_sets > 0`).
+    if url_inputs and not matched_targets:
+        return None, [], unmatched_targets, url_inputs
+
+    return (target_keys or None), matched_targets, unmatched_targets, url_inputs
+
+
 def rebuild_prototype_composites(
     set_names: Optional[list[str] | tuple[str, ...] | set[str]] = None,
     incremental: bool = True,
@@ -2036,10 +2120,6 @@ def rebuild_prototype_composites(
     cache_dir.mkdir(parents=True, exist_ok=True)
     ref_root = _resolve_reference_library_dir(set_library_dir)
 
-    target_set_keys: Optional[set[str]] = None
-    if set_names:
-        target_set_keys = {canonical_set_key(s) for s in set_names if canonical_set_key(s)}
-
     prev_cv_threads = None
     try:
         prev_cv_threads = int(cv2.getNumThreads())
@@ -2050,6 +2130,8 @@ def rebuild_prototype_composites(
     reused_sets_count = 0
     rebuilt_sets_count = 0
     skipped_unchanged = False
+    matched_targets: list[str] = []
+    unmatched_targets: list[str] = []
 
     try:
         with interprocess_file_lock(cache_dir / "prototypes_build.lock"):
@@ -2062,6 +2144,7 @@ def rebuild_prototype_composites(
             )
 
             current_fps = _scan_set_folder_fingerprints(ref_root)
+            target_set_keys, matched_targets, unmatched_targets, _ = _normalize_target_set_names(set_names, current_fps)
             saved_fps: dict[str, dict[str, Any]] = {}
             if isinstance(prev_active, dict) and isinstance(prev_active.get("set_folder_fingerprints"), dict):
                 saved_fps = dict(prev_active["set_folder_fingerprints"])
@@ -2159,6 +2242,9 @@ def rebuild_prototype_composites(
                 status["skipped_unchanged"] = True
                 status["reused_sets"] = reused_sets_count
                 status["rebuilt_sets"] = 0
+                status["matched_targets"] = matched_targets
+                status["unmatched_targets"] = unmatched_targets
+                status["last_built_at"] = str(status.get("last_built_at") or status.get("built_at") or "")
                 return status
 
             cat_reader = ensure_shared_catalog(base_dir=base_dir, checklist_path=checklist_path)
@@ -2313,6 +2399,9 @@ def rebuild_prototype_composites(
     status["skipped_unchanged"] = bool(skipped_unchanged)
     status["reused_sets"] = int(reused_sets_count)
     status["rebuilt_sets"] = int(rebuilt_sets_count)
+    status["matched_targets"] = matched_targets
+    status["unmatched_targets"] = unmatched_targets
+    status["last_built_at"] = str(status.get("last_built_at") or status.get("built_at") or "")
     return status
 
 

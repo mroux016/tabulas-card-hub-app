@@ -81,6 +81,14 @@ TASK_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default_cron_or_interval": "weekly",
         "default_time_of_day": "04:30",
     },
+    "daily_log_digest": {
+        "task_id": "daily_log_digest",
+        "label": "Daily Log Digest & Google Drive Sync",
+        "description": "Distills yesterday's completed master log into Logs/Digests/YYYYMMDD_tabulas_digest.txt and syncs to Google Drive.",
+        "default_enabled": False,
+        "default_cron_or_interval": "daily",
+        "default_time_of_day": "00:15",
+    },
 }
 
 _VALID_INTERVALS = {"daily", "weekly", "hourly", "every_6h", "every_12h"}
@@ -94,6 +102,7 @@ _TASK_ICONS: dict[str, str] = {
     "learned_set_priors_refresh": "🎯",
     "housekeeping_hygiene": "🧹",
     "refresh_pack_odds": "🎲",
+    "daily_log_digest": "📜",
 }
 
 # ==============================================================================
@@ -327,7 +336,7 @@ def clear_background_task_registry() -> None:
 
 def _default_task_entry(task_id: str) -> dict[str, Any]:
     meta = TASK_DEFINITIONS[task_id]
-    return {
+    entry: dict[str, Any] = {
         "task_id": task_id,
         "label": meta["label"],
         "description": meta["description"],
@@ -339,6 +348,12 @@ def _default_task_entry(task_id: str) -> dict[str, Any]:
         "last_message": "",
         "deferred_count": 0,
     }
+    if task_id == "daily_log_digest":
+        from Core.log_digest import get_default_gdrive_sync_dir
+
+        entry["sync_to_gdrive"] = True
+        entry["gdrive_sync_dir"] = get_default_gdrive_sync_dir()
+    return entry
 
 
 def build_default_schedule() -> dict[str, Any]:
@@ -395,6 +410,11 @@ def _normalize_schedule_dict(raw: Any) -> dict[str, Any]:
                 entry["deferred_count"] = max(0, int(src.get("deferred_count") or 0))
             except Exception:
                 entry["deferred_count"] = 0
+            if tid == "daily_log_digest":
+                if "sync_to_gdrive" in src:
+                    entry["sync_to_gdrive"] = bool(src["sync_to_gdrive"])
+                if "gdrive_sync_dir" in src:
+                    entry["gdrive_sync_dir"] = str(src.get("gdrive_sync_dir") or "").strip()
     if raw.get("updated_at"):
         base["updated_at"] = str(raw.get("updated_at"))
     return base
@@ -464,6 +484,11 @@ def update_maintenance_schedule(
                     t["cron_or_interval"] = _normalize_interval(patch["cron_or_interval"], t["cron_or_interval"])
                 if "time_of_day" in patch:
                     t["time_of_day"] = _normalize_time_of_day(patch["time_of_day"], t["time_of_day"])
+                if tid == "daily_log_digest":
+                    if "sync_to_gdrive" in patch:
+                        t["sync_to_gdrive"] = bool(patch["sync_to_gdrive"])
+                    if "gdrive_sync_dir" in patch:
+                        t["gdrive_sync_dir"] = str(patch.get("gdrive_sync_dir") or "").strip()
 
         curr["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -723,6 +748,11 @@ def _run_housekeeping_hygiene(
 def _default_task_runner(
     task_id: str,
     log_cb: Optional[Callable[[str], None]] = None,
+    *,
+    task_cfg: Optional[dict[str, Any]] = None,
+    manual: bool = False,
+    target_date: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> tuple[bool, str]:
     def _emit(msg: str) -> None:
         if log_cb is not None:
@@ -782,7 +812,52 @@ def _default_task_runner(
         _emit(msg)
         return bool(res.get("success", True)), msg
 
+    if task_id == "daily_log_digest":
+        from Core.log_digest import run_daily_log_digest
+
+        t_cfg = task_cfg if isinstance(task_cfg, dict) else {}
+        sync_drive = bool(t_cfg.get("sync_to_gdrive", True))
+        drive_dir = t_cfg.get("gdrive_sync_dir")
+        eff_mode = "today" if (manual and not target_date) else "yesterday"
+        _emit(f"Running daily log digest (mode={eff_mode}, target_date={target_date or 'auto'})...")
+        res = run_daily_log_digest(
+            mode=eff_mode,
+            target_date=target_date,
+            sync_to_gdrive=sync_drive,
+            gdrive_sync_dir=drive_dir,
+            now=now,
+            log_cb=_emit,
+        )
+        return bool(res.get("ok", True)), str(res.get("message") or "Daily log digest complete.")
+
     raise ValueError(f"Unknown maintenance task_id: {task_id}")
+
+
+def run_startup_log_digest_catchup(
+    schedule_path: Optional[Path] = None,
+    logs_root: Optional[Path | str] = None,
+    digests_dir: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """
+    Startup catch-up scan over the last 7 completed days for any day missing a digest,
+    whose raw log grew since the last digest, or whose Drive sync was missed.
+    """
+    from Core.log_digest import run_daily_log_digest
+
+    cfg = load_maintenance_schedule(schedule_path)
+    t_cfg = (cfg.get("tasks") or {}).get("daily_log_digest") or {}
+    return run_daily_log_digest(
+        mode="catchup",
+        logs_root=logs_root,
+        digests_dir=digests_dir,
+        sync_to_gdrive=bool(t_cfg.get("sync_to_gdrive", True)),
+        gdrive_sync_dir=t_cfg.get("gdrive_sync_dir"),
+        lookback_days=7,
+        now=now,
+        log_cb=log_cb,
+    )
 
 
 def run_maintenance_task(
@@ -793,6 +868,7 @@ def run_maintenance_task(
     task_runner: Optional[Callable[[str], tuple[bool, str]]] = None,
     busy_checker: Optional[Callable[[], tuple[bool, str]]] = None,
     now: Optional[datetime] = None,
+    target_date: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Executes a single maintenance task with idle-guard deferral, shared background
@@ -858,7 +934,14 @@ def run_maintenance_task(
             _stream_log(f"Executing {title} ({trigger})...")
             ok, msg = task_runner(task_id)
         else:
-            ok, msg = _default_task_runner(task_id, log_cb=_stream_log)
+            ok, msg = _default_task_runner(
+                task_id,
+                log_cb=_stream_log,
+                task_cfg=t_entry,
+                manual=manual,
+                target_date=target_date,
+                now=ref_now,
+            )
         t_entry["last_run"] = now_str
         t_entry["last_status"] = "ok" if ok else "error"
         t_entry["last_message"] = f"{'[Manual] ' if manual else ''}{msg}".strip()
@@ -961,6 +1044,10 @@ def start_maintenance_scheduler_daemon(
         # Short initial delay so startup cache prewarm finishes first
         if _DAEMON_STOP_EVENT.wait(timeout=min(15, interval)) or _should_stop():
             return
+        try:
+            run_startup_log_digest_catchup()
+        except Exception:
+            pass
         while not _should_stop():
             try:
                 evaluate_and_run_due_tasks()

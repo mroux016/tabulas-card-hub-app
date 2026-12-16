@@ -2572,25 +2572,33 @@ def _start_background_cache_prewarm():
 def _start_background_proxy_bootstrap():
     """
     Non-blocking startup hook that validates/launches configured localhost `wireproxy`
-    instances when `scraper_proxy_pool` contains loopback proxies.
+    instances and auto-attaches the healthiest non-quarantined proxy profile at Hub boot.
     """
     def _proxy_worker():
         try:
-            from Core.proxy_manager import ensure_proxies_ready, is_localhost_proxy
+            from Core.scraper_engine import initialize_configured_proxy
             pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
-            if not any(is_localhost_proxy(p) for p in pool):
+            if not pool:
                 return
-            res = ensure_proxies_ready(pool)
+            res = initialize_configured_proxy(pool, launch_local=True, reason="hub boot auto-init")
             for item in res.get("results") or []:
                 hp = str(item.get("proxy") or "").replace("http://", "").replace("https://", "")
                 if item.get("ok"):
+                    q_tag = " [QUARANTINED]" if item.get("quarantined") else ""
                     print(
-                        f"  [PROXY OK] {hp} -> ip={item.get('ip')} "
+                        f"  [PROXY OK]{q_tag} {hp} -> ip={item.get('ip')} "
                         f"(loc={item.get('loc') or '?'}, colo={item.get('colo') or '?'})",
                         flush=True,
                     )
                 else:
                     print(f"  [PROXY DOWN] {hp} -> {item.get('error') or 'unreachable'}", flush=True)
+            if res.get("attached") and res.get("profile"):
+                print(f"  [PROXY ATTACHED] {res['profile'].get('display')}", flush=True)
+            elif res.get("all_quarantined"):
+                print(
+                    f"  [PROXY QUARANTINED] All profiles quarantined (cooldown: {res.get('cooldown_eta_str')})",
+                    flush=True,
+                )
         except Exception as e:
             print(f"  [PROXY WARN] Startup proxy check failed: {e}", flush=True)
 
@@ -6160,6 +6168,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/scraper/proxies/status":
             from Core.proxy_manager import get_proxies_status
+            from Core.scraper_engine import get_live_scraper_monitor_meta
             pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
             st = get_proxies_status(pool)
             self._send_json({
@@ -6167,7 +6176,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "configured_pool": pool,
                 "healthy_proxies": st.get("healthy_proxies", []),
                 "results": st.get("results", []),
+                "quarantine": st.get("quarantine", {}),
+                "all_quarantined": bool(st.get("all_quarantined", False)),
+                "min_cooldown_remaining_s": int(st.get("min_cooldown_remaining_s") or 0),
+                "active_profile": get_live_scraper_monitor_meta(),
             })
+            return
+
+        if route == "/api/logs/digests":
+            from Core.log_digest import list_generated_digests
+            self._send_json({"success": True, "digests": list_generated_digests()})
             return
 
         if route == "/api/rate-learner":
@@ -12032,20 +12050,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
             force_run = bool(payload.get("force", False))
             sync_run = bool(payload.get("sync", False))
+            target_date = str(payload.get("target_date") or "").strip() or None
             if not force_run:
                 busy, reason = is_worker_pool_busy()
                 if busy:
-                    def_res = run_maintenance_task(task_id, manual=True, respect_idle_guard=True)
+                    def_res = run_maintenance_task(task_id, manual=True, respect_idle_guard=True, target_date=target_date)
                     self._send_json(def_res)
                     return
             if sync_run:
-                res = run_maintenance_task(task_id, manual=True, respect_idle_guard=not force_run)
+                res = run_maintenance_task(task_id, manual=True, respect_idle_guard=not force_run, target_date=target_date)
                 self._send_json(res)
                 return
             threading.Thread(
                 target=run_maintenance_task,
                 args=(task_id,),
-                kwargs={"manual": True, "respect_idle_guard": not force_run},
+                kwargs={"manual": True, "respect_idle_guard": not force_run, "target_date": target_date},
                 name=f"tabulas-maint-{task_id}",
                 daemon=True,
             ).start()
@@ -12056,6 +12075,25 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "message": f"Started '{TASK_DEFINITIONS[task_id]['label']}' in background.",
                 "schedule": load_maintenance_schedule(),
             })
+            return
+
+        if route == "/api/logs/digest/run" and isinstance(payload, dict):
+            from Core.log_digest import run_daily_log_digest
+            from Core.maintenance_scheduler import load_maintenance_schedule
+            sched = load_maintenance_schedule()
+            t_cfg = (sched.get("tasks") or {}).get("daily_log_digest") or {}
+            mode = str(payload.get("mode") or "today").strip() or "today"
+            target_date = str(payload.get("target_date") or "").strip() or None
+            sync_drive = bool(payload.get("sync_to_gdrive", t_cfg.get("sync_to_gdrive", True)))
+            drive_dir = payload.get("gdrive_sync_dir") if "gdrive_sync_dir" in payload else t_cfg.get("gdrive_sync_dir")
+            res_dig = run_daily_log_digest(
+                mode=mode,
+                target_date=target_date,
+                sync_to_gdrive=sync_drive,
+                gdrive_sync_dir=drive_dir,
+                force=True,
+            )
+            self._send_json({"success": bool(res_dig.get("ok", True)), **res_dig})
             return
 
         if route == "/api/sales/drafts/update" and isinstance(payload, dict):
@@ -13021,13 +13059,29 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "Saved Scraper Proxy Pool",
                 f"proxies={len(saved_sc.get('scraper_proxy_pool') or [])}",
             )
+            try:
+                from Core.scraper_engine import initialize_configured_proxy
+                pool_now = saved_sc.get("scraper_proxy_pool") or []
+                if pool_now:
+                    threading.Thread(
+                        target=initialize_configured_proxy,
+                        args=(pool_now,),
+                        kwargs={"launch_local": False, "reason": "scraper settings updated"},
+                        daemon=True,
+                    ).start()
+            except Exception:
+                pass
             self._send_json({"success": True, "settings": saved_sc})
             return
 
         if route == "/api/scraper/proxies/restart":
-            from Core.proxy_manager import ensure_proxies_ready
+            from Core.proxy_manager import clear_proxy_quarantine, ensure_proxies_ready
+            from Core.scraper_engine import get_live_scraper_monitor_meta, initialize_configured_proxy
+            if isinstance(payload, dict) and payload.get("clear_quarantine"):
+                clear_proxy_quarantine()
             pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
             res = ensure_proxies_ready(pool, force_relaunch=True)
+            initialize_configured_proxy(pool, launch_local=False, reason="manual proxy restart")
             healthy = res.get("healthy_proxies", [])
             _log_ui_action_to_file(
                 "Settings",
@@ -13040,6 +13094,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "healthy_proxies": healthy,
                 "results": res.get("results", []),
                 "relaunched": bool(res.get("relaunched")),
+                "quarantine": res.get("quarantine", {}),
+                "all_quarantined": bool(res.get("all_quarantined", False)),
+                "min_cooldown_remaining_s": int(res.get("min_cooldown_remaining_s") or 0),
+                "active_profile": get_live_scraper_monitor_meta(),
             })
             return
 
