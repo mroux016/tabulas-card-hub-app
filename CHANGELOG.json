@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.16",
+      "date": "2026-12-16",
+      "title": "Phase A–D Release: Backend Stability, Capability-Scoped Proxy Health & Daily Log Digest, Top-Bar Dev Gate & Unified Display Controls, Non-Secret Settings Snapshots & Settings Audit Cleanup",
+      "summary": "Full four-phase v0.29.0-beta.16 release: Phase A hardens Stage-2 missing-image guards, async compute status caching, lock decoupling, Tier-4 caps, and domain-scoped reloads; Phase B & B Add-On introduce capability-scoped proxy health (web vs. images), Cloudflare WAF quarantine + Direct rotation slot, incremental prototype hooks, and Daily Log Digest with Google Drive sync; Phase C adds the top-bar Dev gate, unified WYSIWYG Display dropdown, immediate checkpoint dismissal on resume, and Phase B UI controls; and Phase D delivers atomic non-secret Settings & Configuration Snapshots (rolling 20 + Google Drive mirror, diff preview, restore, export/import), fixes manual RapidOCR GPU / OpenCL 600 DPI toggle persistence, removes internal sprint codenames and duplicate/dead Settings & DevTools controls, and resolves all triaged test & shutdown issues.",
+      "sections": {
+        "Features & Improvements": [
+          "Non-Secret Settings & Config Snapshot Backup / Restore (Core/config.py, Core/settings_backup.py, launch_tabulas_hub.py, Core/undo_memory_routes.py): Added atomic JSON snapshots (`Data/Backups/Settings/settings_backup_latest.json` + rolling 20 timestamped snapshots) with strict secret exclusion (DPAPI vault, API keys, GitHub/PSA tokens, SMTP passwords, webhooks, cookies, mobile bearer tokens, and proxy credentials), automatic snapshots on settings saves and startup drift, optional Google Drive mirror (`G:\\My Drive\\Tabulas Card Hub\\Settings Backups`), diff preview, pre-restore safety backups, and JSON export/import via 7 new `/api/settings/*` routes.",
+          "Scraper Reliability, Capability-Scoped Proxy Health & Daily Log Digest (Core/proxy_manager.py, Core/scraper_engine.py, Core/log_digest.py, Core/maintenance_scheduler.py): Added capability-scoped proxy health (`web_ok` vs `images_ok`), Cloudflare WAF quarantine with cooldown timers, `include_direct_in_rotation` support, incremental prototype bank hooks, and Daily Log Digest distillation with Google Drive sync.",
+          "Backend & Runtime Stability (Core/vision_grader.py, Core/compute_backend.py, Core/batch_processor.py, Core/global_scan_queue.py): Hardened Stage-2 missing-image guards, async compute status caching, lock decoupling, Tier-4 caps, and domain-scoped UI refreshes."
+        ],
+        "UI & Workflow": [
+          "Settings -> Updates & Backup Snapshots Card & Audit Cleanup (App.jsx): Added the Settings & Configuration Snapshots card (last snapshot timestamp, Backup Now, Compare / Restore with live diff table, Export/Import JSON, Google Drive mirror toggle); removed internal sprint codenames (`Win #1`–`Win #4`, `Phase A`, `RX 9070 XT`, `v25`) and added plain-English tooltips in Scanner & Vision; removed duplicate Local Maintenance Scheduler (Updates & Backup), duplicate Storage Architecture & Utilities (Integrations), and dead Refresh Maintenance Schedule Status (Developer Tools); and renumbered Developer Tools sections 8 and 9.",
+          "Top-Bar Dev Gate, Unified WYSIWYG Display Dropdown & Checkpoint Dismissal (App.jsx, launch_tabulas_hub.py): Gated header Dev controls behind Developer Mode, unified Text Size & UI Density in the header Display popover, dismissed resumable checkpoints immediately on resume, and surfaced Phase B proxy capability badges and Daily Log Digest controls."
+        ],
+        "Bug Fixes": [
+          "Manual GPU/OpenCL Compute Toggle Persistence & Restore Integrity (Core/compute_backend.py, Core/settings_backup.py): Fixed `save_compute_settings()` and `restore_snapshot()` to promote `ocr_compute_mode = 'manual_gpu'` when `enable_ocr_gpu` or `enable_opencl_cv` is enabled, preventing `_apply_v2_cpu_ocr_policy()` from silently resetting user choices back to `False`.",
+          "Batch Glob Bracket Escaping, Lanes Refresher Wake & Clean Windows Shutdown (Core/vision_grader.py, launch_tabulas_hub.py, Core/memory_manager.py, Core/undo_memory_routes.py): Fixed `_resolve_batch_side()` filename matching when SKUs are wrapped in `[...]`, started/awakened the lanes snapshot refresher on Dev Tool log emits, and fixed 64-bit `TerminateProcess` handle handling after `SHUTDOWN_COMPLETE` fsync so clean shutdown exits immediately with `exit_code == 0`."
+        ],
+        "Tests": [
+          "Phase A–D Suites, 100% Route Coverage & Triaged Regressions (tests/test_v29_beta16_phase_a_stability.py, phase_b_scraper_digest.py, phase_c_ui_checkpoints.py, phase_d_settings_backup.py, test_scraper_cf_proxy_monitor.py, test_wave3_beta15_bughunt.py, test_eleven_upgrades.py, test_bughunt_all_endpoints.py, test_ui_boot_smoke.py): All 61 tests across the 9 suites pass with 0 uncovered server routes, 0 unexpected 500s, and 0 Playwright console/Babel/React errors."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.15",
       "date": "2026-12-15",
       "title": "Wave 3 Bug Hunt: Complete Sandbox Overlay Isolation (Caches, Checklists, Updater, Startup Maintenance), Frame-0 Sandbox Ribbon Hydration, & Fast-ID Batch Grading Image Resolution",

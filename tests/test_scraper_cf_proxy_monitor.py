@@ -376,6 +376,7 @@ def test_cloudflare_manual_pause_emits_action_required_and_clears_on_recovery_an
                 proxy_pool=["http://127.0.0.1:8881"],
                 max_attempts=1,
                 require_image_probe=True,
+                include_direct_in_rotation=False,
             )
 
     assert any("[Proxy] [HARDBLOCK] Profile 'wp1 (wg_east) (127.0.0.1:8881)'" in ln for ln in logs)
@@ -389,6 +390,7 @@ def test_cloudflare_manual_pause_emits_action_required_and_clears_on_recovery_an
     assert "hard-blocked" in meta_blocked["cloudflare_captcha_reason"].lower()
 
     # Case B: Clean session recovery clears cloudflare_captcha_needed automatically
+    isolated_env["pm"].clear_proxy_quarantine("http://127.0.0.1:8881")
     class _HealthySB:
         def __init__(self, **_kw):
             self.driver = _FakeDriver()

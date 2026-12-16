@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.29.0-beta.15"
-DEFAULT_FALLBACK_DATE = "2026-12-15"
+DEFAULT_FALLBACK_VERSION = "0.29.0-beta.16"
+DEFAULT_FALLBACK_DATE = "2026-12-16"
 DEFAULT_FALLBACK_TITLE = (
-    "Wave 3 Bug Hunt: Complete Sandbox Overlay Isolation (Caches, Checklists, Updater, Startup Maintenance), Frame-0 Sandbox Ribbon Hydration, & Fast-ID Batch Grading Image Resolution"
+    "Phase A–D Release: Backend Stability, Capability-Scoped Proxy Health & Daily Log Digest, Top-Bar Dev Gate & Unified Display Controls, Non-Secret Settings Snapshots & Settings Audit Cleanup"
 )
 
 _PRE_STAGE_RANKS = {

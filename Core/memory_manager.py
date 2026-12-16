@@ -1833,6 +1833,20 @@ def shutdown_all_resources(
         }
 
         if exit_process:
+            try:
+                from Core.master_logger import flush_async_logs as _flush_async_exit
+                _flush_async_exit(timeout=1.0)
+            except Exception:
+                pass
+            if os.name == "nt":
+                try:
+                    import ctypes
+                    k32 = ctypes.windll.kernel32
+                    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+                    k32.TerminateProcess.restype = ctypes.c_int
+                    k32.TerminateProcess(ctypes.c_void_p(-1), 0)
+                except Exception:
+                    pass
             os._exit(0)
         return res
 

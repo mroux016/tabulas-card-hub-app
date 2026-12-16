@@ -769,6 +769,23 @@ def _emit_dev_tool_monitor_line(line: str, tool_slug: str = "dev_tools") -> None
     except Exception:
         pass
     _bump_revision("lanes")
+    try:
+        wake_lanes_snapshot_refresher()
+    except Exception:
+        pass
+
+
+def _safe_trigger_settings_snapshot(reason: str) -> None:
+    try:
+        def _run():
+            try:
+                from Core.settings_backup import trigger_auto_snapshot
+                trigger_auto_snapshot(reason=reason)
+            except Exception:
+                pass
+        threading.Thread(target=_run, name="tabulas-auto-settings-snapshot", daemon=True).start()
+    except Exception:
+        pass
 
 
 _VENDOR_SCRIPT_MAP: dict[str, dict[str, str]] = {
@@ -6166,6 +6183,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "sources": load_comp_sources()})
             return
 
+        if route == "/api/settings/backups":
+            from Core.settings_backup import list_snapshots
+            self._send_json({"success": True, **list_snapshots()}, no_cache=True)
+            return
+
+        if route == "/api/settings/backups/export":
+            from Core.settings_backup import export_snapshot
+            sid = (query.get("id") or ["current"])[0].strip() or "current"
+            try:
+                snap = export_snapshot(snapshot_id=sid)
+                self._send_json(snap, no_cache=True)
+            except (FileNotFoundError, ValueError) as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=404 if isinstance(exc, FileNotFoundError) else 400)
+            return
+
+        if route == "/api/settings/ui-prefs":
+            from Core.settings_backup import load_ui_preferences
+            self._send_json({"success": True, "prefs": load_ui_preferences()}, no_cache=True)
+            return
+
         if route == "/api/values-comps/list":
             from Core.database import load_inventory_df
             from Core.valuation_store import build_values_comps_list
@@ -7968,6 +8005,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             import updater
             try:
                 saved = updater.save_updater_config(payload)
+                _safe_trigger_settings_snapshot("updater_config")
                 self._send_json({
                     "ok": True,
                     "success": True,
@@ -9515,12 +9553,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if action_s == "add":
                     src_in = payload.get("source") if isinstance(payload.get("source"), dict) else payload
                     created = add_comp_source(src_in)
+                    _safe_trigger_settings_snapshot("comp_sources")
                     self._send_json({"success": True, "source": created, "sources": load_comp_sources()})
                     return
                 if action_s == "update":
                     sid = str(payload.get("id") or payload.get("source_id") or "").strip()
                     updates = payload.get("updates") if isinstance(payload.get("updates"), dict) else payload
                     updated = update_comp_source(sid, updates)
+                    _safe_trigger_settings_snapshot("comp_sources")
                     self._send_json({"success": True, "source": updated, "sources": load_comp_sources()})
                     return
                 if action_s == "toggle":
@@ -9536,20 +9576,24 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         else (not bool(cur_item.get("enabled", True)))
                     )
                     updated = update_comp_source(sid, {"enabled": new_enabled})
+                    _safe_trigger_settings_snapshot("comp_sources")
                     self._send_json({"success": True, "source": updated, "sources": load_comp_sources()})
                     return
                 if action_s == "delete":
                     sid = str(payload.get("id") or payload.get("source_id") or "").strip()
                     remaining = delete_comp_source(sid)
+                    _safe_trigger_settings_snapshot("comp_sources")
                     self._send_json({"success": True, "sources": remaining})
                     return
                 if action_s == "reorder":
                     ordered_ids = payload.get("ordered_ids") or payload.get("ids") or []
                     reordered = reorder_comp_sources([str(x) for x in ordered_ids])
+                    _safe_trigger_settings_snapshot("comp_sources")
                     self._send_json({"success": True, "sources": reordered})
                     return
                 if action_s == "reset":
                     reset_list = reset_default_comp_sources()
+                    _safe_trigger_settings_snapshot("comp_sources")
                     self._send_json({"success": True, "sources": reset_list})
                     return
                 self._send_json({"success": False, "error": f"Unknown comp-sources action: {action_s}"}, status=400)
@@ -11574,6 +11618,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
             elif act == "save_alert_settings":
                 saved = save_market_alert_settings(dict(payload.get("settings") or {}))
+                _safe_trigger_settings_snapshot("market_alerts")
                 self._send_json({"success": True, "settings": saved})
                 return
             elif act == "test_alert":
@@ -11879,12 +11924,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/schedules" and isinstance(payload, list):
             import cli
             synced, msgs = cli.save_and_sync_all_scheduled_jobs(payload)
+            _safe_trigger_settings_snapshot("task_schedules")
             self._send_json({"success": True, "schedules": synced, "messages": msgs})
             return
 
         if route == "/api/maintenance/schedule" and isinstance(payload, dict):
             from Core.maintenance_scheduler import update_maintenance_schedule
             saved_ms = update_maintenance_schedule(payload)
+            _safe_trigger_settings_snapshot("maintenance_schedule")
             self._send_json({"success": True, "schedule": saved_ms})
             return
 
@@ -13169,6 +13216,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 f"Saved GPU Settings (mode={saved_cs['compute_mode']})",
                 f"ocr_gpu={saved_cs['enable_ocr_gpu']}, opencl={saved_cs['enable_opencl_cv']}, max_gpu_workers={saved_cs['max_concurrent_gpu_workers']}",
             )
+            _safe_trigger_settings_snapshot("compute_settings")
             self._send_json({"success": True, "settings": saved_cs, "status": probe_system_hardware(force_refresh=True, wait=False)})
             return
 
@@ -13180,6 +13228,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "Saved Scraper Proxy Pool",
                 f"proxies={len(saved_sc.get('scraper_proxy_pool') or [])}, include_direct={saved_sc.get('include_direct_in_rotation', True)}",
             )
+            _safe_trigger_settings_snapshot("scraper_settings")
             try:
                 from Core.scraper_engine import initialize_configured_proxy
                 pool_now = saved_sc.get("scraper_proxy_pool") or []
@@ -13393,6 +13442,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             saved_pol = save_pricing_policy(updates_obj)
             _log_ui_action_to_file("Valuation", "Updated Storefront Pricing & Shipping Policy")
+            _safe_trigger_settings_snapshot("pricing_policy")
             self._send_json(
                 {
                     "ok": True,
@@ -13639,6 +13689,85 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/api/settings/ui-prefs" and isinstance(payload, dict):
+            from Core.settings_backup import save_ui_preferences
+            saved_ui = save_ui_preferences(payload)
+            _safe_trigger_settings_snapshot("ui_prefs_saved")
+            self._send_json({"success": True, "prefs": saved_ui}, no_cache=True)
+            return
+
+        if route == "/api/settings/backups/create":
+            from Core.settings_backup import create_snapshot, list_snapshots, save_backup_prefs
+            p_in = payload if isinstance(payload, dict) else {}
+            if "sync_to_gdrive" in p_in or "gdrive_backup_dir" in p_in:
+                pref_patch = {}
+                if "sync_to_gdrive" in p_in:
+                    pref_patch["sync_to_gdrive"] = bool(p_in["sync_to_gdrive"])
+                if "gdrive_backup_dir" in p_in:
+                    pref_patch["gdrive_backup_dir"] = str(p_in["gdrive_backup_dir"] or "").strip()
+                save_backup_prefs(pref_patch)
+            snap_res = create_snapshot(reason=str(p_in.get("reason") or "manual"))
+            self._send_json({"success": True, "snapshot": snap_res, "backups": list_snapshots()}, no_cache=True)
+            return
+
+        if route == "/api/settings/backups/diff" and isinstance(payload, dict):
+            from Core.settings_backup import collect_current_settings, diff_settings, load_snapshot, sanitize_settings_payload
+            try:
+                cur = collect_current_settings()
+                if isinstance(payload.get("payload"), dict):
+                    env_p = payload["payload"]
+                    if not isinstance(env_p.get("sections"), dict):
+                        raise ValueError("Snapshot payload missing 'sections'")
+                    tgt_sections = sanitize_settings_payload(env_p["sections"])
+                    meta = {
+                        "snapshot_id": str(env_p.get("snapshot_id") or "import"),
+                        "created_at": str(env_p.get("created_at") or ""),
+                        "app_version": str(env_p.get("app_version") or ""),
+                        "reason": str(env_p.get("reason") or "import"),
+                    }
+                else:
+                    sid = str(payload.get("snapshot_id") or "latest").strip()
+                    snap_obj = load_snapshot(sid)
+                    tgt_sections = snap_obj.get("sections") or {}
+                    meta = {
+                        "snapshot_id": str(snap_obj.get("snapshot_id") or sid),
+                        "created_at": str(snap_obj.get("created_at") or ""),
+                        "app_version": str(snap_obj.get("app_version") or ""),
+                        "reason": str(snap_obj.get("reason") or ""),
+                    }
+                diff_rows = diff_settings(cur, tgt_sections)
+                self._send_json({
+                    "success": True,
+                    "diff": diff_rows,
+                    "changed_count": len(diff_rows),
+                    "snapshot_meta": meta,
+                }, no_cache=True)
+            except (FileNotFoundError, ValueError) as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=404 if isinstance(exc, FileNotFoundError) else 400)
+            return
+
+        if route == "/api/settings/backups/restore" and isinstance(payload, dict):
+            from Core.settings_backup import list_snapshots, restore_snapshot
+            try:
+                sid = str(payload.get("snapshot_id") or "latest").strip()
+                secs = payload.get("sections") if isinstance(payload.get("sections"), list) else None
+                res = restore_snapshot(sid, sections_filter=secs)
+                self._send_json({**res, "backups": list_snapshots()}, no_cache=True)
+            except (FileNotFoundError, ValueError) as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=404 if isinstance(exc, FileNotFoundError) else 400)
+            return
+
+        if route == "/api/settings/backups/import" and isinstance(payload, dict):
+            from Core.settings_backup import import_snapshot, list_snapshots
+            try:
+                raw_snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else payload
+                apply_flag = bool(payload.get("apply", False))
+                res = import_snapshot(raw_snap, apply=apply_flag)
+                self._send_json({**res, "backups": list_snapshots()}, no_cache=True)
+            except ValueError as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=400)
+            return
+
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
 
     def do_PUT(self):
@@ -13734,6 +13863,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 )
                 return
             saved_pol = save_pricing_policy(updates_obj)
+            _safe_trigger_settings_snapshot("pricing_policy")
             self._send_json(
                 {
                     "ok": True,
@@ -13990,6 +14120,24 @@ def launch_zero_node_python_react_server(
     try:
         from Core.maintenance_scheduler import start_maintenance_scheduler_daemon
         start_maintenance_scheduler_daemon(poll_seconds=60, shutdown_event=_SHUTDOWN_EVENT)
+    except Exception:
+        pass
+    try:
+        wake_lanes_snapshot_refresher()
+    except Exception:
+        pass
+    try:
+        def _startup_settings_snapshot_worker():
+            try:
+                from Core.settings_backup import create_snapshot_if_changed
+                create_snapshot_if_changed(reason="startup")
+            except Exception:
+                pass
+        threading.Thread(
+            target=_startup_settings_snapshot_worker,
+            name="tabulas-startup-settings-snapshot",
+            daemon=True,
+        ).start()
     except Exception:
         pass
 

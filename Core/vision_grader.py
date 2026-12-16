@@ -18265,10 +18265,12 @@ def resolve_card_row_and_images(
                 cand = batch_dir / fn
                 if cand.exists() and cand.is_file():
                     return cand
-        for pat in (f"{sku_s}_{side_suffix}.*", f"*_[{sku_s}]_{side_suffix}.*"):
-            for cand in sorted(batch_dir.glob(pat)):
-                if cand.is_file():
-                    return cand
+        for cand in sorted(batch_dir.iterdir()):
+            if not cand.is_file():
+                continue
+            cname = cand.name
+            if cname.startswith(f"{sku_s}_{side_suffix}.") or f"_[{sku_s}]_{side_suffix}." in cname:
+                return cand
         return None
 
     f_p = _resolve_batch_side(("Front_File", "Deferred_Front_File", "deferred_front_file"), "F")

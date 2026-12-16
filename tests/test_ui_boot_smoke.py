@@ -715,6 +715,42 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                         # Restore compact + auto text size
                         _click_header_density("compact")
                         page.set_viewport_size({"width": 1440, "height": 900})
+
+                        # Phase D Settings Audit & Snapshot Backup/Restore UI checks
+                        page.locator("[data-testid='top-right-settings-gear']").click()
+                        page.wait_for_timeout(150)
+
+                        # 1. Updates & Backup: Settings Snapshot card visible, duplicate scheduler absent
+                        page.locator("[data-settings-category='updates_backup']").click()
+                        page.wait_for_timeout(200)
+                        assert page.locator("[data-testid='settings-backup-card']").is_visible()
+                        assert page.locator("[data-testid='settings-backup-now-btn']").is_visible()
+                        assert page.locator("[data-testid='settings-backup-compare-btn']").is_visible()
+                        assert page.locator("[data-testid='settings-backup-export-btn']").is_visible()
+                        assert page.locator("[data-testid='settings-backup-import-btn']").is_visible()
+                        ub_text = page.locator("#root").inner_text()
+                        assert "Local Maintenance Scheduler" not in ub_text
+                        page.locator("[data-testid='settings-backup-now-btn']").click()
+                        page.wait_for_timeout(250)
+
+                        # 2. Scanner & Vision: zero Win # / Phase A codenames; renamed toggles + tooltips present
+                        page.locator("[data-settings-category='scanner_vision']").click()
+                        page.wait_for_timeout(200)
+                        sv_text = page.locator("#root").inner_text()
+                        assert "Win #" not in sv_text
+                        assert "Phase A" not in sv_text
+                        assert "RapidOCR GPU Acceleration" in sv_text
+                        assert "OpenCL 600 DPI Image Filters" in sv_text
+                        assert page.locator("[data-testid='toggle-rapidocr-gpu']").is_visible()
+                        assert page.locator("[data-testid='toggle-opencl-600dpi']").is_visible()
+
+                        # 3. Integrations: duplicate Storage Architecture absent, Proxy Pool + Digest intact
+                        page.locator("[data-settings-category='integrations']").click()
+                        page.wait_for_timeout(200)
+                        int_text = page.locator("#root").inner_text()
+                        assert "Storage Architecture & Utilities" not in int_text
+                        assert page.locator("[data-testid='proxy-pool-card']").is_visible()
+                        assert page.locator("[data-testid='daily-log-digest-controls']").is_visible()
                     if nav_label == "🧪 Dev":
                         assert "Loaded Caches Summary" in nav_root_text
                         assert "Worker Subprocesses" in nav_root_text

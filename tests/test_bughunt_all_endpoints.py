@@ -1299,6 +1299,9 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/scraper/settings",
         "/api/graded/settings",
         "/api/settings/comp-sources",
+        "/api/settings/backups",
+        "/api/settings/backups/export?id=current",
+        "/api/settings/ui-prefs",
         "/api/values-comps/list",
         "/api/values-comps/detail?sku=1000001",
         "/api/values-comps/audit",
@@ -1306,6 +1309,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/rate-learner",
         "/api/dashboard/summary",
         "/api/logs/list",
+        "/api/logs/digests",
         f"/api/logs/download?file={urllib.parse.quote(seeded['sample_log_rel'])}",
         "/api/assets/logos/missing_logo.png",
         "/api/grading/learning-status",
@@ -1487,6 +1491,13 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/graded/lookup-cert", {"company": "PSA", "cert_number": "87654321"})
     hit("POST", "/api/graded/settings", {"psa_api_token": "psa_tok_sweep"})
     hit("POST", "/api/settings/comp-sources", {"action": "reset"})
+    hit("POST", "/api/settings/ui-prefs", {"skin": "midnight_chrome", "text_size": "auto"})
+    _, bk_created = hit("POST", "/api/settings/backups/create", {"reason": "endpoint_sweep"})
+    bk_sid = (bk_created.get("snapshot") or {}).get("snapshot_id") or "latest"
+    hit("POST", "/api/settings/backups/diff", {"snapshot_id": bk_sid})
+    hit("POST", "/api/settings/backups/import", {"snapshot": {"schema_version": 1, "sections": {"ui_preferences": {"skin": "midnight_chrome"}}}, "apply": False})
+    hit("POST", "/api/settings/backups/restore", {"snapshot_id": bk_sid})
+    hit("POST", "/api/logs/digest/run", {"dry_run": True})
     hit("POST", "/api/values-comps/refresh", {"sku": "1000001"})
     hit("POST", "/api/values-comps/flag-mismatch", {"sku": "1000001", "reason": "Sweep test"})
     hit("POST", "/api/values-comps/bind-url", {"sku": "1000001", "url": "https://ebay.com/itm/1"})

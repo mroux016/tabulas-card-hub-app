@@ -503,6 +503,9 @@ LEGACY_DAILY_LOGS_ROOTS = [LOGS_ROOT_DIR / "Logs"]
 DAILY_LOG_DIR_FORMAT = "%Y-%m-%d"
 REPORTS_DIR = LOGS_ROOT_DIR / "Reports"
 DATA_DIR = BASE_DIR / "Data"
+SETTINGS_DIR = DATA_DIR / "Settings"
+SETTINGS_BACKUP_DIR = DATA_DIR / "Backups" / "Settings"
+UI_PREFS_FILE = SETTINGS_DIR / "ui_preferences.json"
 MAINTENANCE_SCHEDULE_FILE = DATA_DIR / "maintenance_schedule.json"
 UPDATER_CONFIG_FILE = DATA_DIR / "updater_config.json"
 

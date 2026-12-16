@@ -318,6 +318,14 @@ def save_compute_settings(updates: dict) -> dict:
         curr["enable_opencl"] = curr["enable_opencl_cv"]
         curr["opencl"] = curr["enable_opencl_cv"]
         curr["settings_schema_version"] = COMPUTE_SETTINGS_SCHEMA_VERSION
+        _ocr_toggle_keys = ("enable_ocr_gpu", "ocr_gpu", "enable_opencl_cv", "enable_opencl", "opencl")
+        if isinstance(updates, dict) and any(k in updates for k in _ocr_toggle_keys):
+            explicit_mode = str(updates.get("ocr_compute_mode") or "").strip().lower()
+            if (curr["enable_ocr_gpu"] or curr["enable_opencl_cv"]) and curr["compute_mode"] != "cpu":
+                if explicit_mode != "cpu":
+                    curr["ocr_compute_mode"] = "manual_gpu"
+            elif explicit_mode not in _MANUAL_GPU_OCR_MODES:
+                curr["ocr_compute_mode"] = "cpu"
         _apply_v2_cpu_ocr_policy(curr, curr)
         curr["enable_neural_embeddings"] = bool(curr.get("enable_neural_embeddings", True))
         curr["enable_defect_ai"] = bool(curr.get("enable_defect_ai", True))

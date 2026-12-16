@@ -677,7 +677,19 @@ def handle_undo_memory_http_request(
                     "shutdown_result": sd_res,
                 }
 
-            watchdog = threading.Timer(3.5, lambda: os._exit(0))
+            def _watchdog_force_exit() -> None:
+                if os.name == "nt":
+                    try:
+                        import ctypes
+                        k32 = ctypes.windll.kernel32
+                        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+                        k32.TerminateProcess.restype = ctypes.c_int
+                        k32.TerminateProcess(ctypes.c_void_p(-1), 0)
+                    except Exception:
+                        pass
+                os._exit(0)
+
+            watchdog = threading.Timer(3.5, _watchdog_force_exit)
             watchdog.daemon = True
             watchdog.name = "tabulas-shutdown-watchdog"
             watchdog.start()
@@ -934,6 +946,16 @@ def handle_undo_memory_http_request(
             try:
                 dlog.emit(f"Saving checklist_cleanup_rules.json: auto_clean_on_rebuild={merged_rules.get('auto_clean_on_rebuild')}")
                 saved_rules = save_checklist_cleanup_rules(merged_rules)
+                try:
+                    from Core.settings_backup import trigger_auto_snapshot
+                    threading.Thread(
+                        target=trigger_auto_snapshot,
+                        kwargs={"reason": "checklist_cleanup_rules"},
+                        name="tabulas-auto-settings-snapshot",
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    pass
                 dlog.emit(f"Saved rules: {json.dumps(saved_rules, default=str)}")
                 log_p = dlog.finish(ok=True, summary=saved_rules)
                 return 200, {

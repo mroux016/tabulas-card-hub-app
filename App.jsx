@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.15";
+const APP_VERSION = "0.29.0-beta.16";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -28748,6 +28748,14 @@ function App() {
   const [cfAudioMuted, setCfAudioMuted] = useState(() => {
     try { return localStorage.getItem('tabulas_cf_audio_muted') === '1'; } catch (_e) { return false; }
   });
+  const [settingsBackups, setSettingsBackups] = useState(null);
+  const [selectedBackupId, setSelectedBackupId] = useState('latest');
+  const [backupDiffResult, setBackupDiffResult] = useState(null);
+  const [backupImportPayload, setBackupImportPayload] = useState(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupGdriveSync, setBackupGdriveSync] = useState(false);
+  const [backupGdriveDir, setBackupGdriveDir] = useState('');
+  const backupImportInputRef = useRef(null);
   const cfAudioMutedRef = useRef(cfAudioMuted);
   useEffect(() => {
     cfAudioMutedRef.current = cfAudioMuted;
@@ -30121,13 +30129,36 @@ function App() {
       .finally(() => setRunningLogDigestNow(false));
   };
 
+  const refreshSettingsBackups = useCallback(() => {
+    return fetch(`${NODE_API_BASE}/settings/backups`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          setSettingsBackups(res);
+          const bp = res.backup_prefs || {};
+          setBackupGdriveSync(Boolean(bp.sync_to_gdrive));
+          setBackupGdriveDir(String(bp.gdrive_backup_dir || ''));
+          const snaps = Array.isArray(res.snapshots) ? res.snapshots : [];
+          if (snaps.length > 0) {
+            setSelectedBackupId((prev) => (prev && snaps.some((s) => s.snapshot_id === prev) ? prev : snaps[0].snapshot_id));
+          } else {
+            setSelectedBackupId('latest');
+          }
+        }
+        return res;
+      })
+      .catch(() => null);
+  }, []);
+
   useEffect(() => {
     if (activePage === 'general_settings' && settingsCategory === 'integrations') {
       refreshProxyStatus(false);
       refreshRecentLogDigests();
       refreshMaintenanceSchedule();
+    } else if (activePage === 'general_settings' && settingsCategory === 'updates_backup') {
+      refreshSettingsBackups();
     }
-  }, [activePage, settingsCategory, refreshProxyStatus, refreshRecentLogDigests]);
+  }, [activePage, settingsCategory, refreshProxyStatus, refreshRecentLogDigests, refreshSettingsBackups]);
 
   const refreshComputeStatus = (forceRefresh = false) => {
     fetch(`${NODE_API_BASE}/compute/status${forceRefresh ? '?refresh=true' : ''}`)
@@ -30265,18 +30296,29 @@ function App() {
     setActivePage(pageId);
   };
 
-  const changeSkin = (key) => { setSkinKey(key); safeLocalStorageSet('tabulas_skin', key); };
+  const syncUiPrefsToBackend = useCallback((patch) => {
+    if (!patch || typeof patch !== 'object') return;
+    fetch(`${NODE_API_BASE}/settings/ui-prefs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }).catch(() => {});
+  }, []);
+
+  const changeSkin = (key) => { setSkinKey(key); safeLocalStorageSet('tabulas_skin', key); syncUiPrefsToBackend({ skin: key }); };
   const changeUiTextSize = useCallback((val) => {
     const next = resolveUiTextSize(val);
     setUiTextSize(next);
     safeLocalStorageSet(UI_TEXT_SIZE_STORAGE_KEY, next);
-  }, []);
+    syncUiPrefsToBackend({ text_size: next });
+  }, [syncUiPrefsToBackend]);
   const changeUiDensity = useCallback((val) => {
     const next = resolveUiDensity(val);
     setUiDensity(next);
     safeLocalStorageSet(UI_DENSITY_STORAGE_KEY, next);
     setBatchToolbarCollapsed(next === 'compact');
-  }, []);
+    syncUiPrefsToBackend({ ui_density: next });
+  }, [syncUiPrefsToBackend]);
   useEffect(() => {
     if (typeof document === 'undefined' || !document.documentElement) return;
     document.documentElement.setAttribute('data-text-size', uiTextSize);
@@ -30285,10 +30327,39 @@ function App() {
   const toggleDevMode = (val) => {
     setDevMode(val);
     safeLocalStorageSet('tabulas_dev_mode', String(val));
+    syncUiPrefsToBackend({ dev_mode: Boolean(val) });
     if (!val && activePage === 'dev_tools') {
       setActivePage('dashboard');
     }
   };
+
+  const applyRestoredUiPreferences = useCallback((prefs) => {
+    if (!prefs || typeof prefs !== 'object') return;
+    if (prefs.skin) {
+      const k = resolveChromePulseSkinKey(prefs.skin);
+      setSkinKey(k);
+      safeLocalStorageSet('tabulas_skin', k);
+    }
+    if (prefs.text_size) {
+      const ts = resolveUiTextSize(prefs.text_size);
+      setUiTextSize(ts);
+      safeLocalStorageSet(UI_TEXT_SIZE_STORAGE_KEY, ts);
+    }
+    if (prefs.ui_density) {
+      const dn = resolveUiDensity(prefs.ui_density);
+      setUiDensity(dn);
+      safeLocalStorageSet(UI_DENSITY_STORAGE_KEY, dn);
+      setBatchToolbarCollapsed(dn === 'compact');
+    }
+    if (typeof prefs.dev_mode === 'boolean') {
+      setDevMode(prefs.dev_mode);
+      safeLocalStorageSet('tabulas_dev_mode', String(prefs.dev_mode));
+    }
+    if (typeof prefs.cf_audio_muted === 'boolean') {
+      setCfAudioMuted(prefs.cf_audio_muted);
+      try { localStorage.setItem('tabulas_cf_audio_muted', prefs.cf_audio_muted ? '1' : '0'); } catch (_e) {}
+    }
+  }, []);
 
   const fetchFilteredChecklists = (overrides = {}) => {
     const params = new URLSearchParams();
@@ -44501,7 +44572,7 @@ function App() {
                                   data-testid="digest-gdrive-sync-dir-input"
                                   value={dailyTask.gdrive_sync_dir ?? ''}
                                   onChange={(e) => updateDailyTask({ gdrive_sync_dir: e.target.value })}
-                                  placeholder="G:\My Drive\Tabulas\Log_Digests"
+                                  placeholder="G:\My Drive\Tabulas Card Hub\Log Digests"
                                   className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none focus:border-teal-500"
                                 />
                               </div>
@@ -44546,30 +44617,10 @@ function App() {
                       })()}
                     </div>
 
-                    {/* MODULE 4: 3-DRIVE STORAGE ARCHITECTURE & QUICK UTILITIES */}
-                    <div className={`${modSpan('storage', 'lg:col-span-4')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
-                      <ModHeader modKey="storage" icon="💾" title="Storage Architecture & Utilities" subtitle="Active 3-drive Hub layout & quick tools" accentCls="text-emerald-300" />
-                      {!settingsLayout.storage?.collapsed && (
-                        <div className="space-y-3">
-                          <div className="space-y-2 text-xs bg-slate-950 p-3 rounded-xl border border-slate-800 font-mono">
-                            <div><span className="text-slate-400">Hub &amp; Data Root (C:):</span><div className="text-emerald-300 truncate">{STORAGE_ROOT}</div></div>
-                            <div><span className="text-slate-400">Card Media Library (D:):</span><div className="text-sky-300 truncate">{SET_LIBRARY_ROOT}</div></div>
-                            <div><span className="text-slate-400">Cold Archive Vault (F:):</span><div className="text-amber-300 truncate">F:\Tabulas Archive</div></div>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            <button onClick={openLogsFolder} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300">📂 Open Logs Folder</button>
-                            <button onClick={openLogsViewerModal} className="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-cyan-700/70 text-xs font-semibold text-cyan-300">📄 View / Download Logs</button>
-                            <button onClick={() => openHiddenPage('notification_history')} className="col-span-2 py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200">🔔 Notification Log</button>
-                            <button onClick={() => setActivePage('about')} className="col-span-2 py-1.5 px-2.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700 text-xs font-bold text-emerald-200">🔄 Open Check for Updates (v{updaterInfo.current_version || APP_VERSION})</button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
                     {/* MODULE 4A: SCRAPER NETWORK & LOCAL PROXY POOL */}
                     <div
                       data-testid="proxy-pool-card"
-                      className={`${modSpan('scraper', 'lg:col-span-6')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}
+                      className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}
                     >
                       <ModHeader
                         modKey="scraper"
@@ -44939,152 +44990,323 @@ function App() {
                             </div>
                           </div>
                         </div>
-                    {/* MODULE 3B: LOCAL-FIRST MAINTENANCE SCHEDULER */}
-                    <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
-                      <ModHeader
-                        modKey="maintenance"
-                        icon="🧹"
-                        title="Local Maintenance Scheduler (Caches, Indexes & Hygiene)"
-                        subtitle="Local-first background maintenance in Data/maintenance_schedule.json — automatically defers when any worker slot is active"
-                        accentCls="text-teal-300"
-                        extra={
-                          !settingsLayout.maintenance?.collapsed && (
-                            <div className="flex items-center gap-2">
-                              {maintenanceWorkerBusy.busy && (
-                                <span className="px-2 py-0.5 rounded-full bg-amber-950/80 border border-amber-500/40 text-[10px] font-semibold text-amber-300" title={maintenanceWorkerBusy.reason}>
-                                  ⏸️ Worker Busy (Auto-Defer Active)
+                        {/* SETTINGS & CONFIGURATION SNAPSHOT BACKUP / RESTORE */}
+                        <div
+                          data-testid="settings-backup-card"
+                          className={`${skin.cardBg} border border-emerald-500/35 rounded-2xl p-4 space-y-3`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-extrabold text-white flex flex-wrap items-center gap-2">
+                                <span>💾</span>
+                                <span>Settings &amp; Configuration Snapshots</span>
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-950/80 border border-emerald-600/60 text-[10px] font-bold text-emerald-200">
+                                  Non-Secret Only
                                 </span>
-                              )}
-                              <button
-                                type="button"
-                                onClick={refreshMaintenanceSchedule}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200"
-                              >
-                                🔄 Refresh
-                              </button>
-                              <button
-                                type="button"
-                                disabled={savingMaintSchedule}
-                                onClick={saveMaintenanceScheduleConfig}
-                                className={`px-2.5 py-1 rounded-lg font-bold text-[11px] disabled:opacity-50 ${skin.accentBtn}`}
-                              >
-                                {savingMaintSchedule ? 'Saving...' : '💾 Save Schedule'}
-                              </button>
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5">
+                                Last snapshot:{' '}
+                                <span data-testid="settings-backup-last-ts" className="font-mono text-emerald-300">
+                                  {settingsBackups?.latest?.created_at || 'None yet'}
+                                </span>
+                                {' • '}
+                                <span className="font-mono text-slate-300">
+                                  {settingsBackups?.count ?? 0}/{settingsBackups?.max_keep ?? 20} rolling snapshots
+                                </span>
+                                {' • '}Secrets, DPAPI Vault, API Keys &amp; Tokens Excluded
+                              </div>
                             </div>
-                          )
-                        }
-                      />
-                      {!settingsLayout.maintenance?.collapsed && (
-                        <div className="overflow-auto border border-slate-800 rounded-xl">
-                          <table className="w-full text-left text-xs whitespace-nowrap">
-                            <thead className="bg-slate-950 text-slate-400">
-                              <tr>
-                                <th className="p-2">Enabled</th>
-                                <th className="p-2">Maintenance Task</th>
-                                <th className="p-2">Interval</th>
-                                <th className="p-2">Time (24h)</th>
-                                <th className="p-2">Last Run</th>
-                                <th className="p-2">Status</th>
-                                <th className="p-2">Action</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-800">
-                              {Object.values((maintenanceSchedule && maintenanceSchedule.tasks) || {}).map((t) => {
-                                const st = String(t.last_status || 'idle').toLowerCase();
-                                const stCls = st === 'ok'
-                                  ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
-                                  : st === 'deferred'
-                                  ? 'bg-amber-950 text-amber-300 border-amber-700'
-                                  : st === 'error'
-                                  ? 'bg-rose-950 text-rose-300 border-rose-700'
-                                  : 'bg-slate-900 text-slate-400 border-slate-700';
-                                return (
-                                  <tr key={t.task_id}>
-                                    <td className="p-2">
-                                      <input
-                                        type="checkbox"
-                                        checked={!!t.enabled}
-                                        onChange={(e) => {
-                                          const checked = e.target.checked;
-                                          setMaintenanceSchedule((prev) => ({
-                                            ...(prev || {}),
-                                            tasks: {
-                                              ...((prev && prev.tasks) || {}),
-                                              [t.task_id]: { ...t, enabled: checked },
-                                            },
-                                          }));
-                                        }}
-                                      />
-                                    </td>
-                                    <td className="p-2 max-w-[340px]">
-                                      <div className="font-bold text-slate-100 truncate">{t.label}</div>
-                                      <div className="text-[10px] text-slate-400 truncate" title={t.last_message || t.description}>
-                                        {t.last_message || t.description}
-                                      </div>
-                                    </td>
-                                    <td className="p-2">
-                                      <select
-                                        value={t.cron_or_interval || 'daily'}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setMaintenanceSchedule((prev) => ({
-                                            ...(prev || {}),
-                                            tasks: {
-                                              ...((prev && prev.tasks) || {}),
-                                              [t.task_id]: { ...t, cron_or_interval: val },
-                                            },
-                                          }));
-                                        }}
-                                        className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs"
-                                      >
-                                        <option value="daily">Daily</option>
-                                        <option value="every_12h">Every 12h</option>
-                                        <option value="every_6h">Every 6h</option>
-                                        <option value="hourly">Hourly</option>
-                                        <option value="weekly">Weekly</option>
-                                      </select>
-                                    </td>
-                                    <td className="p-2">
-                                      <input
-                                        type="time"
-                                        value={t.time_of_day || '03:00'}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setMaintenanceSchedule((prev) => ({
-                                            ...(prev || {}),
-                                            tasks: {
-                                              ...((prev && prev.tasks) || {}),
-                                              [t.task_id]: { ...t, time_of_day: val },
-                                            },
-                                          }));
-                                        }}
-                                        className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-xs"
-                                      />
-                                    </td>
-                                    <td className="p-2 font-mono text-[11px] text-slate-300">{t.last_run || 'Never'}</td>
-                                    <td className="p-2">
-                                      <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${stCls}`}>
-                                        {st}{t.deferred_count > 0 ? ` (${t.deferred_count})` : ''}
-                                      </span>
-                                    </td>
-                                    <td className="p-2">
-                                      <button
-                                        type="button"
-                                        disabled={runningMaintTask === t.task_id}
-                                        onClick={() => triggerMaintenanceRunNow(t.task_id)}
-                                        className="px-2.5 py-1 rounded-lg bg-emerald-950 hover:bg-emerald-800 border border-emerald-700 text-emerald-200 text-[11px] font-bold disabled:opacity-40"
-                                      >
-                                        {runningMaintTask === t.task_id ? '⏳ Running...' : '▶️ Run Now'}
-                                      </button>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                data-testid="settings-backup-now-btn"
+                                disabled={backupBusy}
+                                onClick={() => {
+                                  setBackupBusy(true);
+                                  fetch(`${NODE_API_BASE}/settings/backups/create`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      reason: 'manual',
+                                      sync_to_gdrive: backupGdriveSync,
+                                      gdrive_backup_dir: backupGdriveDir,
+                                    }),
+                                  })
+                                    .then((r) => r.json())
+                                    .then((res) => {
+                                      if (res?.success) {
+                                        if (res.backups) setSettingsBackups(res.backups);
+                                        const sid = res.snapshot?.snapshot_id;
+                                        if (sid) setSelectedBackupId(sid);
+                                        const gdNote = res.snapshot?.gdrive_synced ? ' + mirrored to Google Drive' : '';
+                                        pushNotification('Settings Snapshot Created', `Saved ${res.snapshot?.filename || 'snapshot'}${gdNote}.`, 'Settings', 'success', { toastOnly: true });
+                                      } else {
+                                        pushNotification('Backup Failed', res?.error || 'Could not create settings snapshot.', 'Settings', 'error');
+                                      }
+                                    })
+                                    .catch((e) => pushNotification('Backup Error', e?.message || 'Request failed.', 'Settings', 'error'))
+                                    .finally(() => setBackupBusy(false));
+                                }}
+                                className={`px-3 py-1.5 rounded-xl font-bold text-xs disabled:opacity-50 ${skin.accentBtn}`}
+                              >
+                                {backupBusy ? '⏳ Working...' : '💾 Backup Now'}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="settings-backup-export-btn"
+                                onClick={() => {
+                                  fetch(`${NODE_API_BASE}/settings/backups/export?id=current`)
+                                    .then((r) => r.json())
+                                    .then((snap) => {
+                                      const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+                                      const url = URL.createObjectURL(blob);
+                                      const a = document.createElement('a');
+                                      a.href = url;
+                                      a.download = `tabulas_settings_backup_${snap.snapshot_id || 'export'}.json`;
+                                      document.body.appendChild(a);
+                                      a.click();
+                                      document.body.removeChild(a);
+                                      URL.revokeObjectURL(url);
+                                      pushNotification('Settings Exported', 'Downloaded non-secret settings JSON.', 'Settings', 'success', { toastOnly: true });
+                                    })
+                                    .catch((e) => pushNotification('Export Failed', e?.message || 'Could not export settings.', 'Settings', 'error'));
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300"
+                              >
+                                📤 Export JSON
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="settings-backup-import-btn"
+                                disabled={backupBusy}
+                                onClick={() => backupImportInputRef.current && backupImportInputRef.current.click()}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-200 disabled:opacity-50"
+                              >
+                                📥 Import JSON
+                              </button>
+                              <input
+                                ref={backupImportInputRef}
+                                type="file"
+                                accept=".json,application/json"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files && e.target.files[0];
+                                  e.target.value = '';
+                                  if (!f) return;
+                                  const reader = new FileReader();
+                                  reader.onload = () => {
+                                    try {
+                                      const parsed = JSON.parse(String(reader.result || '{}'));
+                                      setBackupBusy(true);
+                                      fetch(`${NODE_API_BASE}/settings/backups/import`, {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ snapshot: parsed, apply: false }),
+                                      })
+                                        .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+                                        .then(({ ok, res }) => {
+                                          if (!ok || !res?.success) {
+                                            pushNotification('Invalid Snapshot JSON', res?.error || 'Import preview failed.', 'Settings', 'error');
+                                            return;
+                                          }
+                                          setBackupImportPayload(parsed);
+                                          setBackupDiffResult({
+                                            source: 'import',
+                                            meta: res.snapshot_meta || { snapshot_id: 'import' },
+                                            diff: Array.isArray(res.diff) ? res.diff : [],
+                                          });
+                                        })
+                                        .catch((err) => pushNotification('Import Error', err?.message || 'Preview failed.', 'Settings', 'error'))
+                                        .finally(() => setBackupBusy(false));
+                                    } catch (err) {
+                                      pushNotification('Invalid JSON File', err?.message || 'Could not parse JSON.', 'Settings', 'error');
+                                    }
+                                  };
+                                  reader.readAsText(f);
+                                }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* GOOGLE DRIVE MIRROR CONFIG */}
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center bg-slate-950/85 border border-slate-800 rounded-xl p-2.5 text-xs">
+                            <div className="md:col-span-5">
+                              <label className="flex items-center gap-2 cursor-pointer text-slate-200 font-semibold">
+                                <input
+                                  type="checkbox"
+                                  data-testid="settings-backup-gdrive-toggle"
+                                  checked={backupGdriveSync}
+                                  onChange={(e) => setBackupGdriveSync(e.target.checked)}
+                                  className="w-3.5 h-3.5 accent-emerald-500"
+                                />
+                                <span>Mirror snapshots to Google Drive (when mounted)</span>
+                              </label>
+                            </div>
+                            <div className="md:col-span-7">
+                              <input
+                                type="text"
+                                value={backupGdriveDir}
+                                onChange={(e) => setBackupGdriveDir(e.target.value)}
+                                placeholder="G:\My Drive\Tabulas Card Hub\Settings Backups"
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
+                              />
+                            </div>
+                          </div>
+
+                          {/* COMPARE & RESTORE CONTROLS */}
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <select
+                              data-testid="settings-backup-select"
+                              value={selectedBackupId}
+                              onChange={(e) => {
+                                setSelectedBackupId(e.target.value);
+                                setBackupImportPayload(null);
+                              }}
+                              className="flex-1 min-w-[240px] bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 font-mono text-xs text-slate-200"
+                            >
+                              {(!settingsBackups?.snapshots || settingsBackups.snapshots.length === 0) ? (
+                                <option value="latest">Latest Snapshot (None created yet)</option>
+                              ) : (
+                                settingsBackups.snapshots.map((s) => (
+                                  <option key={s.snapshot_id} value={s.snapshot_id}>
+                                    {s.created_at || s.snapshot_id} • {s.reason || 'snapshot'} (v{s.app_version || '?'})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                            <button
+                              type="button"
+                              data-testid="settings-backup-compare-btn"
+                              disabled={backupBusy || !settingsBackups?.snapshots?.length}
+                              onClick={() => {
+                                setBackupBusy(true);
+                                setBackupImportPayload(null);
+                                fetch(`${NODE_API_BASE}/settings/backups/diff`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ snapshot_id: selectedBackupId || 'latest' }),
+                                })
+                                  .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+                                  .then(({ ok, res }) => {
+                                    if (!ok || !res?.success) {
+                                      pushNotification('Compare Failed', res?.error || 'Could not compare snapshot.', 'Settings', 'error');
+                                      return;
+                                    }
+                                    setBackupDiffResult({
+                                      source: 'snapshot',
+                                      snapshot_id: selectedBackupId || 'latest',
+                                      meta: res.snapshot_meta || {},
+                                      diff: Array.isArray(res.diff) ? res.diff : [],
+                                    });
+                                  })
+                                  .catch((e) => pushNotification('Compare Error', e?.message || 'Request failed.', 'Settings', 'error'))
+                                  .finally(() => setBackupBusy(false));
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-cyan-300 disabled:opacity-50"
+                            >
+                              🔍 Compare / Restore
+                            </button>
+                          </div>
+
+                          {/* DIFF PREVIEW & CONFIRM RESTORE */}
+                          {backupDiffResult && (
+                            <div
+                              data-testid="settings-backup-diff-panel"
+                              className="p-3 rounded-xl bg-slate-950 border border-cyan-500/40 space-y-2.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="font-bold text-cyan-200">
+                                  {backupDiffResult.source === 'import' ? '📥 Import JSON Preview' : `🔍 Snapshot Diff (${backupDiffResult.snapshot_id})`}
+                                  {' — '}
+                                  <span className="font-mono text-white">{backupDiffResult.diff.length}</span> difference(s)
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    data-testid="settings-backup-restore-btn"
+                                    disabled={backupBusy}
+                                    onClick={() => {
+                                      setBackupBusy(true);
+                                      const isImp = backupDiffResult.source === 'import' && backupImportPayload;
+                                      const url = isImp
+                                        ? `${NODE_API_BASE}/settings/backups/import`
+                                        : `${NODE_API_BASE}/settings/backups/restore`;
+                                      const body = isImp
+                                        ? { snapshot: backupImportPayload, apply: true }
+                                        : { snapshot_id: backupDiffResult.snapshot_id || selectedBackupId || 'latest' };
+                                      fetch(url, {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify(body),
+                                      })
+                                        .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+                                        .then(({ ok, res }) => {
+                                          if (!ok || !res?.success) {
+                                            pushNotification('Restore Failed', res?.error || 'Could not restore snapshot.', 'Settings', 'error');
+                                            return;
+                                          }
+                                          if (res.backups) setSettingsBackups(res.backups);
+                                          if (res.ui_preferences) applyRestoredUiPreferences(res.ui_preferences);
+                                          refreshComputeStatus(true);
+                                          refreshMaintenanceSchedule();
+                                          setBackupDiffResult(null);
+                                          setBackupImportPayload(null);
+                                          pushNotification(
+                                            'Settings Restored',
+                                            `Restored ${(res.restored_sections || []).length} section(s) (automatic pre-restore backup saved).`,
+                                            'Settings',
+                                            'success'
+                                          );
+                                        })
+                                        .catch((e) => pushNotification('Restore Error', e?.message || 'Request failed.', 'Settings', 'error'))
+                                        .finally(() => setBackupBusy(false));
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-extrabold text-xs shadow disabled:opacity-50"
+                                  >
+                                    {backupBusy ? '⏳ Restoring...' : '♻️ Confirm Restore (Auto-Backups Current First)'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setBackupDiffResult(null);
+                                      setBackupImportPayload(null);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+
+                              {backupDiffResult.diff.length === 0 ? (
+                                <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 text-[11px]">
+                                  ✅ Current settings already match this snapshot (0 differences).
+                                </div>
+                              ) : (
+                                <div className="max-h-52 overflow-auto border border-slate-800 rounded-lg">
+                                  <table className="w-full text-left text-[11px] font-mono">
+                                    <thead className="bg-slate-900 text-slate-400 sticky top-0">
+                                      <tr>
+                                        <th className="p-1.5">Setting</th>
+                                        <th className="p-1.5">Current</th>
+                                        <th className="p-1.5">Snapshot</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-800/70">
+                                      {backupDiffResult.diff.map((d) => (
+                                        <tr key={d.path} className="hover:bg-slate-900/60">
+                                          <td className="p-1.5 text-sky-300 font-bold">{d.path}</td>
+                                          <td className="p-1.5 text-rose-300 break-all">{JSON.stringify(d.current)}</td>
+                                          <td className="p-1.5 text-emerald-300 break-all">{JSON.stringify(d.snapshot)}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
                       </div>
                     )}
 
@@ -45165,7 +45387,7 @@ function App() {
                       {!settingsLayout.hardware?.collapsed && (() => {
                         const cs = computeStatus || {};
                         const recGpuWorkers = Number(cs.recommended_gpu_workers || (Number(cs.primary_gpu?.vram_gb || 0) >= 12 ? 6 : (Number(cs.primary_gpu?.vram_gb || 0) >= 8 ? 4 : 2)));
-                        const cSet = cs.settings || { compute_mode: 'auto', enable_ocr_gpu: true, enable_opencl_cv: true, enable_neural_embeddings: true, enable_multiregion_neural: true, neural_batch_size: 32, max_concurrent_gpu_workers: recGpuWorkers };
+                        const cSet = cs.settings || { compute_mode: 'auto', enable_ocr_gpu: false, enable_opencl_cv: false, ocr_compute_mode: 'cpu', enable_neural_embeddings: true, enable_multiregion_neural: true, neural_batch_size: 32, max_concurrent_gpu_workers: recGpuWorkers };
                         const ort = cs.onnxruntime || {};
                         const ocl = cs.opencl || {};
                         const nf = cs.neural_foundation || {};
@@ -45205,7 +45427,7 @@ function App() {
                               </div>
 
                               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-0.5">
-                                <div className="text-[10px] text-slate-400 uppercase font-bold">Win #1: RapidOCR Provider</div>
+                                <div className="text-[10px] text-slate-400 uppercase font-bold">RapidOCR Compute Provider</div>
                                 <div className={`text-xs font-extrabold font-mono ${cs.gpu_ocr_ready ? 'text-emerald-300' : 'text-amber-300'}`}>
                                   {cs.active_ocr_provider || 'CPUExecutionProvider'}
                                 </div>
@@ -45215,7 +45437,7 @@ function App() {
                               </div>
 
                               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-0.5">
-                                <div className="text-[10px] text-slate-400 uppercase font-bold">Win #3: OpenCV OpenCL (600 DPI)</div>
+                                <div className="text-[10px] text-slate-400 uppercase font-bold">OpenCV OpenCL (600 DPI Filters)</div>
                                 <div className={`text-xs font-extrabold ${ocl.use_opencl ? 'text-emerald-300' : 'text-slate-400'}`}>
                                   {ocl.use_opencl ? '🟢 Active (cv2.UMat GPU)' : (ocl.have_opencl ? '⏸️ Available (Disabled)' : '⚪ CPU Fallback')}
                                 </div>
@@ -45225,7 +45447,7 @@ function App() {
                               </div>
 
                               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-0.5">
-                                <div className="text-[10px] text-slate-400 uppercase font-bold">VRAM Guardrail (Phase A)</div>
+                                <div className="text-[10px] text-slate-400 uppercase font-bold">GPU VRAM Slot Guardrail</div>
                                 <div className="text-xs font-extrabold font-mono text-sky-300">
                                   {cs.active_gpu_worker_count || 0} / {cSet.max_concurrent_gpu_workers || recGpuWorkers} GPU Slots Active
                                 </div>
@@ -45308,35 +45530,76 @@ function App() {
                                   className="w-full bg-slate-900 border border-indigo-700/70 rounded-lg px-2 py-1.5 text-xs font-mono text-indigo-200"
                                 >
                                   <option value={16}>16 (Conservative)</option>
-                                  <option value={32}>32 (RX 9070 XT)</option>
+                                  <option value={32}>32 (Recommended — 12–16 GB VRAM)</option>
                                   <option value={64}>64 (Max Throughput)</option>
                                 </select>
                               </div>
-                              <div className="md:col-span-12 flex flex-wrap items-center gap-4 pt-1">
-                                <label className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
-                                  <input type="checkbox" checked={!!cSet.enable_ocr_gpu} onChange={(e) => updateComputeCfg({ enable_ocr_gpu: e.target.checked })} />
-                                  Enable RapidOCR GPU (Win #1)
-                                </label>
-                                <label className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
-                                  <input type="checkbox" checked={!!cSet.enable_opencl_cv} onChange={(e) => updateComputeCfg({ enable_opencl_cv: e.target.checked })} />
-                                  OpenCL 600 DPI (Win #3)
-                                </label>
-                                <label className="flex items-center gap-1.5 text-xs text-indigo-200 cursor-pointer">
-                                  <input type="checkbox" checked={cSet.enable_neural_embeddings !== false} onChange={(e) => updateComputeCfg({ enable_neural_embeddings: e.target.checked })} />
-                                  DINOv2 Embeddings (Win #2)
-                                </label>
-                                <label className="flex items-center gap-1.5 text-xs text-emerald-200 cursor-pointer">
-                                  <input type="checkbox" checked={cSet.enable_defect_ai !== false} onChange={(e) => updateComputeCfg({ enable_defect_ai: e.target.checked })} />
-                                  Through-Sleeve Defect AI (Win #4: {nf.defect_ai_tier || 'OpenCL/CPU Hybrid'})
-                                </label>
+                              <div className="md:col-span-12 space-y-1.5 pt-1">
+                                <div className="flex flex-wrap items-center gap-4">
+                                  <label
+                                    title="Runs RapidOCR text detection on GPU (DirectML/CUDA) instead of CPU. Defaults OFF on Windows DirectML / AMD RDNA4 so OCR never contends with DINOv2 on the GPU queue."
+                                    className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      data-testid="toggle-rapidocr-gpu"
+                                      checked={!!cSet.enable_ocr_gpu}
+                                      onChange={(e) => {
+                                        const chk = e.target.checked;
+                                        updateComputeCfg({
+                                          enable_ocr_gpu: chk,
+                                          ocr_compute_mode: (chk || !!cSet.enable_opencl_cv) ? 'manual_gpu' : 'cpu',
+                                        });
+                                      }}
+                                    />
+                                    <span>RapidOCR GPU Acceleration</span>
+                                    <span className="text-[10px] text-slate-400">(Off by Default)</span>
+                                  </label>
+                                  <label
+                                    title="Offloads 600 DPI deskew and sharpen filters to OpenCV OpenCL (cv2.UMat). Defaults OFF on DirectML / AMD RDNA4 to avoid OpenCL kernel/PCIe stalls alongside DirectML vision sessions."
+                                    className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      data-testid="toggle-opencl-600dpi"
+                                      checked={!!cSet.enable_opencl_cv}
+                                      onChange={(e) => {
+                                        const chk = e.target.checked;
+                                        updateComputeCfg({
+                                          enable_opencl_cv: chk,
+                                          ocr_compute_mode: (chk || !!cSet.enable_ocr_gpu) ? 'manual_gpu' : 'cpu',
+                                        });
+                                      }}
+                                    />
+                                    <span>OpenCL 600 DPI Image Filters</span>
+                                    <span className="text-[10px] text-slate-400">(Off by Default)</span>
+                                  </label>
+                                  <label
+                                    title="Enables GPU-accelerated DINOv2 visual similarity embeddings for Tier-2 card identification (recommended ON)."
+                                    className="flex items-center gap-1.5 text-xs text-indigo-200 cursor-pointer"
+                                  >
+                                    <input type="checkbox" checked={cSet.enable_neural_embeddings !== false} onChange={(e) => updateComputeCfg({ enable_neural_embeddings: e.target.checked })} />
+                                    <span>DINOv2 Visual Embeddings</span>
+                                  </label>
+                                  <label
+                                    title="Enables sleeve-aware surface, edge, and corner defect detection during pre-grading (recommended ON)."
+                                    className="flex items-center gap-1.5 text-xs text-emerald-200 cursor-pointer"
+                                  >
+                                    <input type="checkbox" checked={cSet.enable_defect_ai !== false} onChange={(e) => updateComputeCfg({ enable_defect_ai: e.target.checked })} />
+                                    <span>Through-Sleeve Defect Analysis ({nf.defect_ai_tier || 'OpenCL/CPU Hybrid'})</span>
+                                  </label>
+                                </div>
+                                <div className="text-[10.5px] text-slate-400">
+                                  ℹ️ RapidOCR GPU &amp; OpenCL 600 DPI default <span className="text-slate-200 font-semibold">OFF</span> on DirectML / RDNA4 GPUs to prevent GPU queue contention with DINOv2; enable manually only for benchmarking or CUDA testing.
+                                </div>
                               </div>
                             </div>
 
-                            {/* LIVE BENCHMARK RESULTS (WINS #1, #2, #3 & #4) */}
+                            {/* LIVE BENCHMARK RESULTS */}
                             {computeBench && (
                               <div className="p-3 bg-slate-950 border border-emerald-500/40 rounded-xl grid grid-cols-1 lg:grid-cols-4 gap-3 font-mono text-[11px]">
                                 <div>
-                                  <div className="text-emerald-300 font-bold mb-0.5">⏱️ Win #3 — 600 DPI Filters (1500×2100)</div>
+                                  <div className="text-emerald-300 font-bold mb-0.5">⏱️ 600 DPI Filters (1500×2100)</div>
                                   <div className="text-slate-300">
                                     CPU: <span className="text-white">{computeBench.opencl_cpu_ms ?? '—'} ms</span> • GPU:{' '}
                                     <span className="text-cyan-300">{computeBench.opencl_gpu_ms ?? 'N/A'} ms</span>
@@ -45344,7 +45607,7 @@ function App() {
                                   </div>
                                 </div>
                                 <div>
-                                  <div className="text-sky-300 font-bold mb-0.5">⏱️ Win #1 — RapidOCR Card Back</div>
+                                  <div className="text-sky-300 font-bold mb-0.5">⏱️ RapidOCR Card Back</div>
                                   <div className="text-slate-300">
                                     CPU: <span className="text-white">{computeBench.ocr_cpu_ms ?? '—'} ms</span> • GPU:{' '}
                                     <span className="text-cyan-300">{computeBench.ocr_gpu_ms ?? 'N/A'} ms</span>
@@ -45352,7 +45615,7 @@ function App() {
                                   </div>
                                 </div>
                                 <div>
-                                  <div className="text-indigo-300 font-bold mb-0.5">🧬 Win #2 — DINOv2-small (Batch-{computeBench.dinov2?.batch_size || cSet.neural_batch_size || 32})</div>
+                                  <div className="text-indigo-300 font-bold mb-0.5">🧬 DINOv2-small (Batch-{computeBench.dinov2?.batch_size || cSet.neural_batch_size || 32})</div>
                                   {computeBench.dinov2?.installed ? (
                                     <div className="text-slate-300">
                                       CPU: <span className="text-white">{computeBench.dinov2.cpu_cards_per_sec ?? '—'}/s</span> • GPU:{' '}
@@ -45364,7 +45627,7 @@ function App() {
                                   )}
                                 </div>
                                 <div>
-                                  <div className="text-teal-300 font-bold mb-0.5">🔬 Win #4 — Through-Sleeve Defect AI</div>
+                                  <div className="text-teal-300 font-bold mb-0.5">🔬 Through-Sleeve Defect AI</div>
                                   {computeBench.defect_ai?.ready ? (
                                     <div className="text-slate-300">
                                       CPU Filter: <span className="text-white">{computeBench.defect_ai.cpu_filter_ms ?? '—'} ms</span> • Inspect:{' '}
@@ -45381,7 +45644,7 @@ function App() {
                             <div className="p-3 bg-slate-950/90 border border-indigo-500/40 rounded-xl flex flex-wrap items-center justify-between gap-2.5 text-[11px]">
                               <div className="min-w-0 space-y-0.5">
                                 <div className="font-bold text-indigo-300 flex flex-wrap items-center gap-2">
-                                  <span>🧬 Win #2 — DINOv2-small Deep Visual Embeddings (DirectML GPU)</span>
+                                  <span>🧬 DINOv2-small Deep Visual Embeddings (DirectML GPU)</span>
                                   {nf.dinov2_installed ? (
                                     <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-600 text-emerald-300 text-[10px] font-bold">✅ Model Installed</span>
                                   ) : (
@@ -45392,7 +45655,7 @@ function App() {
                                   Indexed Card Embeddings: <span className="font-mono text-white font-bold">{(nf.cached_embeddings_count || 0).toLocaleString()}</span>
                                   {nf.multiregion_embeddings_count > 0 ? (
                                     <span className="text-cyan-300 ml-2 font-mono text-[10px]">
-                                      • {nf.multiregion_embeddings_count.toLocaleString()} Multi-Region (v25)
+                                      • {nf.multiregion_embeddings_count.toLocaleString()} Multi-Region
                                     </span>
                                   ) : null}
                                   {nf.cache_updated_at ? <span className="text-slate-500 ml-2">(updated {nf.cache_updated_at})</span> : null}
@@ -45777,17 +46040,6 @@ function App() {
                   btnCls: 'bg-emerald-950/90 hover:bg-emerald-800 border-emerald-700 text-emerald-200',
                   run: () => triggerJob('system', 'System Maintenance & Housekeeping', 'system_maintenance', { estimated_total: 3 }),
                 },
-                {
-                  id: 'refresh_maint_sched',
-                  icon: '🗓️',
-                  title: 'Refresh Maintenance Schedule Status',
-                  impact: 'readonly',
-                  summary: 'Reloads the local maintenance scheduler configuration and current worker-pool busy status from disk.',
-                  whenToUse: 'To verify whether scheduled background maintenance is pending or deferred.',
-                  actionLabel: '🗓️ Refresh Schedule Status',
-                  btnCls: 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300',
-                  run: () => refreshMaintenanceSchedule(),
-                },
               ];
 
               return (
@@ -45818,6 +46070,7 @@ function App() {
                       <button
                         type="button"
                         onClick={() => setShowMaintenanceWidget(!showMaintenanceWidget)}
+                        title="Toggle between showing all Developer Tools sections or hiding Diagnostics, Deep-Dive A/B Mode, and Learning Inspector to focus on Maintenance & Audits."
                         className={`px-2.5 py-1 rounded-lg border font-semibold transition ${showMaintenanceWidget ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-200'}`}
                       >
                         🔧 {showMaintenanceWidget ? 'Show All Sections' : 'Maintenance Only'}
@@ -46561,7 +46814,7 @@ function App() {
                       <div className={`${skin.cardBg} border border-cyan-500/35 rounded-2xl p-4 space-y-2.5`}>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide">🧪 Deep-Dive Editor A/B Mode</h3>
+                        <h3 className="text-xs font-extrabold text-cyan-300 uppercase tracking-wide">🧪 8. Deep-Dive Editor A/B Mode</h3>
                         <p className="text-[11px] text-slate-400">
                           Switch between Classic Drag Overlay (Mode A) and Static 1:1 Physical Frame (Mode B). Saved in <code>localStorage</code> and also toggleable directly inside the Deep-Dive toolbar.
                         </p>
@@ -46585,12 +46838,12 @@ function App() {
                     </div>
                   </div>
 
-                  {/* SECTION 6: CENTERING & CORNER LEARNING INSPECTOR */}
+                  {/* SECTION 9: CENTERING & CORNER LEARNING INSPECTOR */}
                   <div className={`${skin.cardBg} border border-violet-500/35 rounded-2xl p-4 space-y-3`}>
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-xs font-extrabold text-violet-300 uppercase tracking-wide">🧠 6. Centering &amp; Corner Learning Inspector</h3>
+                          <h3 className="text-xs font-extrabold text-violet-300 uppercase tracking-wide">🧠 9. Centering &amp; Corner Learning Inspector</h3>
                           {impactBadge('readonly')}
                         </div>
                         <p className="text-[11px] text-slate-300 bg-violet-950/55 border border-violet-500/40 rounded-lg px-2.5 py-1.5">

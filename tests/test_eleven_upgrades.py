@@ -1182,13 +1182,15 @@ def test_03c_checklist_cleaner_rules_and_auto_clean_on_rebuild_hook(
     raw_df = _seed_test_master_checklist(chk_file)
 
     default_rules = load_checklist_cleanup_rules(rules_path=r_file)
-    assert default_rules["auto_clean_on_rebuild"] is True
+    assert default_rules["auto_clean_on_rebuild"] is False
     assert default_rules["categories"]["blank_or_placeholder_player"] is True
     assert default_rules["categories"]["gift_and_prize_redemptions"] is True
     assert default_rules["categories"]["malformed_or_exact_duplicates"] is True
     assert default_rules["categories"]["vintage_buyback_hijackers"] is False
     assert default_rules["categories"]["team_name_in_player_anomalies"] is False
 
+    # Enable auto_clean_on_rebuild -> hook cleans poison-pill rows and quarantines them
+    save_checklist_cleanup_rules({"auto_clean_on_rebuild": True, "categories": default_rules["categories"]}, rules_path=r_file)
     hook_logs: list[str] = []
     cleaned_df, summary = apply_auto_clean_to_dataframe(
         raw_df.copy(),
@@ -1606,10 +1608,17 @@ def test_06_live_sandbox_server_all_dev_endpoints_monitor_logs_etag_checkpoint_a
         assert Path(p2_body["dev_log_path"]).is_file()
 
         # Verify live Task Monitor (`GET /api/lanes`) received Dev Tool log lines!
-        st, _, lanes_body, _ = _http_json(port, "GET", "/api/lanes")
-        assert st == 200
-        all_lane_logs = "\n".join(str(v) for v in (lanes_body.get("logs") or {}).values())
-        inline_dump = json.dumps(lanes_body.get("inline_tasks") or [])
+        all_lane_logs = ""
+        inline_dump = "[]"
+        lanes_body: dict[str, Any] = {}
+        for _ in range(25):
+            st, _, lanes_body, _ = _http_json(port, "GET", "/api/lanes")
+            assert st == 200
+            all_lane_logs = "\n".join(str(v) for v in (lanes_body.get("logs") or {}).values())
+            inline_dump = json.dumps(lanes_body.get("inline_tasks") or [])
+            if lanes_body.get("revision") != "ln-0-init" and (len(all_lane_logs.strip()) > 0 or len(inline_dump) > 4):
+                break
+            time.sleep(0.1)
         assert len(all_lane_logs.strip()) > 0 or len(inline_dump) > 4, (
             "Expected Dev Tool runs to stream live output into Task Monitor (/api/lanes)!"
         )
@@ -1738,7 +1747,10 @@ def test_06_live_sandbox_server_all_dev_endpoints_monitor_logs_etag_checkpoint_a
 
         # Verify `<YYYYMMDD>_<HHMMSS>_system_shutdown.log` and `<YYYYMMDD>_master.log` on disk
         today_str = datetime.now().strftime("%Y%m%d")
-        day_log_dir = isolated_sandbox_env["daily_logs"] / today_str
+        today_iso = datetime.now().strftime("%Y-%m-%d")
+        day_log_dir = isolated_sandbox_env["logs_root"] / today_iso
+        if not day_log_dir.is_dir():
+            day_log_dir = isolated_sandbox_env["daily_logs"] / today_str
         shutdown_logs = list(day_log_dir.glob("*_system_shutdown.log"))
         assert len(shutdown_logs) >= 1, f"Missing *_system_shutdown.log in {day_log_dir}!"
         sd_log_txt = shutdown_logs[0].read_text(encoding="utf-8")

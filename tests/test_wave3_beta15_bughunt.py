@@ -56,8 +56,11 @@ def _activate_sandbox_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "NEURAL_MODELS_DIR",
         "DEAD_BACKS_CACHE_PATH",
         "DEAD_FRONTS_CACHE_PATH",
+        "APP_MODE_FILE",
         "SANDBOX_DATA_DIR",
         "SET_LIB_ROOT",
+        "SET_LIBRARY_ROOT",
+        "ARCHIVE_DIR",
         "REFERENCE_TEMPLATES_DIR",
         "CHECKLIST_PATH",
         "SET_CHECKLISTS_DIR",
@@ -77,8 +80,11 @@ def _activate_sandbox_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     config.NEURAL_MODELS_DIR = base / "Cache" / "Models"
     config.DEAD_BACKS_CACHE_PATH = base / "Cache" / "Checklists" / "dead_backs_cache.json"
     config.DEAD_FRONTS_CACHE_PATH = base / "Cache" / "Checklists" / "dead_fronts_cache.json"
+    config.APP_MODE_FILE = base / "Cache" / "System" / "app_mode.json"
     config.SANDBOX_DATA_DIR = sb
     config.SET_LIB_ROOT = sl
+    config.SET_LIBRARY_ROOT = sl
+    config.ARCHIVE_DIR = arc
     config.REFERENCE_TEMPLATES_DIR = sl / "Reference_Library"
     config.CHECKLIST_PATH = base / "Data" / "Checklists_and_Resources" / "Master_Checklist.csv"
     config.SET_CHECKLISTS_DIR = base / "Data" / "Checklists_and_Resources" / "Set_Checklists"
@@ -86,11 +92,9 @@ def _activate_sandbox_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     config.BATCHES_DIR = sb / "Unprocessed_Cards" / "Batches"
     config.INVENTORY_FILE = sb / "Data" / "Inventory_Management" / "Inventory.csv"
 
-    prev_mode = config.get_app_mode() if hasattr(config, "get_app_mode") else "prod"
-    config.set_app_mode("sandbox")
+    monkeypatch.setenv("APP_MODE", "sandbox")
 
     def _restore():
-        config.set_app_mode(prev_mode)
         for k, v in saved.items():
             setattr(config, k, v)
 
@@ -136,7 +140,8 @@ def test_s1_01_sandbox_root_map_and_write_guard_blocks_prod(tmp_path: Path, monk
 def test_s1_02_image_deskew_session_undo_root_uses_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _base, sb, _sl, restore = _activate_sandbox_overlay(tmp_path, monkeypatch)
     try:
-        undo_root = image_deskew._get_session_undo_root("sess_test")
+        monkeypatch.setattr(image_deskew, "CACHE_SESSION_SNAPSHOTS_DIR", None, raising=False)
+        undo_root = image_deskew._get_session_undo_root()
         assert Path(undo_root).is_relative_to(sb)
     finally:
         restore()
@@ -146,15 +151,9 @@ def test_s1_03_commit_pipeline_and_prototype_bank_route_to_sandbox(tmp_path: Pat
     base, sb, _sl, restore = _activate_sandbox_overlay(tmp_path, monkeypatch)
     try:
         monkeypatch.setattr(commit_pipeline, "_cfg", config, raising=False)
-        rpaths = commit_pipeline._resolve_runtime_paths(
-            {
-                "inventory_file": str(base / "Data" / "Inventory_Management" / "Inventory.csv"),
-                "cache_dir": str(base / "Cache" / "System"),
-                "archive_scan_path": str(base / "Archive" / "Processed_Scans"),
-            }
-        )
+        rpaths = commit_pipeline._resolve_runtime_paths()
         assert Path(rpaths["cache_dir"]).is_relative_to(sb)
-        assert Path(rpaths["archive_scan_path"]).is_relative_to(sb)
+        assert Path(rpaths["cache_system_dir"]).is_relative_to(sb)
         assert hasattr(database, "_cfg")
     finally:
         restore()
@@ -167,7 +166,7 @@ def test_s1_04_startup_maintenance_skips_prod_in_sandbox(tmp_path: Path, monkeyp
         prod_sentinel = base / "Updates" / ".snapshots" / "prod_keep.txt"
         prod_sentinel.parent.mkdir(parents=True, exist_ok=True)
         prod_sentinel.write_text("keep", encoding="utf-8")
-        res = cli.run_startup_maintenance(force=True)
+        res = cli.run_startup_maintenance()
         assert isinstance(res, dict)
         assert prod_sentinel.exists()
     finally:
@@ -177,6 +176,8 @@ def test_s1_04_startup_maintenance_skips_prod_in_sandbox(tmp_path: Path, monkeyp
 def test_s1_05_checklist_overlay_merges_without_touching_prod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     base, sb, _sl, restore = _activate_sandbox_overlay(tmp_path, monkeypatch)
     try:
+        monkeypatch.setenv("TABULAS_DEV_SANDBOX", "1")
+        monkeypatch.setattr(database, "CHECKLIST_PATH", config.CHECKLIST_PATH)
         pd.DataFrame(
             [{"Set": "Prod Set", "Subset": "Base", "Card Number": "1", "Player": "Prod Player"}]
         ).to_csv(config.CHECKLIST_PATH, index=False)
@@ -188,7 +189,7 @@ def test_s1_05_checklist_overlay_merges_without_touching_prod(tmp_path: Path, mo
             [{"Set": "Sandbox Test Set", "Subset": "Base", "Card Number": "99", "Player": "Sandbox Player"}]
         ).to_csv(ov_p, index=False)
 
-        merged = database.load_master_checklist()
+        merged, *_ = database.load_master_checklist(checklist_path=config.CHECKLIST_PATH, force_reload=True)
         sets = set(merged["Set"].astype(str).tolist())
         assert "Prod Set" in sets
         assert "Sandbox Test Set" in sets
@@ -227,7 +228,8 @@ def test_s1_06_s2_01_updater_and_sandbox_status(tmp_path: Path, monkeypatch: pyt
 
 
 def test_s2_02_boot_html_embeds_sandbox_status():
-    html = hub._build_tabulas_react_html_v2()
+    jsx_path = Path(hub.__file__).resolve().parent / "App.jsx"
+    html = hub._build_tabulas_react_html_v2(jsx_path)
     assert "__TABULAS_BOOT_SANDBOX_STATUS__" in html
 
 
