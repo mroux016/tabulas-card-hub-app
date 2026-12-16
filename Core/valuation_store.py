@@ -76,7 +76,7 @@ def _resolve_live_data_dir() -> Path:
     cfg_data = getattr(_cfg, "DATA_DIR", None)
     if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
         return Path(cfg_data)
-    return _cfg.get_live_base_dir() / "Data"
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Data")
 
 
 def _default_history_path() -> Path:
@@ -1036,7 +1036,7 @@ def get_valuation_cache_db_path(db_path: Optional[Path | str] = None) -> Path:
     test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
     if test_vault_env and not _cfg._is_temp_override_path(live_base):
         return Path(test_vault_env) / "valuation_cache.sqlite3"
-    return live_base / "Cache" / "System" / "valuation_cache.sqlite3"
+    return _cfg.resolve_sandbox_write_path(live_base / "Cache" / "System" / "valuation_cache.sqlite3")
 
 
 def clamp_active_market_ttl_hours(ttl_hours: Any = None) -> int:

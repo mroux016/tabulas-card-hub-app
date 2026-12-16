@@ -795,6 +795,94 @@ def assert_sandbox_write_allowed(target_path: Path | str) -> Path:
     return p
 
 
+def is_sandbox_write_redirect_active() -> bool:
+    """True when the running process must redirect all writes into `Sandbox_Data`."""
+    return bool(
+        bool(globals().get("SANDBOX_ACTIVE_AT_IMPORT"))
+        or str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox"
+        or is_dev_sandbox_overlay()
+    )
+
+
+def resolve_sandbox_write_path(live_path: Path | str, *, sandbox_root: Optional[Path] = None) -> Path:
+    """
+    Maps any Prod/live writable path into `Sandbox_Data` when sandbox isolation is active.
+    Handles `Cache/Library`, `Cache/Market`, and all other `Cache/*` or `Data/*` paths without
+    weakening `assert_sandbox_write_allowed()`.
+    """
+    p = Path(live_path)
+    if not is_sandbox_write_redirect_active():
+        return p
+
+    sb_root = _resolve_sandbox_data_dir(sandbox_root)
+    try:
+        p_res = Path(os.path.abspath(str(p))).resolve()
+    except Exception:
+        p_res = Path(os.path.abspath(str(p)))
+
+    for allowed in (sb_root, _resolve_app_mode_file()):
+        try:
+            al_res = Path(os.path.abspath(str(allowed))).resolve()
+        except Exception:
+            al_res = Path(os.path.abspath(str(allowed)))
+        if p_res == al_res or _is_subpath(p_res, al_res):
+            return p
+
+    sb_eq = sandbox_equivalent_path(p, sandbox_root=sb_root)
+    if sb_eq is not None:
+        return sb_eq
+
+    base_cands: list[Path] = []
+    for cand in (_INITIAL_BASE_DIR, BASE_DIR, get_live_base_dir()):
+        c_p = Path(cand)
+        if c_p not in base_cands:
+            base_cands.append(c_p)
+    for b_p in base_cands:
+        cache_root = b_p / "Cache"
+        try:
+            cache_res = Path(os.path.abspath(str(cache_root))).resolve()
+        except Exception:
+            cache_res = Path(os.path.abspath(str(cache_root)))
+        if p_res == cache_res:
+            return sb_root / "Cache"
+        if _is_subpath(p_res, cache_res):
+            rel = p_res.relative_to(cache_res)
+            return sb_root / "Cache" / rel
+
+    return p
+
+
+def resolve_sandbox_read_path(live_path: Path | str, *, sandbox_root: Optional[Path] = None) -> Path:
+    """
+    In sandbox mode, reads from `Sandbox_Data/...` if present, otherwise falls back read-only
+    to `live_path`. Outside sandbox mode, returns `Path(live_path)`.
+    """
+    p = Path(live_path)
+    if not is_sandbox_write_redirect_active():
+        return p
+    sb_p = resolve_sandbox_write_path(p, sandbox_root=sandbox_root)
+    if sb_p != p and sb_p.exists():
+        return sb_p
+    return p
+
+
+def prepare_sandbox_cow_write_path(
+    live_path: Path | str,
+    *,
+    sandbox_root: Optional[Path] = None,
+    copy_if_missing: bool = True,
+) -> Path:
+    """
+    Resolves the sandbox write target for `live_path` and performs on-demand copy-on-write
+    from `live_path` into `Sandbox_Data` when `dst` does not exist yet.
+    """
+    src = Path(live_path)
+    dst = resolve_sandbox_write_path(src, sandbox_root=sandbox_root)
+    if dst != src and copy_if_missing and not dst.exists() and src.is_file():
+        copy_on_write_from_prod(src, dst)
+    return dst
+
+
 def copy_on_write_from_prod(live_path: Path | str, sandbox_target: Path | str) -> Path:
     """
     Copies a lightweight mutable file (e.g. `Inventory.csv` or an active batch manifest)
@@ -2575,27 +2663,48 @@ _DEV_SANDBOX_READONLY_PROD_NAMES = frozenset({
 
 def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[Path, Path]]:
     """Ordered (live_root -> sandbox_root) prefix map; most specific roots first."""
-    sb = Path(sandbox_root) if sandbox_root is not None else Path(SANDBOX_DATA_DIR)
-    base = Path(_INITIAL_BASE_DIR)
-    sl_root = Path(_INITIAL_SET_LIBRARY_ROOT)
-    return [
-        (base / "Data", sb / "Data"),
-        (base / "Cache" / "Checklists", sb / "Cache" / "Checklists"),
-        (base / "Cache" / "Inventory", sb / "Cache" / "Inventory"),
-        (base / "Cache" / "Sales_and_Market", sb / "Cache" / "Sales_and_Market"),
-        (base / "Cache" / "System", sb / "Cache" / "System"),
-        (base / "Cache" / "Grading_Diagnostics", sb / "Cache" / "Grading_Diagnostics"),
-        (base / "Cache" / "Grading_Feedback", sb / "Cache" / "Grading_Feedback"),
-        (base / "Logs", sb / "Logs"),
-        (base / "Inventory", sb / "Inventory"),
-        (base / "Checklists", sb / "Checklists"),
-        (base / "Incoming_Scans", sb / "Unprocessed_Cards" / "Incoming_Scans"),
-        (base / "Raw_Scans", sb / "Raw_Scans"),
-        (base / "_Cards", sb / "_My_Collection"),
-        (sl_root / "_My_Collection", sb / "_My_Collection"),
-        (sl_root / "Unprocessed_Cards", sb / "Unprocessed_Cards"),
-        (Path(_INITIAL_ARCHIVE_DIR), sb / "Archive"),
-    ]
+    sb = Path(sandbox_root) if sandbox_root is not None else _resolve_sandbox_data_dir()
+
+    def _dedup_paths(cands: tuple[Any, ...]) -> list[Path]:
+        out: list[Path] = []
+        for c in cands:
+            if c is None:
+                continue
+            cp = Path(c)
+            if cp not in out:
+                out.append(cp)
+        return out
+
+    base_roots = _dedup_paths((_INITIAL_BASE_DIR, BASE_DIR, get_live_base_dir()))
+    sl_roots = _dedup_paths((_INITIAL_SET_LIBRARY_ROOT, SET_LIBRARY_ROOT, get_live_set_library_root()))
+    arc_roots = _dedup_paths((_INITIAL_ARCHIVE_DIR, ARCHIVE_DIR, get_live_archive_dir()))
+
+    pairs: list[tuple[Path, Path]] = []
+    for base in base_roots:
+        pairs.extend([
+            (base / "Data", sb / "Data"),
+            (base / "Cache" / "Checklists", sb / "Cache" / "Checklists"),
+            (base / "Cache" / "Inventory", sb / "Cache" / "Inventory"),
+            (base / "Cache" / "Sales_and_Market", sb / "Cache" / "Sales_and_Market"),
+            (base / "Cache" / "Market", sb / "Cache" / "Market"),
+            (base / "Cache" / "System", sb / "Cache" / "System"),
+            (base / "Cache" / "Grading_Diagnostics", sb / "Cache" / "Grading_Diagnostics"),
+            (base / "Cache" / "Grading_Feedback", sb / "Cache" / "Grading_Feedback"),
+            (base / "Logs", sb / "Logs"),
+            (base / "Inventory", sb / "Inventory"),
+            (base / "Checklists", sb / "Checklists"),
+            (base / "Incoming_Scans", sb / "Unprocessed_Cards" / "Incoming_Scans"),
+            (base / "Raw_Scans", sb / "Raw_Scans"),
+            (base / "_Cards", sb / "_My_Collection"),
+        ])
+    for sl_root in sl_roots:
+        pairs.extend([
+            (sl_root / "_My_Collection", sb / "_My_Collection"),
+            (sl_root / "Unprocessed_Cards", sb / "Unprocessed_Cards"),
+        ])
+    for arc_root in arc_roots:
+        pairs.append((arc_root, sb / "Archive"))
+    return pairs
 
 
 def sandbox_equivalent_path(live_path: Path | str, sandbox_root: Optional[Path] = None) -> Optional[Path]:

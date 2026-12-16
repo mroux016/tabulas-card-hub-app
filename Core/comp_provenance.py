@@ -110,7 +110,7 @@ def resolve_comp_provenance_path(path: Optional[Path | str] = None) -> Path:
     cfg_data = getattr(_cfg, "DATA_DIR", None)
     if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
         return Path(cfg_data) / "comp_provenance.json"
-    return _cfg.get_live_base_dir() / "Data" / "comp_provenance.json"
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Data" / "comp_provenance.json")
 
 
 def _read_json_dict(target_path: Path) -> dict[str, Any]:

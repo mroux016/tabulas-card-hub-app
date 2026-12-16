@@ -160,6 +160,8 @@ from Core.config import (
     norm,
     normalize_numeric_tcdb_cid,
     parse_unified_card_filename,
+    resolve_sandbox_read_path,
+    resolve_sandbox_write_path,
     sanitize_filename_part,
     strip_accents,
 )
@@ -8176,9 +8178,10 @@ def _ensure_border_sig_cache_loaded():
     if _BORDER_SIG_DISK_LOADED:
         return
     _BORDER_SIG_DISK_LOADED = True
-    if _BORDER_SIG_CACHE_FILE.exists():
+    bs_read_p = resolve_sandbox_read_path(_BORDER_SIG_CACHE_FILE)
+    if bs_read_p.exists():
         try:
-            with open(_BORDER_SIG_CACHE_FILE, "rb") as f:
+            with open(bs_read_p, "rb") as f:
                 loaded = pickle.load(f)
             if isinstance(loaded, dict):
                 _LAZY_BORDER_SIG_CACHE.update(loaded)
@@ -8192,11 +8195,12 @@ def _flush_border_sig_cache(force: bool = False):
         return
     _BORDER_SIG_DIRTY_CNT = 0
     try:
+        bs_write_p = resolve_sandbox_write_path(_BORDER_SIG_CACHE_FILE)
         trimmed = dict(list(_LAZY_BORDER_SIG_CACHE.items())[-4000:])
         def _dump_border_sig(tmp_p: Path):
             with open(tmp_p, "wb") as f:
                 pickle.dump(trimmed, f, protocol=pickle.HIGHEST_PROTOCOL)
-        atomic_write_bytes(_BORDER_SIG_CACHE_FILE, _dump_border_sig)
+        atomic_write_bytes(bs_write_p, _dump_border_sig)
     except Exception:
         pass
 
@@ -8377,16 +8381,18 @@ def invalidate_all_visual_caches(
         pass
 
     if purge_disk_caches:
-        # 1. FEATURE_CACHE_FILE (prune changed sets or unlink)
+        # 1. FEATURE_CACHE_FILE (prune changed sets or unlink — strictly sandbox-safe)
+        feat_write_p = resolve_sandbox_write_path(FEATURE_CACHE_FILE)
+        feat_read_p = resolve_sandbox_read_path(FEATURE_CACHE_FILE)
         try:
-            if FEATURE_CACHE_FILE.exists():
+            if feat_write_p.exists() or (not canon_set_keys and feat_write_p == FEATURE_CACHE_FILE and FEATURE_CACHE_FILE.exists()):
                 if not canon_set_keys:
-                    FEATURE_CACHE_FILE.unlink(missing_ok=True)
-                    purged_disk.append(FEATURE_CACHE_FILE.name)
+                    feat_write_p.unlink(missing_ok=True)
+                    purged_disk.append(feat_write_p.name)
                 else:
                     pruned_ok = False
                     try:
-                        with open(FEATURE_CACHE_FILE, "rb") as f:
+                        with open(feat_read_p, "rb") as f:
                             cached = pickle.load(f)
                         if isinstance(cached, dict) and cached.get("schema") == "v24_lazy" and isinstance(cached.get("data"), tuple) and len(cached["data"]) == 3:
                             tc, rbc, rp = cached["data"]
@@ -8405,26 +8411,28 @@ def invalidate_all_visual_caches(
                             def _dump_pruned_feat(tmp_p: Path):
                                 with open(tmp_p, "wb") as wf:
                                     pickle.dump({"schema": "v24_lazy", "data": (tc, rbc, rp)}, wf, protocol=pickle.HIGHEST_PROTOCOL)
-                            atomic_write_bytes(FEATURE_CACHE_FILE, _dump_pruned_feat)
+                            atomic_write_bytes(feat_write_p, _dump_pruned_feat)
                             pruned_ok = True
                     except Exception:
                         pruned_ok = False
-                    if not pruned_ok:
-                        FEATURE_CACHE_FILE.unlink(missing_ok=True)
-                    purged_disk.append(FEATURE_CACHE_FILE.name)
+                    if not pruned_ok and feat_write_p.exists():
+                        feat_write_p.unlink(missing_ok=True)
+                    purged_disk.append(feat_write_p.name)
         except Exception:
             pass
 
-        # 2. _BORDER_SIG_CACHE_FILE (prune changed sets or unlink)
+        # 2. _BORDER_SIG_CACHE_FILE (prune changed sets or unlink — strictly sandbox-safe)
+        bs_write_p = resolve_sandbox_write_path(_BORDER_SIG_CACHE_FILE)
+        bs_read_p = resolve_sandbox_read_path(_BORDER_SIG_CACHE_FILE)
         try:
-            if _BORDER_SIG_CACHE_FILE.exists():
+            if bs_write_p.exists():
                 if not lower_set_tokens:
-                    _BORDER_SIG_CACHE_FILE.unlink(missing_ok=True)
-                    purged_disk.append(_BORDER_SIG_CACHE_FILE.name)
+                    bs_write_p.unlink(missing_ok=True)
+                    purged_disk.append(bs_write_p.name)
                 else:
                     pruned_bs = False
                     try:
-                        with open(_BORDER_SIG_CACHE_FILE, "rb") as f:
+                        with open(bs_read_p, "rb") as f:
                             bs_data = pickle.load(f)
                         if isinstance(bs_data, dict):
                             for bk in list(bs_data.keys()):
@@ -8434,13 +8442,13 @@ def invalidate_all_visual_caches(
                             def _dump_pruned_bs(tmp_p: Path):
                                 with open(tmp_p, "wb") as wf:
                                     pickle.dump(bs_data, wf, protocol=pickle.HIGHEST_PROTOCOL)
-                            atomic_write_bytes(_BORDER_SIG_CACHE_FILE, _dump_pruned_bs)
+                            atomic_write_bytes(bs_write_p, _dump_pruned_bs)
                             pruned_bs = True
                     except Exception:
                         pruned_bs = False
-                    if not pruned_bs:
-                        _BORDER_SIG_CACHE_FILE.unlink(missing_ok=True)
-                    purged_disk.append(_BORDER_SIG_CACHE_FILE.name)
+                    if not pruned_bs and bs_write_p.exists():
+                        bs_write_p.unlink(missing_ok=True)
+                    purged_disk.append(bs_write_p.name)
         except Exception:
             pass
 
@@ -9494,6 +9502,7 @@ def verify_and_correct_parallel_match(
     parallel_heavy_stack: Optional[bool] = None,
     holder_type: str = "auto",
     source_hint: str = "",
+    skip_stage1_veto: bool = False,
 ) -> dict:
     """
     Mandatory Visual Validation & Self-Correction Tournament for Parallels, Golden Mirrors,
@@ -9684,33 +9693,34 @@ def verify_and_correct_parallel_match(
         if tl_back_loc_v.get("holder_stripped") or tl_back_loc_v.get("is_toploader"):
             scan_back_crop = tl_back_loc_v["inner_crop_rgb"]
 
-    # Stage 1: Hard Eligibility Vetoes across candidates_to_check
-    disk_back_map_v: dict[str, list[str]] = {}
-    for t_sub_m, t_bkt_m in (set_tmpls or {}).items():
-        if isinstance(t_bkt_m, dict):
-            for _cn_m, _cl_m in (t_bkt_m.get("cards") or {}).items():
-                for _cr_m in (_cl_m or [])[:1]:
-                    if isinstance(_cr_m, dict) and _cr_m.get("back_path"):
-                        disk_back_map_v.setdefault(t_sub_m, []).append(str(_cr_m["back_path"]))
-                        break
-    s1_res = apply_stage1_parallel_eligibility_vetoes(
-        candidates_to_check,
-        set_name=set_name,
-        card_number=card_number,
-        stamped_serial=detected_serial_denom,
-        print_run_map=pr_map,
-        back_ocr_text=back_ocr_blob,
-        disk_back_paths=disk_back_map_v or None,
-        inner_front_rgb=scan_front_crop,
-        inner_back_rgb=scan_back_crop,
-        card_attributes=card_attributes,
-        ocr_fn=_run_rapidocr_lines,
-    )
-    for v_sub_s1, v_rsn_s1 in (s1_res.get("vetoed") or {}).items():
-        rejected_notes.append(f"S1Veto({v_sub_s1}:{v_rsn_s1})")
-    if s1_res.get("eligible_subsets"):
-        candidates_to_check = list(s1_res["eligible_subsets"])
-        has_base_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in candidates_to_check)
+    # Stage 1: Hard Eligibility Vetoes across candidates_to_check (skipped when caller already ran Stage-1)
+    if not skip_stage1_veto:
+        disk_back_map_v: dict[str, list[str]] = {}
+        for t_sub_m, t_bkt_m in (set_tmpls or {}).items():
+            if isinstance(t_bkt_m, dict):
+                for _cn_m, _cl_m in (t_bkt_m.get("cards") or {}).items():
+                    for _cr_m in (_cl_m or [])[:1]:
+                        if isinstance(_cr_m, dict) and _cr_m.get("back_path"):
+                            disk_back_map_v.setdefault(t_sub_m, []).append(str(_cr_m["back_path"]))
+                            break
+        s1_res = apply_stage1_parallel_eligibility_vetoes(
+            candidates_to_check,
+            set_name=set_name,
+            card_number=card_number,
+            stamped_serial=detected_serial_denom,
+            print_run_map=pr_map,
+            back_ocr_text=back_ocr_blob,
+            disk_back_paths=disk_back_map_v or None,
+            inner_front_rgb=scan_front_crop,
+            inner_back_rgb=scan_back_crop,
+            card_attributes=card_attributes,
+            ocr_fn=_run_rapidocr_lines,
+        )
+        for v_sub_s1, v_rsn_s1 in (s1_res.get("vetoed") or {}).items():
+            rejected_notes.append(f"S1Veto({v_sub_s1}:{v_rsn_s1})")
+        if s1_res.get("eligible_subsets"):
+            candidates_to_check = list(s1_res["eligible_subsets"])
+            has_base_valid = any(canonical_subset_key(s, set_name) == "BASE" for s in candidates_to_check)
 
     # Interior-anchored CIELAB calibration (fixes scanner exposure/white balance without washing out borders)
     scan_front_cal = scan_front_crop
@@ -13026,6 +13036,7 @@ def identify_and_verify_card_pipeline(
                     team_name=team_name,
                     excluded_identities=excluded_identities,
                     scope_filters=eff_scope_rules_par,
+                    detected_cmp_code=detected_cmp_code,
                 )
 
                 # Escape Hatch for stray excluded-Base cards inside a parallel-only set scope
@@ -13701,6 +13712,7 @@ def detect_parallel_variant(
     team_name: str = "",
     excluded_identities: Any = None,
     scope_filters: Any = None,
+    detected_cmp_code: str = "",
 ) -> dict:
     """
     Upgraded Stage-1 & Toploader-aware parallel variant detector:
@@ -13872,6 +13884,7 @@ def detect_parallel_variant(
         print_run_map=print_run_map,
         front_ocr_text=list(front_ocr_lines or []),
         back_ocr_text=list(back_ocr_lines or []) + ([back_ocr_blob] if back_ocr_blob else []),
+        scan_cmp=detected_cmp_code,
         disk_back_paths=disk_back_map_det or None,
         inner_front_rgb=inner_front_crop,
         inner_back_rgb=inner_back_crop,
@@ -13898,6 +13911,8 @@ def detect_parallel_variant(
             cid_idx_det = {}
         row_by_cid_det = cid_idx_det.get("row_by_cid") or {}
         cid_by_sub_cnum_det = cid_idx_det.get("cid_by_sub_cnum") or {}
+        pending_new_subs: list[str] = []
+        pending_new_canons: set[str] = set()
         for d_ref in all_disk_refs:
             raw_d_sub = str(d_ref.get("subset") or "Base").strip()
             raw_d_br = str(d_ref.get("subset_bracket") or "")
@@ -13929,28 +13944,16 @@ def detect_parallel_variant(
 
                 if not _det_scope_ok_fn(set_name, mapped_sub, scope_filters):
                     continue
-            if canonical_subset_key(mapped_sub, set_name) in s1_vetoed_canons:
+            mapped_canon = canonical_subset_key(mapped_sub, set_name)
+            if mapped_canon in s1_vetoed_canons:
                 continue
-            if not eff_sn and all(canonical_subset_key(mapped_sub, set_name) != canonical_subset_key(x, set_name) for x in narrowed_subs):
-                # Check Stage-1 eligibility for newly discovered disk subset too
-                chk_new = apply_stage1_parallel_eligibility_vetoes(
-                    ["Base", mapped_sub],
-                    set_name=set_name,
-                    card_number=card_number,
-                    stamped_serial=eff_sn,
-                    print_run_map=print_run_map,
-                    front_ocr_text=list(front_ocr_lines or []),
-                    back_ocr_text=list(back_ocr_lines or []) + ([back_ocr_blob] if back_ocr_blob else []),
-                    disk_back_paths=disk_back_map_det or None,
-                    inner_front_rgb=inner_front_crop,
-                    inner_back_rgb=inner_back_crop,
-                    card_attributes=card_attributes,
-                    ocr_fn=_run_rapidocr_lines,
-                )
-                if mapped_sub in (chk_new.get("vetoed") or {}):
-                    s1_vetoed_canons.add(canonical_subset_key(mapped_sub, set_name))
-                    continue
-                narrowed_subs.append(mapped_sub)
+            if (
+                not eff_sn
+                and mapped_canon not in pending_new_canons
+                and all(mapped_canon != canonical_subset_key(x, set_name) for x in narrowed_subs)
+            ):
+                pending_new_subs.append(mapped_sub)
+                pending_new_canons.add(mapped_canon)
             sub_bkt = dict(set_bkt_copy.get(mapped_sub) or {"front_vecs": [], "back_vecs": [], "cards": {}})
             cards_copy = dict(sub_bkt.get("cards") or {})
             cur_c_list = list(cards_copy.get(n_cnum) or [])
@@ -13960,6 +13963,31 @@ def detect_parallel_variant(
                 cards_copy[n_cnum] = cur_c_list
                 sub_bkt["cards"] = cards_copy
                 set_bkt_copy[mapped_sub] = sub_bkt
+        if pending_new_subs:
+            pending_set = set(pending_new_subs)
+            eff_scan_cmp = str(s1_det.get("scan_cmp") or detected_cmp_code or "")
+            chk_new = apply_stage1_parallel_eligibility_vetoes(
+                ["Base"] + pending_new_subs,
+                set_name=set_name,
+                card_number=card_number,
+                stamped_serial=eff_sn,
+                print_run_map=print_run_map,
+                front_ocr_text=list(front_ocr_lines or []),
+                back_ocr_text=list(back_ocr_lines or []) + ([back_ocr_blob] if back_ocr_blob else []),
+                scan_cmp=eff_scan_cmp,
+                disk_back_paths={k: v for k, v in disk_back_map_det.items() if k in pending_set} or None,
+                inner_front_rgb=inner_front_crop,
+                inner_back_rgb=None,
+                card_attributes=card_attributes,
+                ocr_fn=None,
+            )
+            vetoed_new = chk_new.get("vetoed") or {}
+            for new_sub in pending_new_subs:
+                if new_sub in vetoed_new:
+                    s1_vetoed_canons.add(canonical_subset_key(new_sub, set_name))
+                    set_bkt_copy.pop(new_sub, None)
+                else:
+                    narrowed_subs.append(new_sub)
         merged_cat[s_key] = set_bkt_copy
 
     # Calibrate holder-stripped inner crop against Base / family-root interior & run Phase 3A (4-Gate Base Exclusion) + Phase 3B (Composite Parallel Matcher)
@@ -14299,6 +14327,7 @@ def detect_parallel_variant(
         allow_neural=allow_neural,
         holder_type="raw" if tl_loc_front["is_toploader"] else holder_type,
         source_hint=source_hint,
+        skip_stage1_veto=True,
     )
 
     out_res = dict(par_out)
@@ -14593,9 +14622,10 @@ def index_set_templates_and_reviewed_cards(
     if not is_scoped_query and not force_rebuild and _MEM_TEMPLATE_CACHE is not None and _MEM_TEMPLATE_CACHE_KEY == req_cache_key:
         return _MEM_TEMPLATE_CACHE
 
-    if not is_scoped_query and is_default_dirs and not force_rebuild and FEATURE_CACHE_FILE.exists():
+    feat_read_path = resolve_sandbox_read_path(FEATURE_CACHE_FILE)
+    if not is_scoped_query and is_default_dirs and not force_rebuild and feat_read_path.exists():
         try:
-            with open(FEATURE_CACHE_FILE, "rb") as f:
+            with open(feat_read_path, "rb") as f:
                 cached = pickle.load(f)
             if isinstance(cached, dict) and cached.get("schema") == "v24_lazy" and isinstance(cached.get("data"), tuple):
                 _MEM_TEMPLATE_CACHE = cached["data"]
@@ -14862,10 +14892,11 @@ def index_set_templates_and_reviewed_cards(
         _MEM_TEMPLATE_CACHE_KEY = req_cache_key
         if is_default_dirs:
             try:
+                feat_write_path = resolve_sandbox_write_path(FEATURE_CACHE_FILE)
                 def _dump_feat_cache(tmp_p: Path):
                     with open(tmp_p, "wb") as f:
                         pickle.dump({"schema": "v24_lazy", "data": out_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
-                atomic_write_bytes(FEATURE_CACHE_FILE, _dump_feat_cache)
+                atomic_write_bytes(feat_write_path, _dump_feat_cache)
             except Exception:
                 pass
 

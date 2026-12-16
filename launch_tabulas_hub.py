@@ -170,6 +170,44 @@ def wait_for_port_available(host: str, port: int, timeout_s: float = 15.0, poll_
             time.sleep(max(0.05, float(poll_s)))
 
 
+_HANDOFF_ENV_STRIP_KEYS = frozenset({
+    "APP_MODE",
+    "TABULAS_CODE_ENV",
+    "TABULAS_DEV_SANDBOX",
+    "TABULAS_APP_DIR",
+})
+
+
+def build_environment_handoff_env(
+    norm_target: str,
+    target_dir: Path | str,
+    base_env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """
+    Constructs a clean child environment for Prod <-> Dev/Sandbox handoff:
+      - Strips any inherited `APP_MODE`, `TABULAS_CODE_ENV`, `TABULAS_DEV_SANDBOX`, `TABULAS_APP_DIR`.
+      - For `prod`: sets `APP_MODE=prod` and `TABULAS_CODE_ENV=prod` (never leaking sandbox/dev vars).
+      - For `dev`: sets `APP_MODE=sandbox`, `TABULAS_CODE_ENV=dev`, `TABULAS_DEV_SANDBOX=1`, `TABULAS_APP_DIR`.
+    """
+    src_env = os.environ if base_env is None else base_env
+    child_env = {
+        str(k): str(v)
+        for k, v in src_env.items()
+        if str(k).upper() not in _HANDOFF_ENV_STRIP_KEYS
+    }
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUTF8"] = "1"
+    if str(norm_target).strip().lower() == "dev":
+        child_env["APP_MODE"] = "sandbox"
+        child_env["TABULAS_CODE_ENV"] = "dev"
+        child_env["TABULAS_DEV_SANDBOX"] = "1"
+        child_env["TABULAS_APP_DIR"] = str(target_dir)
+    else:
+        child_env["APP_MODE"] = "prod"
+        child_env["TABULAS_CODE_ENV"] = "prod"
+    return child_env
+
+
 def request_environment_handoff(
     target_env: str = "",
     *,
@@ -250,18 +288,14 @@ def request_environment_handoff(
         dev_sandbox=(norm_target == "dev"),
         wait_port_release=15.0,
     )
-    child_env = os.environ.copy()
-    child_env["PYTHONIOENCODING"] = "utf-8"
-    child_env["PYTHONUTF8"] = "1"
-    child_env["TABULAS_APP_DIR"] = str(target_dir)
-    if norm_target == "dev":
-        child_env["APP_MODE"] = "sandbox"
-        child_env["TABULAS_CODE_ENV"] = "dev"
-        child_env["TABULAS_DEV_SANDBOX"] = "1"
-    else:
-        child_env["APP_MODE"] = "prod"
-        child_env["TABULAS_CODE_ENV"] = "prod"
-        child_env.pop("TABULAS_DEV_SANDBOX", None)
+    child_env = build_environment_handoff_env(norm_target, target_dir)
+    if norm_target == "prod":
+        try:
+            if hasattr(_cfg_h, "_read_persisted_app_mode") and hasattr(_cfg_h, "persist_app_mode"):
+                if _cfg_h._read_persisted_app_mode() != "prod":
+                    _cfg_h.persist_app_mode("prod")
+        except Exception:
+            pass
 
     def _default_spawn():
         kwargs: dict = {
@@ -375,7 +409,11 @@ def request_clean_server_restart(
             dev_sandbox=is_dev_sb,
             wait_port_release=15.0,
         )
-        child_env = os.environ.copy()
+        child_env = {
+            str(k): str(v)
+            for k, v in os.environ.items()
+            if str(k).upper() not in _HANDOFF_ENV_STRIP_KEYS
+        }
         child_env["PYTHONIOENCODING"] = "utf-8"
         child_env["PYTHONUTF8"] = "1"
         if hasattr(_cfg_r, "get_app_mode"):
@@ -384,6 +422,8 @@ def request_clean_server_restart(
             child_env["TABULAS_DEV_SANDBOX"] = "1"
             child_env["TABULAS_CODE_ENV"] = "dev"
             child_env["TABULAS_APP_DIR"] = str(_SCRIPT_DIR)
+        elif str(child_env.get("APP_MODE") or "").lower() != "sandbox":
+            child_env["TABULAS_CODE_ENV"] = "prod"
         kwargs: dict = {
             "cwd": str(HUB_DIR),
             "env": child_env,
@@ -1091,28 +1131,46 @@ _TABULAS_HTML_SHELL_V2 = r"""<!DOCTYPE html>
     html[data-text-size="xl"] { --tabulas-font-size: 18px; }
 
     :root, html[data-ui-density="standard"] {
-      --tabulas-density-pad-y: 0.4rem;
-      --tabulas-density-pad-x: 0.55rem;
-      --tabulas-row-height: 34px;
+      --tabulas-density-pad-y: 0.48rem;
+      --tabulas-density-pad-x: 0.65rem;
+      --tabulas-row-height: 38px;
       --tabulas-header-pad-y: 0.5rem;
-      --tabulas-card-pad: 0.9rem;
-      --tabulas-section-gap: 0.75rem;
+      --tabulas-header-pad-x: 1rem;
+      --tabulas-main-pad: 0.9rem;
+      --tabulas-card-pad: 0.95rem;
+      --tabulas-section-gap: 0.85rem;
+      --tabulas-control-pad-y: 0.38rem;
+      --tabulas-control-pad-x: 0.72rem;
+      --tabulas-toolbar-gap: 0.55rem;
+      --tabulas-nav-item-pad-y: 0.48rem;
     }
     html[data-ui-density="compact"] {
-      --tabulas-density-pad-y: 0.25rem;
-      --tabulas-density-pad-x: 0.45rem;
+      --tabulas-density-pad-y: 0.22rem;
+      --tabulas-density-pad-x: 0.42rem;
       --tabulas-row-height: 28px;
       --tabulas-header-pad-y: 0.25rem;
+      --tabulas-header-pad-x: 0.65rem;
+      --tabulas-main-pad: 0.5rem;
       --tabulas-card-pad: 0.55rem;
-      --tabulas-section-gap: 0.35rem;
+      --tabulas-section-gap: 0.45rem;
+      --tabulas-control-pad-y: 0.22rem;
+      --tabulas-control-pad-x: 0.5rem;
+      --tabulas-toolbar-gap: 0.35rem;
+      --tabulas-nav-item-pad-y: 0.28rem;
     }
     html[data-ui-density="comfortable"] {
-      --tabulas-density-pad-y: 0.55rem;
-      --tabulas-density-pad-x: 0.7rem;
-      --tabulas-row-height: 40px;
-      --tabulas-header-pad-y: 0.65rem;
-      --tabulas-card-pad: 1.1rem;
-      --tabulas-section-gap: 1rem;
+      --tabulas-density-pad-y: 0.78rem;
+      --tabulas-density-pad-x: 0.92rem;
+      --tabulas-row-height: 50px;
+      --tabulas-header-pad-y: 0.75rem;
+      --tabulas-header-pad-x: 1.25rem;
+      --tabulas-main-pad: 1.35rem;
+      --tabulas-card-pad: 1.35rem;
+      --tabulas-section-gap: 1.25rem;
+      --tabulas-control-pad-y: 0.55rem;
+      --tabulas-control-pad-x: 0.95rem;
+      --tabulas-toolbar-gap: 0.8rem;
+      --tabulas-nav-item-pad-y: 0.68rem;
     }
 
     html { font-size: var(--tabulas-font-size); background: #020617; color: #f1f5f9; }
@@ -1120,23 +1178,44 @@ _TABULAS_HTML_SHELL_V2 = r"""<!DOCTYPE html>
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 
-    /* Structural layout & density rules (works identically with Tailwind CDN or offline) */
+    /* Structural layout, z-index hierarchy & density rules (works identically with Tailwind CDN or offline) */
     .tabulas-app-shell { height: 100vh; width: 100vw; overflow: hidden; display: flex; flex-direction: column; }
-    .tabulas-workspace-body { flex: 1 1 0%; display: flex; min-height: 0; overflow: hidden; }
-    .tabulas-nav-rail { flex-shrink: 0; height: 100%; overflow: hidden; width: 74px; }
+    .tabulas-workspace-body { flex: 1 1 0%; display: flex; min-height: 0; overflow: hidden; position: relative; }
+    .tabulas-nav-rail { flex-shrink: 0; height: 100%; overflow: visible; width: 74px; position: relative; z-index: 45; }
     .tabulas-nav-rail.tabulas-nav-pinned { width: 16rem; }
-    .tabulas-center-col { flex: 1 1 0%; display: flex; flex-direction: column; min-width: 0; height: 100%; overflow: hidden; }
-    .tabulas-header { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-shrink: 0; padding: var(--tabulas-header-pad-y) 0.75rem; }
+    .tabulas-nav-aside { height: 100%; width: 74px; display: flex; flex-direction: column; position: relative; background: #0b1120; }
+    .tabulas-nav-aside.tabulas-nav-expanded { width: 16rem; }
+    .tabulas-nav-aside.tabulas-nav-floating { position: absolute; left: 0; top: 0; bottom: 0; z-index: 50; }
+    .tabulas-center-col { flex: 1 1 0%; display: flex; flex-direction: column; min-width: 0; height: 100%; overflow: hidden; position: relative; z-index: 10; }
+    .tabulas-header { display: flex; align-items: center; justify-content: space-between; gap: var(--tabulas-toolbar-gap); flex-shrink: 0; padding: var(--tabulas-header-pad-y) var(--tabulas-header-pad-x); position: relative; z-index: 20; }
     .tabulas-main { flex: 1 1 0%; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; }
     .tabulas-main-fixed { overflow: hidden; padding: var(--tabulas-card-pad); gap: var(--tabulas-section-gap); }
     .tabulas-flex-col { flex: 1 1 0%; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
     .tabulas-table-scroll { flex: 1 1 0%; min-height: 0; min-width: 0; overflow: auto; }
-    .tabulas-sticky-summary { position: sticky; top: 0; z-index: 15; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.4rem; flex-shrink: 0; }
+    .tabulas-sticky-summary { position: sticky; top: 0; z-index: 15; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--tabulas-toolbar-gap); flex-shrink: 0; }
     .tabulas-table { border-collapse: collapse; table-layout: fixed; }
     .tabulas-table thead { position: sticky; top: 0; z-index: 10; }
-    .tabulas-table th, .tabulas-table td { padding: var(--tabulas-density-pad-y) var(--tabulas-density-pad-x); }
-    html[data-ui-density="compact"] .tabulas-batch-row { height: var(--tabulas-row-height); }
-    .tabulas-banner { width: 100%; flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.3rem 0.9rem; }
+    .tabulas-banner { width: 100%; flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.3rem 0.9rem; position: relative; z-index: 40; }
+
+    /* High-specificity density rules (independent of Text Size; beat Tailwind CDN utility padding) */
+    html[data-ui-density] .tabulas-header { padding: var(--tabulas-header-pad-y) var(--tabulas-header-pad-x); gap: var(--tabulas-toolbar-gap); }
+    html[data-ui-density] .tabulas-main { padding: var(--tabulas-main-pad); gap: var(--tabulas-section-gap); }
+    html[data-ui-density] .tabulas-main-fixed { padding: var(--tabulas-card-pad); gap: var(--tabulas-section-gap); }
+    html[data-ui-density] .tabulas-flex-col { gap: var(--tabulas-section-gap); }
+    html[data-ui-density] .tabulas-sticky-summary { padding: var(--tabulas-density-pad-y) var(--tabulas-density-pad-x); gap: var(--tabulas-toolbar-gap); }
+    html[data-ui-density] .tabulas-main table th,
+    html[data-ui-density] .tabulas-main table td,
+    html[data-ui-density] .tabulas-table th,
+    html[data-ui-density] .tabulas-table td { padding: var(--tabulas-density-pad-y) var(--tabulas-density-pad-x); }
+    html[data-ui-density] .tabulas-main tbody tr,
+    html[data-ui-density] .tabulas-batch-row { height: var(--tabulas-row-height); }
+    html[data-ui-density] .tabulas-main .rounded-2xl.border:not(.tabulas-table-scroll):not(.p-0),
+    html[data-ui-density] .tabulas-density-card { padding: var(--tabulas-card-pad); }
+    html[data-ui-density] .tabulas-main input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    html[data-ui-density] .tabulas-main select,
+    html[data-ui-density] .tabulas-main textarea { padding: var(--tabulas-control-pad-y) var(--tabulas-control-pad-x); }
+    html[data-ui-density] .tabulas-main button:not(.p-0):not(.p-0\.5):not(.p-1):not([data-density-ignore]) { padding-top: var(--tabulas-control-pad-y); padding-bottom: var(--tabulas-control-pad-y); }
+    html[data-ui-density] .tabulas-nav-aside nav button { padding-top: var(--tabulas-nav-item-pad-y); padding-bottom: var(--tabulas-nav-item-pad-y); }
   </style>
   <script>
     (function () {

@@ -177,7 +177,7 @@ def _default_policy_path() -> Path:
     test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
     if test_vault_env and not _cfg._is_temp_override_path(live_base):
         return Path(test_vault_env) / "pricing_policy.json"
-    return live_base / "Data" / "Settings" / "pricing_policy.json"
+    return _cfg.resolve_sandbox_write_path(live_base / "Data" / "Settings" / "pricing_policy.json")
 
 
 def _deep_merge_dict(base: dict[str, Any], updates: Mapping[str, Any]) -> dict[str, Any]:

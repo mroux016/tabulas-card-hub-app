@@ -109,7 +109,7 @@ def _resolve_sales_path(attr_name: str, rel_from_base: tuple[str, ...]) -> Path:
     out = base
     for part in rel_from_base:
         out = out / part
-    return out
+    return _cfg.resolve_sandbox_write_path(out)
 
 
 def _live_expenses_csv() -> Path:

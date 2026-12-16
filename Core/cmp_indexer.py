@@ -30,6 +30,9 @@ from Core.config import (
     interprocess_file_lock,
     norm,
     parse_unified_card_filename,
+    prepare_sandbox_cow_write_path,
+    resolve_sandbox_read_path,
+    resolve_sandbox_write_path,
 )
 
 __version__ = "0.25.0-w2"
@@ -79,9 +82,18 @@ _MEM_CMP_CACHE: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
 _HARVESTED_BACK_PATHS_MEMO: set[str] = set()
 
 
-def get_cmp_index_path() -> Path:
-    """Returns `<get_live_base_dir()>/Cache/Checklists/cmp_code_index.json` dynamically."""
+def _get_prod_cmp_index_path() -> Path:
     return get_live_base_dir() / "Cache" / "Checklists" / "cmp_code_index.json"
+
+
+def get_cmp_index_path() -> Path:
+    """Returns active `cmp_code_index.json` path (sandbox copy if present, else Prod seed)."""
+    return resolve_sandbox_read_path(_get_prod_cmp_index_path())
+
+
+def get_cmp_index_write_path() -> Path:
+    """Returns writable `cmp_code_index.json` path (strictly inside `Sandbox_Data` when sandbox is active)."""
+    return resolve_sandbox_write_path(_get_prod_cmp_index_path())
 
 
 def _normalize_cmp_tail(raw_tail: str, min_real_digits: int = 2) -> Optional[str]:
@@ -199,7 +211,7 @@ def load_cmp_code_index(
     force_reload: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Loads the CMP code index from disk (merged over built-in hints), cached by `(path, mtime_ns)`."""
-    path = Path(index_path) if index_path is not None else get_cmp_index_path()
+    path = resolve_sandbox_read_path(index_path) if index_path is not None else get_cmp_index_path()
     resolved_str = str(path.resolve())
     mtime_ns = int(path.stat().st_mtime_ns) if path.exists() else -1
     cache_key = (resolved_str, mtime_ns)
@@ -257,7 +269,8 @@ def record_cmp_code_observation(
     if not canon or not s_clean:
         return None
 
-    path = Path(index_path) if index_path is not None else get_cmp_index_path()
+    prod_path = Path(index_path) if index_path is not None else _get_prod_cmp_index_path()
+    path = prepare_sandbox_cow_write_path(prod_path, copy_if_missing=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_p = path.with_suffix(".json.lock")
     conf_clamped = round(float(np.clip(confidence, 0.05, 1.0)), 4)
@@ -319,7 +332,8 @@ def record_cmp_code_observation(
         atomic_write_text(path, json.dumps(disk_entries, indent=2, ensure_ascii=False), encoding="utf-8")
 
         resolved_str = str(path.resolve())
-        for ck in [k for k in _MEM_CMP_CACHE if k[0] == resolved_str]:
+        prod_resolved_str = str(prod_path.resolve())
+        for ck in [k for k in _MEM_CMP_CACHE if k[0] in (resolved_str, prod_resolved_str)]:
             _MEM_CMP_CACHE.pop(ck, None)
         merged_mem = _seed_entries_from_config()
         merged_mem.update(disk_entries)

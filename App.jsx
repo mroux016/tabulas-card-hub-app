@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.13";
+const APP_VERSION = "0.29.0-beta.14";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -30036,8 +30036,7 @@ function App() {
     const next = resolveUiDensity(val);
     setUiDensity(next);
     safeLocalStorageSet(UI_DENSITY_STORAGE_KEY, next);
-    if (next === 'compact') setBatchToolbarCollapsed(true);
-    else if (next === 'comfortable') setBatchToolbarCollapsed(false);
+    setBatchToolbarCollapsed(next === 'compact');
   }, []);
   useEffect(() => {
     if (typeof document === 'undefined' || !document.documentElement) return;
@@ -33933,14 +33932,16 @@ function App() {
       <div className="tabulas-workspace-body flex-1 flex min-h-0 overflow-hidden">
       {/* LEFT CHROME-PULSE AUTO-COLLAPSING & PINNABLE NAVIGATION RAIL */}
       <div
+        data-testid="left-nav-rail"
         onMouseEnter={() => setNavHovered(true)}
         onMouseLeave={() => { setNavHovered(false); if (!navPinned) setToggledCats({}); }}
-        className={`tabulas-nav-rail ${navPinned ? 'tabulas-nav-pinned w-64' : 'w-[74px]'} relative z-30 h-full shrink-0 transition-all duration-200 ease-out`}
+        className={`tabulas-nav-rail ${navPinned ? 'tabulas-nav-pinned w-64' : 'w-[74px]'} relative overflow-visible z-[45] h-full shrink-0 transition-all duration-200 ease-out`}
       >
         <aside
-          className={`h-full ${skin.railBg} border-r ${skin.border} flex flex-col transition-all duration-200 ease-out shadow-2xl ${
-            navExpanded ? 'w-64' : 'w-[74px]'
-          } ${!navPinned && navHovered ? 'absolute left-0 top-0 bottom-0 z-40' : 'relative'}`}
+          data-testid="left-nav-aside"
+          className={`tabulas-nav-aside h-full ${skin.railBg} border-r ${skin.border} flex flex-col transition-all duration-200 ease-out shadow-2xl ${
+            navExpanded ? 'tabulas-nav-expanded w-64' : 'w-[74px]'
+          } ${!navPinned && navHovered ? 'tabulas-nav-floating absolute left-0 top-0 bottom-0 z-50' : 'relative'}`}
         >
           <div className={`px-2.5 py-2.5 border-b ${skin.border} flex items-center ${navExpanded ? 'justify-between gap-2' : 'justify-center'} shrink-0`}>
             <button
@@ -33963,6 +33964,8 @@ function App() {
             </button>
             {navExpanded && (
               <button
+                type="button"
+                data-testid="left-nav-pin-btn"
                 onClick={() => setNavPinned(!navPinned)}
                 title={navPinned ? 'Unpin Nav Rail (Auto-Collapse)' : 'Pin Nav Rail Open'}
                 className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 transition ${navPinned ? skin.accentActive : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-white'}`}
@@ -34089,7 +34092,7 @@ function App() {
       </div>
 
       {/* CENTER WORKSPACE + TOP BAR */}
-      <div className="tabulas-center-col flex-1 flex flex-col min-w-0 h-full overflow-hidden relative">
+      <div className="tabulas-center-col flex-1 flex flex-col min-w-0 h-full overflow-hidden relative z-10">
         <header className={`tabulas-header ${skin.railBg} border-b ${skin.border} px-4 py-2 flex items-center justify-between gap-3 shrink-0 z-20`}>
           {/* TOP-LEFT SYSTEM HEALTH STATUS LIGHT (OPENS HEALTH DIAGNOSTICS MODAL) */}
           <div className="flex items-center gap-2 shrink-0">
@@ -34571,6 +34574,7 @@ function App() {
                 <button
                   key={opt.id}
                   type="button"
+                  data-header-density-option={opt.id}
                   onClick={() => changeUiDensity(opt.id)}
                   title={`${opt.label} Density — ${opt.desc}`}
                   className={`px-1.5 py-0.5 rounded-lg text-[10px] font-bold transition ${

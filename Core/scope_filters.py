@@ -1721,7 +1721,7 @@ def get_scope_filter_options(
 # PRESET PERSISTENCE (`<LIVE_BASE_DIR>/Data/scope_filter_presets.json`)
 # ==============================================================================
 def get_scope_filter_presets_path() -> Path:
-    return get_live_base_dir() / "Data" / "scope_filter_presets.json"
+    return _cfg.resolve_sandbox_write_path(get_live_base_dir() / "Data" / "scope_filter_presets.json")
 
 
 def _slugify_preset_id(name: str) -> str:

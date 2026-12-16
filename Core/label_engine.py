@@ -108,7 +108,7 @@ def _resolve_live_labels_output_dir() -> Path:
     cfg_lbl = getattr(_cfg, "LABELS_OUTPUT_DIR", None)
     if cfg_lbl is not None and Path(cfg_lbl) != Path(_ORIG_LABELS_OUTPUT_DIR):
         return Path(cfg_lbl)
-    return _cfg.get_live_base_dir() / "Data" / "Inventory_Management" / "Labels"
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Data" / "Inventory_Management" / "Labels")
 
 
 def _clean_label_text(val: object, default: str = "") -> str:

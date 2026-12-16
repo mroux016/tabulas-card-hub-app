@@ -179,7 +179,7 @@ def _resolve_live_data_dir() -> Path:
     cfg_data = getattr(_cfg, "DATA_DIR", None)
     if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
         return Path(cfg_data)
-    return _cfg.get_live_base_dir() / "Data"
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Data")
 
 
 def _default_config_path() -> Path:

@@ -33,6 +33,8 @@ from Core.config import (
     canonical_set_key,
     get_live_base_dir,
     interprocess_file_lock,
+    prepare_sandbox_cow_write_path,
+    resolve_sandbox_read_path,
 )
 
 __version__ = "0.28.0-beta.2"
@@ -58,10 +60,14 @@ def _fast_write_priors_bytes(target: Path, data: bytes) -> None:
     atomic_write_text(target, data.decode("utf-8"))
 
 
-def get_centering_priors_path(base_dir: Optional[Path | str] = None) -> Path:
-    """Returns `<base_dir or get_live_base_dir()>/Cache/System/centering_priors.json`."""
-    root = Path(base_dir) if base_dir is not None else get_live_base_dir()
-    return root / "Cache" / "System" / "centering_priors.json"
+def get_centering_priors_path(base_dir: Optional[Path | str] = None, *, for_write: bool = False) -> Path:
+    """Returns `<base_dir or get_live_base_dir()>/Cache/System/centering_priors.json` (sandbox-aware)."""
+    if base_dir is not None:
+        return Path(base_dir) / "Cache" / "System" / "centering_priors.json"
+    prod_p = get_live_base_dir() / "Cache" / "System" / "centering_priors.json"
+    if for_write:
+        return prepare_sandbox_cow_write_path(prod_p, copy_if_missing=True)
+    return resolve_sandbox_read_path(prod_p)
 
 
 def _normalize_orientation(orientation: Optional[str], outer_w: float = 0.0, outer_h: float = 0.0) -> str:
@@ -278,7 +284,7 @@ def record_manual_centering_calibration(
 
     eff_ori = _normalize_orientation(orientation, outer_w=ow, outer_h=oh)
     pkey, s_key, fam_root, ori_norm = _build_prior_key(set_name, design_family, eff_ori)
-    priors_path = get_centering_priors_path(base_dir)
+    priors_path = get_centering_priors_path(base_dir, for_write=True)
     if not priors_path.parent.is_dir():
         priors_path.parent.mkdir(parents=True, exist_ok=True)
 

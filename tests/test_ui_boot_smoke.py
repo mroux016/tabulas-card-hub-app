@@ -548,6 +548,110 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                             page.wait_for_timeout(200)
                             vis_rows = _count_visible_batch_rows()
                             assert vis_rows >= 3, f"Expected >= 3 visible batch rows at {vp_w}x{vp_h}, got {vis_rows}"
+
+                            # Verify docked/pinned nav shifts main content without overlap & floating nav sits ABOVE main/sticky headers
+                            rail_box = page.locator("[data-testid='left-nav-rail']").bounding_box()
+                            center_box = page.locator(".tabulas-center-col").bounding_box()
+                            assert rail_box is not None and center_box is not None
+                            assert rail_box["x"] + rail_box["width"] <= center_box["x"] + 1.5, (
+                                f"Nav rail overlaps center workspace at {vp_w}x{vp_h}: rail={rail_box}, center={center_box}"
+                            )
+                            # Hover nav rail to trigger floating overlay (unpinned) or expanded state and check elementFromPoint
+                            page.mouse.move(rail_box["x"] + 24, rail_box["y"] + 140)
+                            page.wait_for_timeout(280)
+                            aside_box = page.locator("[data-testid='left-nav-aside']").bounding_box()
+                            assert aside_box is not None and aside_box["width"] >= 200, (
+                                f"Expected expanded nav aside >=200px on hover at {vp_w}x{vp_h}, got {aside_box}"
+                            )
+                            top_hit_ok = page.evaluate(
+                                """() => {
+                                    const aside = document.querySelector('[data-testid="left-nav-aside"]');
+                                    if (!aside) return false;
+                                    const r = aside.getBoundingClientRect();
+                                    const el = document.elementFromPoint(r.left + Math.min(160, r.width - 16), r.top + 120);
+                                    return Boolean(el && aside.contains(el));
+                                }"""
+                            )
+                            assert top_hit_ok, f"Expanded nav aside was obscured by main content/sticky header at {vp_w}x{vp_h}"
+
+                            # Pin nav rail and verify main content shifts right with zero overlap
+                            pin_btn = page.locator("[data-testid='left-nav-pin-btn']")
+                            if pin_btn.count() > 0 and pin_btn.is_visible():
+                                pin_btn.click()
+                                page.wait_for_timeout(260)
+                                pinned_rail = page.locator("[data-testid='left-nav-rail']").bounding_box()
+                                pinned_center = page.locator(".tabulas-center-col").bounding_box()
+                                assert pinned_rail is not None and pinned_center is not None
+                                assert pinned_rail["width"] >= 200
+                                assert pinned_rail["x"] + pinned_rail["width"] <= pinned_center["x"] + 1.5, (
+                                    f"Pinned nav overlaps center content at {vp_w}x{vp_h}: rail={pinned_rail}, center={pinned_center}"
+                                )
+                                # Unpin back to collapsed rail
+                                page.locator("[data-testid='left-nav-pin-btn']").click()
+                                page.wait_for_timeout(260)
+                            page.mouse.move(vp_w - 40, vp_h - 40)
+                            page.wait_for_timeout(200)
+
+                        # Verify Layout Density changes computed padding & row height independently of pinned Text Size ('m')
+                        page.locator("[data-testid='top-right-settings-gear']").click()
+                        page.wait_for_timeout(200)
+                        page.locator("[data-text-size-option='m']").click()
+                        page.wait_for_timeout(120)
+                        page.locator("button:has-text('Batch Scan Processor')").first.click()
+                        page.wait_for_timeout(250)
+
+                        def _measure_batch_density_metrics() -> dict[str, Any]:
+                            return page.evaluate(
+                                """() => {
+                                    const rootFs = getComputedStyle(document.documentElement).fontSize;
+                                    const td = document.querySelector('[data-testid="uncommitted-batches-section"] tbody td');
+                                    const tr = document.querySelector('[data-testid="uncommitted-batches-section"] tbody tr');
+                                    const mainEl = document.querySelector('.tabulas-main');
+                                    return {
+                                        rootFs,
+                                        tdPadTop: td ? parseFloat(getComputedStyle(td).paddingTop) : 0,
+                                        trHeight: tr ? tr.getBoundingClientRect().height : 0,
+                                        mainPadTop: mainEl ? parseFloat(getComputedStyle(mainEl).paddingTop) : 0,
+                                    };
+                                }"""
+                            )
+
+                        page.locator("[data-header-density-option='compact']").click()
+                        page.wait_for_timeout(180)
+                        m_compact = _measure_batch_density_metrics()
+
+                        page.locator("[data-header-density-option='comfortable']").click()
+                        page.wait_for_timeout(180)
+                        m_comf = _measure_batch_density_metrics()
+
+                        assert m_compact["rootFs"] == "15px" and m_comf["rootFs"] == "15px", (
+                            f"Pinned Text Size 'm' drifted across density switch: {m_compact} vs {m_comf}"
+                        )
+                        assert m_comf["tdPadTop"] > m_compact["tdPadTop"], (
+                            f"Expected comfortable td paddingTop > compact: {m_comf} vs {m_compact}"
+                        )
+                        assert m_comf["trHeight"] > m_compact["trHeight"], (
+                            f"Expected comfortable row height > compact: {m_comf} vs {m_compact}"
+                        )
+                        assert m_comf["mainPadTop"] > m_compact["mainPadTop"], (
+                            f"Expected comfortable main paddingTop > compact: {m_comf} vs {m_compact}"
+                        )
+
+                        # Also verify Settings ui-density-selector switches cleanly while text size stays pinned
+                        page.locator("[data-testid='top-right-settings-gear']").click()
+                        page.wait_for_timeout(180)
+                        page.locator("[data-testid='ui-density-selector'] [data-density-option='compact']").click()
+                        page.wait_for_timeout(120)
+                        assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "compact"
+                        assert page.evaluate("() => getComputedStyle(document.documentElement).fontSize") == "15px"
+                        page.locator("[data-testid='ui-density-selector'] [data-density-option='comfortable']").click()
+                        page.wait_for_timeout(120)
+                        assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
+                        assert page.evaluate("() => getComputedStyle(document.documentElement).fontSize") == "15px"
+
+                        # Restore compact + auto text size
+                        page.locator("[data-header-density-option='compact']").click()
+                        page.wait_for_timeout(120)
                         page.set_viewport_size({"width": 1440, "height": 900})
                     if nav_label == "🧪 Dev":
                         assert "Loaded Caches Summary" in nav_root_text

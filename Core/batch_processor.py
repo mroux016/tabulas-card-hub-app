@@ -2207,6 +2207,7 @@ def _process_batch_v2_locked(
     _worker_batch_memory: Optional[dict[str, Any]] = None,
     _skip_pre_ocr_multifeed_check: bool = False,
     _on_slice_item_result_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    _on_card_stage_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     _slice_result_out: Optional[dict[str, Any]] = None,
     _queue_db_path: Optional[Path] = None,
 ) -> tuple[Path, pd.DataFrame]:
@@ -2957,6 +2958,31 @@ def _process_batch_v2_locked(
                         f"{already_done_cnt + idx - 1:,}/{max(original_total_units, already_done_cnt + total_units):,} card(s)."
                     )
                 break
+
+            card_pos = already_done_cnt + idx
+            card_tot = max(original_total_units, already_done_cnt + total_units)
+            _pre_sku_disp = str((cur_slice_meta or {}).get("preassigned_sku") or f"#{card_pos}").strip()
+            _start_line = f"[Card {card_pos}/{card_tot}] SKU {_pre_sku_disp} -> identifying ({unit.source_key})"
+            if log_cb:
+                log_cb(f"  🔎 {_start_line}")
+            else:
+                print(_start_line, flush=True)
+            if _on_card_stage_cb is not None:
+                try:
+                    _on_card_stage_cb(
+                        {
+                            "event": "card_started",
+                            "batch_name": batch_name,
+                            "card_index": card_pos,
+                            "total_cards": card_tot,
+                            "scan_index": int((cur_slice_meta or {}).get("scan_index", idx - 1) or 0),
+                            "sku": _pre_sku_disp,
+                            "stage": "identifying",
+                            "source_key": unit.source_key,
+                        }
+                    )
+                except Exception:
+                    pass
 
             t_card_start = time.perf_counter()
             created_at_iso = datetime.now().isoformat(timespec="seconds")
@@ -4766,7 +4792,12 @@ def _process_batch_v2_locked(
                     }
                 )
 
+            _done_line = (
+                f"[Card {card_pos}/{card_tot}] SKU {sku_str} -> "
+                f"{set_name} #{cnum_str} {player_name} [{chosen_sub}] ({id_res.get('tier_tag') or 'Done'}, {t_total_s:.2f}s)"
+            )
             if log_cb:
+                log_cb(f"  ✅ {_done_line}")
                 pt_log = item_meta_entry["phase_timings"]
                 if t_total_s > 15.0:
                     log_cb(
@@ -4787,6 +4818,8 @@ def _process_batch_v2_locked(
                         f"prep_idx={pt_log['prep_idx_s']:.2f}s id={pt_log['id_total_s']:.2f}s "
                         f"post_meta={pt_log['post_meta_s']:.2f}s prev={pt_log['preview_save_s']:.2f}s flush={pt_log['manifest_flush_s']:.2f}s"
                     )
+            else:
+                print(_done_line, flush=True)
 
             if progress_callback is not None:
                 progress_callback(
@@ -4912,6 +4945,7 @@ def process_scan_micro_slice(
     queue_db_path: Optional[Path] = None,
     skip_pre_ocr_multifeed_check: bool = True,
     on_item_result_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    on_card_stage_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     progress_callback: Optional[Callable[[int, int, dict], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
     should_stop_cb: Optional[Callable[[], bool]] = None,
@@ -5030,6 +5064,7 @@ def process_scan_micro_slice(
         _worker_batch_memory=worker_batch_memory,
         _skip_pre_ocr_multifeed_check=skip_pre_ocr_multifeed_check,
         _on_slice_item_result_cb=_capture_item_result,
+        _on_card_stage_cb=on_card_stage_cb,
         _slice_result_out=slice_out_box,
         _queue_db_path=queue_db_path,
     )

@@ -20,7 +20,7 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
-from Core.config import atomic_write_bytes, atomic_write_text
+from Core.config import atomic_write_bytes, atomic_write_text, resolve_sandbox_read_path, resolve_sandbox_write_path
 
 
 @dataclass
@@ -403,9 +403,10 @@ class LocalScannerPrototypeBank:
 
     def save(self) -> tuple[Path, Path]:
         """Persist prototype vectors (`prototypes_vectors.npz`) and metadata (`prototypes_meta.json`)."""
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
-        vectors_path = self.storage_dir / "prototypes_vectors.npz"
-        meta_path = self.storage_dir / "prototypes_meta.json"
+        write_dir = resolve_sandbox_write_path(self.storage_dir)
+        write_dir.mkdir(parents=True, exist_ok=True)
+        vectors_path = write_dir / "prototypes_vectors.npz"
+        meta_path = write_dir / "prototypes_meta.json"
 
         if self._embeddings:
             emb_mat = np.stack(self._embeddings, axis=0).astype(np.float32)
@@ -431,8 +432,8 @@ class LocalScannerPrototypeBank:
 
     def load(self) -> bool:
         """Load prototype vectors and metadata from `self.storage_dir`."""
-        vectors_path = self.storage_dir / "prototypes_vectors.npz"
-        meta_path = self.storage_dir / "prototypes_meta.json"
+        vectors_path = resolve_sandbox_read_path(self.storage_dir / "prototypes_vectors.npz")
+        meta_path = resolve_sandbox_read_path(self.storage_dir / "prototypes_meta.json")
         if not vectors_path.exists() or not meta_path.exists():
             return False
 

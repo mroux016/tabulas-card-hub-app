@@ -4888,6 +4888,45 @@ def run_background_job_from_file(payload_path: Path):
                         total_cards=tot_q,
                         extra_fields={"batch_name": bn_cur},
                     )
+                elif ev_type == "card_started":
+                    bn_cur = str(ev.get("batch_name") or slice_ctx_state["batch_name"] or "")
+                    sku_s = str(ev.get("sku") or "")
+                    stage_s = str(ev.get("stage") or "identifying")
+                    q_sum = get_active_queue_summary(db_path=eff_db_p)
+                    tot_q = max(1, int(q_sum.get("total_cards") or 1))
+                    comp_q = int(q_sum.get("completed_cards") or 0)
+                    b_prog = next(
+                        (
+                            bp_it
+                            for bp_it in (q_sum.get("per_batch_progress") or [])
+                            if bp_it.get("batch_name") == bn_cur
+                        ),
+                        None,
+                    )
+                    b_done = int(b_prog["completed_cards"]) if b_prog else int(slice_ctx_state["slice_done"])
+                    b_tot = max(1, int(b_prog["total_cards"])) if b_prog else max(1, int(slice_ctx_state["slice_total"]))
+                    b_cur = min(b_tot, b_done + 1)
+                    stage_line = f"[Card {b_cur}/{b_tot}] SKU {sku_s} -> {stage_s}"
+                    write_job_state(
+                        "RUNNING",
+                        job_type,
+                        title,
+                        current=comp_q,
+                        total=tot_q,
+                        current_item=stage_line,
+                        start_epoch=start_ep,
+                        pid=my_pid,
+                        lane=target_lane,
+                        sub_current=b_done,
+                        sub_total=b_tot,
+                        sub_label=bn_cur,
+                        sub_start_epoch=slice_ctx_state["slice_start_ep"],
+                        active_set_name=bn_cur,
+                        completed_cards=comp_q,
+                        total_cards=tot_q,
+                        percent_override=min(99.5, (float(comp_q) / float(tot_q)) * 100.0),
+                        extra_fields={"batch_name": bn_cur, "current_sku": sku_s, "card_stage": stage_s},
+                    )
                 elif ev_type == "card_completed":
                     bn_cur = str(ev.get("batch_name") or slice_ctx_state["batch_name"] or "")
                     slice_ctx_state["slice_done"] = int(slice_ctx_state["slice_done"]) + 1

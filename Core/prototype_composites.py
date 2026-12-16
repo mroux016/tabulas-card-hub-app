@@ -53,6 +53,9 @@ from Core.config import (
     interprocess_file_lock,
     norm,
     parse_unified_card_filename,
+    prepare_sandbox_cow_write_path,
+    resolve_sandbox_read_path,
+    resolve_sandbox_write_path,
 )
 from Core.scope_filters import subset_matches_truncated_prefix
 
@@ -1052,9 +1055,16 @@ def compute_card_relative_residual(
     return (delta / max(0.06, d_norm)).astype(np.float32)
 
 
-def get_prototypes_dir(base_dir: Optional[Path | str] = None) -> Path:
-    root = Path(base_dir) if base_dir is not None else get_live_base_dir()
-    return root / "Cache" / "System" / "Prototypes"
+def get_prototypes_dir(base_dir: Optional[Path | str] = None, *, for_write: bool = False) -> Path:
+    if base_dir is not None:
+        return Path(base_dir) / "Cache" / "System" / "Prototypes"
+    prod_dir = get_live_base_dir() / "Cache" / "System" / "Prototypes"
+    sb_dir = resolve_sandbox_write_path(prod_dir)
+    if for_write:
+        return sb_dir
+    if sb_dir != prod_dir and (sb_dir / "prototypes_active.json").is_file():
+        return sb_dir
+    return prod_dir
 
 
 def _resolve_reference_library_dir(set_library_dir: Optional[Path | str] = None) -> Path:
@@ -2022,7 +2032,7 @@ def rebuild_prototype_composites(
     sets in `<1s` with zero JPEG re-decodes.
     """
     t0 = time.perf_counter()
-    cache_dir = get_prototypes_dir(base_dir)
+    cache_dir = get_prototypes_dir(base_dir, for_write=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     ref_root = _resolve_reference_library_dir(set_library_dir)
 
@@ -2325,15 +2335,19 @@ def get_scanner_parallel_memory_path(
     memory_path: Optional[Path | str] = None,
     *,
     base_dir: Optional[Path | str] = None,
+    for_write: bool = False,
 ) -> Path:
-    """Returns `<get_live_base_dir()>/Cache/System/scanner_parallel_memory.npz` (honoring `TABULAS_TEST_VAULT_DIR`)."""
+    """Returns `<get_live_base_dir()>/Cache/System/scanner_parallel_memory.npz` (honoring `TABULAS_TEST_VAULT_DIR` & sandbox)."""
     if memory_path is not None:
         return Path(memory_path)
     live_base = Path(base_dir) if base_dir is not None else get_live_base_dir()
     test_vault_env = os.environ.get("TABULAS_TEST_VAULT_DIR", "").strip()
     if test_vault_env and not _cfg._is_temp_override_path(live_base):
         return Path(test_vault_env) / "scanner_parallel_memory.npz"
-    return live_base / "Cache" / "System" / "scanner_parallel_memory.npz"
+    raw_p = live_base / "Cache" / "System" / "scanner_parallel_memory.npz"
+    if base_dir is None:
+        return prepare_sandbox_cow_write_path(raw_p, copy_if_missing=True) if for_write else resolve_sandbox_read_path(raw_p)
+    return raw_p
 
 
 def load_scanner_parallel_memory(
@@ -2471,7 +2485,7 @@ def record_scanner_parallel_memory(
     new_fvec = _l2_norm(np.asarray(dual["finish_vec"], dtype=np.float32))
     new_raw_fvec = np.asarray(dual["_raw_finish_vec"], dtype=np.float32)
 
-    target_p = get_scanner_parallel_memory_path(memory_path)
+    target_p = get_scanner_parallel_memory_path(memory_path, for_write=True)
     target_p.parent.mkdir(parents=True, exist_ok=True)
     lock_p = target_p.with_suffix(".npz.lock")
     key_tup = (s_key, fam_key, sub_key)

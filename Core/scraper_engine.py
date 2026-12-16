@@ -5397,7 +5397,7 @@ def load_dead_backs_cache() -> dict[str, float]:
 def save_dead_backs_cache(cache_dict: dict[str, float]):
     ensure_directories()
     try:
-        atomic_write_text(DEAD_BACKS_CACHE_FILE, json.dumps(cache_dict, indent=2), encoding="utf-8")
+        atomic_write_text(_c.resolve_sandbox_write_path(DEAD_BACKS_CACHE_FILE), json.dumps(cache_dict, indent=2), encoding="utf-8")
     except Exception:
         pass
 
@@ -5420,7 +5420,7 @@ def load_dead_fronts_cache() -> dict[str, float]:
 def save_dead_fronts_cache(cache_dict: dict[str, float]):
     ensure_directories()
     try:
-        atomic_write_text(DEAD_FRONTS_CACHE_FILE, json.dumps(cache_dict, indent=2), encoding="utf-8")
+        atomic_write_text(_c.resolve_sandbox_write_path(DEAD_FRONTS_CACHE_FILE), json.dumps(cache_dict, indent=2), encoding="utf-8")
     except Exception:
         pass
 

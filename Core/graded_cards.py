@@ -918,7 +918,8 @@ def _resolve_graded_settings_path() -> Path:
     if cfg_data is not None and init_data is not None and Path(cfg_data) != init_data:
         return Path(cfg_data) / "graded_cards_settings.json"
     if hasattr(_cfg, "get_live_base_dir"):
-        return _cfg.get_live_base_dir() / "Data" / "graded_cards_settings.json"
+        p_gc = _cfg.get_live_base_dir() / "Data" / "graded_cards_settings.json"
+        return _cfg.resolve_sandbox_write_path(p_gc) if hasattr(_cfg, "resolve_sandbox_write_path") else p_gc
     base = cfg_data or getattr(_cfg, "LOGS_DIR", None)
     return Path(base) / "graded_cards_settings.json"
 

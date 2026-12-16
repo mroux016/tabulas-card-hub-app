@@ -3,6 +3,23 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.14",
+      "date": "2026-12-15",
+      "title": "Wave 3 Hotfix: Sandbox Write Redirection & COW Audit, Zero-Choke CMP Vetoes + Per-Card Live Progress, Clean Prod Handoff Env, Live Density Scaling & Nav Stacking Fix",
+      "summary": "Hotfix release for v0.29.0-beta.14 resolving 4 live-test regressions: adds unified sandbox read/write/copy-on-write helpers in Core/config.py and wires them across cmp_indexer, catalog_mmap, vision_grader, neural_vision, centering_calibration, prototype_composites, rate_learner, valuation_engine/store, global_scan_queue, and Core data/cache writers while keeping assert_sandbox_write_allowed() strictly enforced; eliminates the 172s scan_ingest worker choke by replacing synchronous catalog rebuilds in evaluate_cmp_subset_vetoes() with non-blocking read-only attachment, capping uncached disk-back OCR probes, and deduplicating Stage-1 veto calls, while emitting [Card X/N] SKU ... progress to stdout and /api/jobs/live; strips APP_MODE/TABULAS_DEV_SANDBOX/TABULAS_CODE_ENV/TABULAS_APP_DIR and resets persisted sandbox mode during Prod handoffs; makes data-ui-density scale padding, row heights, cards, and controls independently of Text Size; and fixes the left nav rail overflow/z-index stacking context so floating and pinned nav never clip or slide under main content.",
+      "sections": {
+        "Bug Fixes": [
+          "Sandbox Write Redirection & Copy-on-Write Audit (Core/config.py, Core/cmp_indexer.py, Core/catalog_mmap.py, Core/vision_grader.py, Core/neural_vision.py, Core/centering_calibration.py, Core/prototype_composites.py, Core/rate_learner.py, Core/valuation_engine.py, Core/valuation_store.py, Core/global_scan_queue.py, Core/scraper_engine.py, Core/color_calibration.py): Added resolve_sandbox_read_path(), resolve_sandbox_write_path(), and prepare_sandbox_cow_write_path() so Dev/Sandbox reads from Sandbox_Data with read-only Prod fallback and writes strictly inside Sandbox_Data without hitting assert_sandbox_write_allowed().",
+          "Eliminated 172s Worker Choke & Added Per-Card Progress (Core/catalog_mmap.py, Core/vision_grader.py, Core/batch_processor.py, Core/global_scan_queue.py, cli.py): Added try_open_existing_shared_catalog_readonly() and bounded disk-back CMP probing (<=6 uncached probes) so evaluate_cmp_subset_vetoes() never triggers synchronous SQLite rebuilds; deduplicated Stage-1 veto calls in detect_parallel_variant() and verify_and_correct_parallel_match(); and added [Card X/N] SKU ... stdout/log lines plus card_started/card_completed updates to /api/jobs/live.",
+          "Dev-Sandbox -> Prod Handoff Env Leakage (launch_tabulas_hub.py): Added build_environment_handoff_env() to strip APP_MODE, TABULAS_CODE_ENV, TABULAS_DEV_SANDBOX, and TABULAS_APP_DIR before setting target env vars, and reset persisted app_mode.json to prod when handing off to Production.",
+          "UI Layout Density Scaling & Nav Bar Stacking Fix (launch_tabulas_hub.py, App.jsx): Added high-specificity html[data-ui-density] rules for table cells, rows, cards, inputs, buttons, headers, and nav items independent of --tabulas-font-size; synced collapsible batch toolbar state on density switches; and fixed .tabulas-nav-rail overflow:visible + z-index hierarchy (z-[45]/z-50 over .tabulas-center-col z-10) so docked nav shifts content and floating nav stays above sticky headers."
+        ],
+        "Tests": [
+          "Beta.14 Hotfix Regression Suite & Extended Playwright UI Smoke (tests/test_wave3_beta14_hotfix.py, tests/test_ui_boot_smoke.py): Added isolated tests for Sandbox CMP copy-on-write, Prod handoff env stripping, zero-rebuild CMP vetoes + per-card progress, live density metrics with pinned Text Size, and nav elementFromPoint stacking checks at 1920x1080 and 1280x720."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.13",
       "date": "2026-12-15",
       "title": "Wave 3 (Phases A & B): True Dev/Sandbox Overlay & Switcher, Scraper/Dashboard/Neural Index Hardening, Responsive Text Size & Density Scaling, Compact Batch/Inventory Views & Targeted Refreshes",

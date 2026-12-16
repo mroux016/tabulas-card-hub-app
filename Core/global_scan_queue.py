@@ -286,7 +286,7 @@ def resolve_queue_db_path(db_path: Optional[Path | str] = None) -> Path:
         init_sys = Path(init_base) / "Cache" / "System"
         if p_sys != init_sys:
             return p_sys / "global_scan_queue.sqlite3"
-    return Path(live_base) / "Cache" / "System" / "global_scan_queue.sqlite3"
+    return _cfg.resolve_sandbox_write_path(Path(live_base) / "Cache" / "System" / "global_scan_queue.sqlite3")
 
 
 def _resolve_live_batches_dir() -> Path:
@@ -6065,6 +6065,24 @@ def run_queue_consumer_worker(
                     except Exception:
                         pass
 
+            def _on_real_card_stage(ev: dict[str, Any]) -> None:
+                if progress_cb is not None:
+                    try:
+                        progress_cb(
+                            {
+                                "event": str(ev.get("event") or "card_started"),
+                                "worker_id": worker_id,
+                                "batch_name": b_name,
+                                "card_index": int(ev.get("card_index") or 0),
+                                "total_cards": int(ev.get("total_cards") or len(slice_items)),
+                                "scan_index": int(ev.get("scan_index") or 0),
+                                "sku": str(ev.get("sku") or ""),
+                                "stage": str(ev.get("stage") or "identifying"),
+                            }
+                        )
+                    except Exception:
+                        pass
+
             def _slice_pause_bool() -> bool:
                 return _combined_pause_cb()
 
@@ -6108,6 +6126,7 @@ def run_queue_consumer_worker(
                 queue_db_path=eff_db_path,
                 skip_pre_ocr_multifeed_check=True,
                 on_item_result_cb=_on_real_item_result,
+                on_card_stage_cb=_on_real_card_stage,
                 log_cb=log_fn,
                 should_stop_cb=_slice_should_stop_or_preempt,
                 pause_check_cb=_slice_pause_bool,

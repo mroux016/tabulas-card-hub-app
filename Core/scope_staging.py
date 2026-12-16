@@ -105,7 +105,7 @@ def get_assignments_path() -> Path:
     """
     if Path(_cfg.DATA_DIR) != _CFG_ORIG_DATA_DIR:
         return Path(_cfg.DATA_DIR) / "batch_scope_assignments.json"
-    return get_live_base_dir() / "Data" / "batch_scope_assignments.json"
+    return _cfg.resolve_sandbox_write_path(get_live_base_dir() / "Data" / "batch_scope_assignments.json")
 
 
 def _get_live_batches_dir() -> Path:

@@ -34,7 +34,7 @@ def _resolve_live_rate_learner_state_file() -> Path:
     cfg_sys = getattr(_cfg, "CACHE_SYSTEM_DIR", None)
     if cfg_sys is not None and init_logs is not None and Path(cfg_sys) != init_logs:
         return Path(cfg_sys) / "adaptive_rate_learner.json"
-    return _cfg.get_live_base_dir() / "Cache" / "System" / "adaptive_rate_learner.json"
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Cache" / "System" / "adaptive_rate_learner.json")
 
 DEFAULT_ENDPOINT_PROFILES: dict[str, dict] = {
     "tcdb_domain": {

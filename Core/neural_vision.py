@@ -45,6 +45,9 @@ from Core.config import (
     interprocess_file_lock,
     norm,
     parse_unified_card_filename,
+    prepare_sandbox_cow_write_path,
+    resolve_sandbox_read_path,
+    resolve_sandbox_write_path,
     sanitize_filename_part,
 )
 
@@ -1138,7 +1141,7 @@ def _neural_cache_gen_path() -> Path:
 
 
 def _read_neural_cache_gen_token() -> str:
-    gen_p = _neural_cache_gen_path()
+    gen_p = resolve_sandbox_read_path(_neural_cache_gen_path())
     try:
         if not gen_p.exists():
             return ""
@@ -1152,7 +1155,7 @@ def _read_neural_cache_gen_token() -> str:
 
 
 def _write_neural_cache_gen_sidecar(reason: str = "", changed_sets: Optional[list[str]] = None) -> str:
-    gen_p = _neural_cache_gen_path()
+    gen_p = resolve_sandbox_write_path(_neural_cache_gen_path())
     gen_tok = str(time.time_ns())
     payload = {
         "generation": gen_tok,
@@ -1173,13 +1176,14 @@ def load_neural_embeddings_cache(force_reload: bool = False) -> dict:
     global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN
     with _INDEX_LOCK:
         gen_tok = _read_neural_cache_gen_token()
-        if not NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+        cache_read_p = resolve_sandbox_read_path(NEURAL_EMBEDDINGS_CACHE_FILE)
+        if not cache_read_p.exists():
             _MEM_EMBED_CACHE = {"schema": NEURAL_CACHE_SCHEMA_V25, "model": DINOV2_MODEL_FILENAME, "embeddings": {}}
             _MEM_EMBED_MTIME = -1.0
             _MEM_CACHE_GEN_TOKEN = gen_tok
             return _MEM_EMBED_CACHE
         try:
-            mt = NEURAL_EMBEDDINGS_CACHE_FILE.stat().st_mtime
+            mt = cache_read_p.stat().st_mtime
             if (
                 not force_reload
                 and _MEM_EMBED_CACHE is not None
@@ -1187,7 +1191,7 @@ def load_neural_embeddings_cache(force_reload: bool = False) -> dict:
                 and _MEM_CACHE_GEN_TOKEN == gen_tok
             ):
                 return _MEM_EMBED_CACHE
-            with open(NEURAL_EMBEDDINGS_CACHE_FILE, "rb") as f:
+            with open(cache_read_p, "rb") as f:
                 data = pickle.load(f)
             if isinstance(data, dict) and isinstance(data.get("embeddings"), dict):
                 _MEM_EMBED_CACHE = data
@@ -1213,13 +1217,18 @@ def save_neural_embeddings_cache(
     global _MEM_EMBED_CACHE, _MEM_EMBED_MTIME, _MEM_CACHE_GEN_TOKEN, _MEM_EMBED_DIRTY_COUNT, _MEM_EMBED_LAST_FLUSH_TS
     with _INDEX_LOCK:
         try:
+            cache_write_p = (
+                prepare_sandbox_cow_write_path(NEURAL_EMBEDDINGS_CACHE_FILE, copy_if_missing=True)
+                if allow_disk_merge
+                else resolve_sandbox_write_path(NEURAL_EMBEDDINGS_CACHE_FILE)
+            )
             merged_from_disk = False
-            with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
-                if allow_disk_merge and NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+            with interprocess_file_lock(cache_write_p.with_suffix(".pkl.lock")):
+                if allow_disk_merge and cache_write_p.exists():
                     try:
-                        disk_mt = NEURAL_EMBEDDINGS_CACHE_FILE.stat().st_mtime
+                        disk_mt = cache_write_p.stat().st_mtime
                         if disk_mt > _MEM_EMBED_MTIME:
-                            with open(NEURAL_EMBEDDINGS_CACHE_FILE, "rb") as f_disk:
+                            with open(cache_write_p, "rb") as f_disk:
                                 disk_data = pickle.load(f_disk)
                             if isinstance(disk_data, dict) and isinstance(disk_data.get("embeddings"), dict):
                                 merged_embs = dict(disk_data["embeddings"])
@@ -1236,9 +1245,9 @@ def save_neural_embeddings_cache(
                     with open(tmp_p, "wb") as f:
                         pickle.dump(cache_obj, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-                atomic_write_bytes(NEURAL_EMBEDDINGS_CACHE_FILE, _dump_embs)
+                atomic_write_bytes(cache_write_p, _dump_embs)
                 _MEM_EMBED_CACHE = cache_obj
-                _MEM_EMBED_MTIME = NEURAL_EMBEDDINGS_CACHE_FILE.stat().st_mtime
+                _MEM_EMBED_MTIME = cache_write_p.stat().st_mtime
                 _MEM_CACHE_GEN_TOKEN = _read_neural_cache_gen_token()
                 _MEM_EMBED_DIRTY_COUNT = 0
                 _MEM_EMBED_LAST_FLUSH_TS = time.monotonic()
@@ -1285,15 +1294,16 @@ def invalidate_neural_caches(
         _SPORT_CENTROID_CACHE = None
 
         try:
-            with interprocess_file_lock(NEURAL_EMBEDDINGS_CACHE_FILE.with_suffix(".pkl.lock")):
+            cache_write_p = resolve_sandbox_write_path(NEURAL_EMBEDDINGS_CACHE_FILE)
+            with interprocess_file_lock(cache_write_p.with_suffix(".pkl.lock")):
                 if purge_disk_cache:
-                    if NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+                    if cache_write_p.exists():
                         try:
-                            NEURAL_EMBEDDINGS_CACHE_FILE.unlink()
+                            cache_write_p.unlink()
                             purged_disk_file = True
                         except Exception:
                             pass
-                elif clean_sets and NEURAL_EMBEDDINGS_CACHE_FILE.exists():
+                elif clean_sets and cache_write_p.exists():
                     target_set_keys = {canonical_set_key(s) for s in clean_sets if canonical_set_key(s)}
                     target_folder_tokens = {
                         sanitize_filename_part(s).lower()
@@ -1302,7 +1312,7 @@ def invalidate_neural_caches(
                     } | {s.lower() for s in clean_sets}
 
                     try:
-                        with open(NEURAL_EMBEDDINGS_CACHE_FILE, "rb") as f_disk:
+                        with open(cache_write_p, "rb") as f_disk:
                             disk_data = pickle.load(f_disk)
                     except Exception:
                         disk_data = None
@@ -1344,7 +1354,7 @@ def invalidate_neural_caches(
                                 with open(tmp_p, "wb") as f_out:
                                     pickle.dump(disk_data, f_out, protocol=pickle.HIGHEST_PROTOCOL)
 
-                            atomic_write_bytes(NEURAL_EMBEDDINGS_CACHE_FILE, _dump_pruned)
+                            atomic_write_bytes(cache_write_p, _dump_pruned)
         except Exception:
             pass
 

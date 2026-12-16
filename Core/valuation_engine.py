@@ -315,12 +315,12 @@ def get_valuation_db_path(db_path: Optional[Path | str] = None) -> Path:
     test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
     if test_vault_env and not _cfg._is_temp_override_path(live_base):
         return Path(test_vault_env) / "valuation_cache.sqlite3"
-    return live_base / "Cache" / "System" / "valuation_cache.sqlite3"
+    return _cfg.resolve_sandbox_write_path(live_base / "Cache" / "System" / "valuation_cache.sqlite3")
 
 
 @contextmanager
 def _connect_sqlite(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Connection]:
-    target = get_valuation_db_path(db_path)
+    target = _cfg.assert_sandbox_write_allowed(get_valuation_db_path(db_path))
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=10.0)
     conn.row_factory = sqlite3.Row

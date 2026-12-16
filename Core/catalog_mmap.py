@@ -32,6 +32,7 @@ import Core.config as _cfg
 from Core.cmp_indexer import extract_cmp_code_from_text, extract_cmp_codes_from_text
 from Core.config import (
     CMP_SUBSET_HINTS,
+    assert_sandbox_write_allowed,
     atomic_write_text,
     canonical_set_key,
     canonical_subset_key,
@@ -40,7 +41,11 @@ from Core.config import (
     format_print_run,
     get_live_base_dir,
     interprocess_file_lock,
+    is_sandbox_write_redirect_active,
     norm,
+    prepare_sandbox_cow_write_path,
+    resolve_sandbox_read_path,
+    resolve_sandbox_write_path,
     strip_accents,
 )
 from Core.scope_filters import decompose_checklist_subset_and_parallel
@@ -261,12 +266,19 @@ def extract_cmp_code_5_to_9(text_or_lines: Any) -> str:
     return ""
 
 
-def _resolve_tcdb_back_cmp_cache_path(base_dir: Optional[Path | str] = None) -> Path:
+def _resolve_tcdb_back_cmp_cache_path(
+    base_dir: Optional[Path | str] = None,
+    *,
+    for_write: bool = False,
+) -> Path:
     root = Path(base_dir) if base_dir is not None else get_live_base_dir()
     test_vault_env = os.environ.get("TABULAS_TEST_VAULT_DIR", "").strip()
     if test_vault_env and not _cfg._is_temp_override_path(root):
         return Path(test_vault_env) / "tcdb_back_cmp_cache.json"
-    return root / "Cache" / "Checklists" / "tcdb_back_cmp_cache.json"
+    raw_p = root / "Cache" / "Checklists" / "tcdb_back_cmp_cache.json"
+    if base_dir is None:
+        return prepare_sandbox_cow_write_path(raw_p, copy_if_missing=True) if for_write else resolve_sandbox_read_path(raw_p)
+    return raw_p
 
 
 def extract_cmp_from_back_image_2p5x(
@@ -387,11 +399,12 @@ def extract_cmp_from_back_image_2p5x(
             _TCDB_BACK_CMP_MEM_CACHE[cache_key] = found_cmp
         if disk_cache_p is not None and path_key_str:
             try:
-                disk_cache_p.parent.mkdir(parents=True, exist_ok=True)
+                write_cache_p = _resolve_tcdb_back_cmp_cache_path(base_dir=base_dir, for_write=True)
+                write_cache_p.parent.mkdir(parents=True, exist_ok=True)
                 cur_map: dict[str, Any] = {}
-                if disk_cache_p.is_file():
+                if write_cache_p.is_file():
                     try:
-                        loaded_m = json.loads(disk_cache_p.read_text(encoding="utf-8-sig"))
+                        loaded_m = json.loads(write_cache_p.read_text(encoding="utf-8-sig"))
                         if isinstance(loaded_m, dict):
                             cur_map = loaded_m
                     except Exception:
@@ -400,7 +413,7 @@ def extract_cmp_from_back_image_2p5x(
                     "mtime_ns": cache_key[1],
                     "cmp_code": found_cmp,
                 }
-                atomic_write_text(disk_cache_p, json.dumps(cur_map, indent=2))
+                atomic_write_text(write_cache_p, json.dumps(cur_map, indent=2))
             except Exception:
                 pass
     return found_cmp
@@ -867,9 +880,10 @@ def is_identity_excluded(
 
 
 def get_catalog_dir(base_dir: Optional[Path | str] = None) -> Path:
-    """Returns `<base_dir or get_live_base_dir()>/Cache/System/Catalog`."""
-    root = Path(base_dir) if base_dir is not None else get_live_base_dir()
-    return root / "Cache" / "System" / "Catalog"
+    """Returns `<base_dir or get_live_base_dir()>/Cache/System/Catalog` (sandbox-aware)."""
+    if base_dir is not None:
+        return Path(base_dir) / "Cache" / "System" / "Catalog"
+    return resolve_sandbox_write_path(get_live_base_dir() / "Cache" / "System" / "Catalog")
 
 
 def _resolve_checklist_csv_path(
@@ -915,8 +929,9 @@ def _resolve_inventory_csv_path(
 
 
 def _resolve_cmp_index_path(base_dir: Optional[Path | str] = None) -> Path:
-    root = Path(base_dir) if base_dir is not None else get_live_base_dir()
-    return root / "Cache" / "Checklists" / "cmp_code_index.json"
+    if base_dir is not None:
+        return Path(base_dir) / "Cache" / "Checklists" / "cmp_code_index.json"
+    return resolve_sandbox_read_path(get_live_base_dir() / "Cache" / "Checklists" / "cmp_code_index.json")
 
 
 def _stat_sig(p: Path) -> dict[str, Any]:
@@ -1358,6 +1373,8 @@ class CatalogReader:
         disk_back_paths: Optional[Mapping[str, Any]] = None,
         ocr_fn: Optional[Callable[[Any], list[str]]] = None,
         base_dir: Optional[Path | str] = None,
+        candidate_subsets: Optional[Sequence[str]] = None,
+        max_disk_ocr_probes: int = 6,
     ) -> dict[str, set[str]]:
         """
         Returns canonical subset key -> set of known `CMP\\d{5,9}` codes for `set_name`,
@@ -1392,49 +1409,17 @@ class CatalogReader:
         except Exception:
             pass
 
-        cmp_idx_p = _resolve_cmp_index_path(base_dir=base_dir)
-        if cmp_idx_p.is_file():
-            try:
-                raw_j = json.loads(cmp_idx_p.read_text(encoding="utf-8-sig"))
-                entries = (
-                    raw_j.get("entries")
-                    if isinstance(raw_j, dict) and isinstance(raw_j.get("entries"), dict)
-                    else raw_j
-                )
-                if isinstance(entries, dict):
-                    for k_c, v_c in entries.items():
-                        if not isinstance(v_c, dict):
-                            continue
-                        if canonical_set_key(str(v_c.get("set") or "")) != sk:
-                            continue
-                        subs_v = v_c.get("subsets")
-                        if isinstance(subs_v, (list, tuple)):
-                            for sv in subs_v:
-                                _register(str(sv), str(v_c.get("design_family_root") or ""), str(k_c))
-                        else:
-                            _register(
-                                str(v_c.get("subset") or "Base"),
-                                str(v_c.get("design_family_root") or ""),
-                                str(k_c),
-                            )
-            except Exception:
-                pass
-
-        if isinstance(disk_back_paths, Mapping):
-            for sub_name, paths_val in disk_back_paths.items():
-                p_list = (
-                    [paths_val]
-                    if isinstance(paths_val, (str, Path))
-                    else list(paths_val or [])
-                )
-                for bp in p_list[:2]:
-                    if not bp:
-                        continue
-                    c_hit = extract_cmp_from_back_image_2p5x(bp, ocr_fn=ocr_fn, base_dir=base_dir)
-                    if c_hit:
-                        _register(str(sub_name), "", c_hit)
-                        break
-
+        _merge_cmp_index_file_into_map(sk, set_name, _register, base_dir=base_dir)
+        _probe_disk_back_cmps_bounded(
+            set_name,
+            out,
+            _register,
+            disk_back_paths=disk_back_paths,
+            ocr_fn=ocr_fn,
+            base_dir=base_dir,
+            candidate_subsets=candidate_subsets,
+            max_disk_ocr_probes=max_disk_ocr_probes,
+        )
         return out
 
     def lookup_by_card_and_player(
@@ -2336,8 +2321,10 @@ def ensure_shared_catalog(
 
         next_gen = _max_existing_generation(catalog_dir, active_meta) + 1
         gen_filename = f"catalog_gen_{next_gen:04d}.sqlite3"
-        final_db_path = catalog_dir / gen_filename
-        tmp_db_path = catalog_dir / f"catalog_gen_{next_gen:04d}.tmp.{os.getpid()}.{threading.get_ident()}.sqlite3"
+        final_db_path = assert_sandbox_write_allowed(catalog_dir / gen_filename)
+        tmp_db_path = assert_sandbox_write_allowed(
+            catalog_dir / f"catalog_gen_{next_gen:04d}.tmp.{os.getpid()}.{threading.get_ident()}.sqlite3"
+        )
 
         conn_w: Optional[sqlite3.Connection] = None
         try:
@@ -2398,6 +2385,204 @@ def ensure_shared_catalog(
         return reader
 
 
+def _merge_cmp_index_file_into_map(
+    set_key: str,
+    set_name: str,
+    register_fn: Callable[[str, str, str], None],
+    *,
+    base_dir: Optional[Path | str] = None,
+) -> None:
+    cmp_idx_p = _resolve_cmp_index_path(base_dir=base_dir)
+    if not cmp_idx_p.is_file():
+        return
+    try:
+        raw_j = json.loads(cmp_idx_p.read_text(encoding="utf-8-sig"))
+        entries = (
+            raw_j.get("entries")
+            if isinstance(raw_j, dict) and isinstance(raw_j.get("entries"), dict)
+            else raw_j
+        )
+        if isinstance(entries, dict):
+            for k_c, v_c in entries.items():
+                if not isinstance(v_c, dict):
+                    continue
+                if canonical_set_key(str(v_c.get("set") or "")) != set_key:
+                    continue
+                subs_v = v_c.get("subsets")
+                if isinstance(subs_v, (list, tuple)):
+                    for sv in subs_v:
+                        register_fn(str(sv), str(v_c.get("design_family_root") or ""), str(k_c))
+                else:
+                    register_fn(
+                        str(v_c.get("subset") or "Base"),
+                        str(v_c.get("design_family_root") or ""),
+                        str(k_c),
+                    )
+    except Exception:
+        pass
+
+
+def _probe_disk_back_cmps_bounded(
+    set_name: str,
+    out_map: dict[str, set[str]],
+    register_fn: Callable[[str, str, str], None],
+    *,
+    disk_back_paths: Optional[Mapping[str, Any]] = None,
+    ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+    base_dir: Optional[Path | str] = None,
+    candidate_subsets: Optional[Sequence[str]] = None,
+    max_disk_ocr_probes: int = 6,
+) -> None:
+    if not isinstance(disk_back_paths, Mapping) or not disk_back_paths:
+        return
+    cand_canons = (
+        {canonical_subset_key(str(s), set_name) for s in candidate_subsets if str(s or "").strip()}
+        if candidate_subsets
+        else None
+    )
+
+    def _priority_key(item: tuple[str, Any]) -> tuple[int, str]:
+        s_name = str(item[0])
+        sk_sub = canonical_subset_key(s_name, set_name)
+        if sk_sub == "BASE":
+            return (0, s_name)
+        if _VARIATION_OR_INSERT_CMP_EXCLUSIVE_RE.search(s_name):
+            return (1, s_name)
+        return (2, s_name)
+
+    ordered_items = sorted(disk_back_paths.items(), key=_priority_key)
+    uncached_probes = 0
+    probe_cap = max(0, int(max_disk_ocr_probes))
+
+    for sub_name, paths_val in ordered_items:
+        sk_sub = canonical_subset_key(str(sub_name or "Base"), set_name)
+        if cand_canons is not None and sk_sub not in cand_canons:
+            continue
+        if out_map.get(sk_sub):
+            continue
+        p_list = [paths_val] if isinstance(paths_val, (str, Path)) else list(paths_val or [])
+        for bp in p_list[:2]:
+            if not bp:
+                continue
+            bp_obj = Path(bp)
+            if not bp_obj.is_file():
+                continue
+            was_mem_cached = False
+            try:
+                ck = (os.path.normcase(str(bp_obj.resolve())), int(bp_obj.stat().st_mtime_ns))
+                with _TCDB_BACK_CMP_LOCK:
+                    was_mem_cached = ck in _TCDB_BACK_CMP_MEM_CACHE
+            except Exception:
+                was_mem_cached = False
+            if not was_mem_cached and probe_cap > 0 and uncached_probes >= probe_cap:
+                return
+            c_hit = extract_cmp_from_back_image_2p5x(bp_obj, ocr_fn=ocr_fn, base_dir=base_dir)
+            if not was_mem_cached:
+                uncached_probes += 1
+            if c_hit:
+                register_fn(str(sub_name), "", c_hit)
+                break
+
+
+def _load_subset_cmp_map_without_db(
+    set_name: str,
+    *,
+    disk_back_paths: Optional[Mapping[str, Any]] = None,
+    ocr_fn: Optional[Callable[[Any], list[str]]] = None,
+    base_dir: Optional[Path | str] = None,
+    candidate_subsets: Optional[Sequence[str]] = None,
+    max_disk_ocr_probes: int = 6,
+) -> dict[str, set[str]]:
+    sk = canonical_set_key(set_name)
+    if not sk:
+        return {}
+    out: dict[str, set[str]] = {}
+
+    def _register(sub_raw: str, fam_raw: str, code_raw: str) -> None:
+        c_norm = extract_cmp_code_5_to_9(code_raw)
+        if not c_norm:
+            return
+        sub_k = canonical_subset_key(sub_raw or "Base", set_name)
+        out.setdefault(sub_k, set()).add(c_norm)
+        fam_eff = fam_raw or resolve_design_family_root(sub_raw or "Base")[0]
+        fam_k = canonical_design_family_key(fam_eff)
+        if fam_k:
+            out.setdefault(f"FAM:{fam_k}", set()).add(c_norm)
+
+    _merge_cmp_index_file_into_map(sk, set_name, _register, base_dir=base_dir)
+    _probe_disk_back_cmps_bounded(
+        set_name,
+        out,
+        _register,
+        disk_back_paths=disk_back_paths,
+        ocr_fn=ocr_fn,
+        base_dir=base_dir,
+        candidate_subsets=candidate_subsets,
+        max_disk_ocr_probes=max_disk_ocr_probes,
+    )
+    return out
+
+
+def try_open_existing_shared_catalog_readonly(base_dir: Optional[Path | str] = None) -> Optional[CatalogReader]:
+    """
+    Fast (<2ms), non-blocking read-only attachment to an existing `CatalogReader` if one is
+    already built on disk (sandbox first, falling back read-only to Prod in sandbox mode).
+    NEVER triggers a synchronous full SQLite rebuild.
+    """
+    cand_dirs: list[Path] = []
+    if base_dir is not None:
+        cand_dirs.append(get_catalog_dir(base_dir))
+    else:
+        cand_dirs.append(get_catalog_dir(None))
+        if is_sandbox_write_redirect_active():
+            prod_cat_dir = get_live_base_dir() / "Cache" / "System" / "Catalog"
+            if prod_cat_dir not in cand_dirs:
+                cand_dirs.append(prod_cat_dir)
+
+    checklist_p = _resolve_checklist_csv_path(base_dir=base_dir)
+    chk_sig = _stat_sig(checklist_p)
+
+    for cat_dir in cand_dirs:
+        try:
+            dir_key = os.path.normcase(str(cat_dir.resolve()))
+        except Exception:
+            dir_key = os.path.normcase(str(cat_dir))
+        with _READER_REGISTRY_LOCK:
+            cached_reader = _SHARED_READER_BY_DIR.get(dir_key)
+            if (
+                cached_reader is not None
+                and not cached_reader.is_closed
+                and cached_reader.db_path.exists()
+            ):
+                fp_chk = (cached_reader.source_fingerprint or {}).get("checklist") or {}
+                if fp_chk.get("mtime_ns") == chk_sig.get("mtime_ns") and fp_chk.get("size") == chk_sig.get("size"):
+                    return cached_reader
+
+        active_meta = _read_active_pointer(cat_dir)
+        if not active_meta:
+            continue
+        fp_meta = active_meta.get("source_fingerprint") or {}
+        fp_chk = fp_meta.get("checklist") or {}
+        if fp_chk.get("mtime_ns") != chk_sig.get("mtime_ns") or fp_chk.get("size") != chk_sig.get("size"):
+            continue
+        gen_file = cat_dir / str(active_meta.get("db_filename") or "")
+        if not (gen_file.exists() and gen_file.is_file()):
+            continue
+        try:
+            reader = CatalogReader(
+                db_path=gen_file,
+                generation=int(active_meta.get("generation") or 1),
+                source_fingerprint=fp_meta,
+                catalog_dir=cat_dir,
+            )
+            with _READER_REGISTRY_LOCK:
+                _SHARED_READER_BY_DIR[dir_key] = reader
+            return reader
+        except Exception:
+            continue
+    return None
+
+
 def get_shared_catalog(base_dir: Optional[Path | str] = None) -> CatalogReader:
     """
     Returns a process-shared read-only `CatalogReader` for `base_dir` (or `get_live_base_dir()`),
@@ -2452,25 +2637,35 @@ def evaluate_cmp_subset_vetoes(
         }
 
     eff_map: dict[str, set[str]] = {}
-    if catalog_reader is not None:
+    rdr_use = catalog_reader
+    if rdr_use is None:
         try:
-            for k, v in catalog_reader.get_subset_cmp_map(
+            rdr_use = try_open_existing_shared_catalog_readonly(base_dir=base_dir)
+        except Exception:
+            rdr_use = None
+
+    if rdr_use is not None:
+        try:
+            for k, v in rdr_use.get_subset_cmp_map(
                 set_name,
                 disk_back_paths=disk_back_paths,
                 ocr_fn=ocr_fn,
                 base_dir=base_dir,
+                candidate_subsets=cands,
+                max_disk_ocr_probes=6,
             ).items():
                 eff_map.setdefault(k, set()).update(v)
         except Exception:
             pass
-    elif disk_back_paths or base_dir is not None:
+    else:
         try:
-            rdr = get_shared_catalog(base_dir=base_dir)
-            for k, v in rdr.get_subset_cmp_map(
+            for k, v in _load_subset_cmp_map_without_db(
                 set_name,
                 disk_back_paths=disk_back_paths,
                 ocr_fn=ocr_fn,
                 base_dir=base_dir,
+                candidate_subsets=cands,
+                max_disk_ocr_probes=6,
             ).items():
                 eff_map.setdefault(k, set()).update(v)
         except Exception:
