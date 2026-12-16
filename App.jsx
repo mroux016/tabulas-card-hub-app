@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.14";
+const APP_VERSION = "0.29.0-beta.15";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -27304,22 +27304,31 @@ function App() {
   const [lanePendingAction, setLanePendingAction] = useState({});
   const [checkpointActionBusy, setCheckpointActionBusy] = useState({});
   const [localActiveTasks, setLocalActiveTasks] = useState([]);
-  const [sandboxStatus, setSandboxStatus] = useState({
-    app_mode: 'prod',
-    data_mode: 'prod',
-    code_env: 'prod',
-    dev_sandbox_overlay: false,
-    app_dir: '',
-    prod_app_dir: '',
-    dev_sandbox_app_dir: '',
-    can_switch_dev: false,
-    can_switch_prod: false,
-    sandbox_active: false,
-    desired_app_mode: 'prod',
-    sandbox_root: '',
-    seeded: false,
-    prod_job_running: false,
-    restart_required: false,
+  const [sandboxStatus, setSandboxStatus] = useState(() => {
+    const fallback = {
+      app_mode: 'prod',
+      data_mode: 'prod',
+      code_env: 'prod',
+      dev_sandbox_overlay: false,
+      app_dir: '',
+      prod_app_dir: '',
+      dev_sandbox_app_dir: '',
+      can_switch_dev: false,
+      can_switch_prod: false,
+      sandbox_active: false,
+      desired_app_mode: 'prod',
+      sandbox_root: '',
+      seeded: false,
+      prod_job_running: false,
+      restart_required: false,
+    };
+    try {
+      const boot = typeof window !== 'undefined' ? window.__TABULAS_BOOT_SANDBOX_STATUS__ : null;
+      if (boot && typeof boot === 'object') {
+        return { ...fallback, ...boot };
+      }
+    } catch (_e) {}
+    return fallback;
   });
   const [sandboxToggleBusy, setSandboxToggleBusy] = useState(false);
   const [sandboxConfirmPending, setSandboxConfirmPending] = useState(null);

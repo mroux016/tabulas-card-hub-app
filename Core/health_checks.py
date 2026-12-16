@@ -1000,7 +1000,7 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
     try:
         import Core.config as _cfg
 
-        sys_dir = Path(_cfg.get_live_base_dir()) / "Cache" / "System"
+        sys_dir = _cfg.resolve_sandbox_read_path(Path(_cfg.get_live_base_dir()) / "Cache" / "System")
         if sys_dir.is_dir():
             for mp in sorted(sys_dir.glob("commit_phase2_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
                 try:
@@ -1111,6 +1111,9 @@ def sandbox_status(cli_mod: Any = None) -> dict[str, Any]:
     app_dir = Path(getattr(c, "APP_DIR", "."))
     prod_app_dir = Path(getattr(c, "PROD_APP_DIR", app_dir))
     dev_sb_app_dir = Path(getattr(c, "DEV_SANDBOX_APP_DIR", app_dir))
+    inv_file = str(c.get_live_inventory_file()) if hasattr(c, "get_live_inventory_file") else str(getattr(c, "INVENTORY_FILE", ""))
+    in_scans = str(c.get_live_input_path()) if hasattr(c, "get_live_input_path") else str(getattr(c, "INPUT_PATH", ""))
+    batches_d = str(c.get_live_batches_dir()) if hasattr(c, "get_live_batches_dir") else str(getattr(c, "BATCHES_DIR", ""))
     return {
         "ok": True,
         "app_mode": "sandbox" if active else "prod",
@@ -1125,6 +1128,9 @@ def sandbox_status(cli_mod: Any = None) -> dict[str, Any]:
         "can_switch_prod": bool((prod_app_dir / "launch_tabulas_hub.py").is_file()),
         "sandbox_active": active,
         "sandbox_root": str(sb_root),
+        "incoming_scans_dir": in_scans,
+        "batches_dir": batches_d,
+        "inventory_file": inv_file,
         "seeded": bool(c.is_sandbox_seeded(sb_root)),
         "prod_job_running": (not active) and any_prod_job_running(cli_mod),
         "restart_required": (desired == "sandbox") != active,

@@ -60,6 +60,7 @@ from Core.config import (
     sanitize_filename_part,
     strip_accents,
 )
+import Core.config as _cfg
 from Core.graded_cards import (
     GRADED_INVENTORY_COLUMNS,
     format_graded_badge,
@@ -439,7 +440,16 @@ def load_master_checklist(
         is_master_file = (checklist_path.name == CHECKLIST_PATH.name)
 
     mtime = checklist_path.stat().st_mtime
-    cache_sig = (str(checklist_path), mtime)
+    ov_p = None
+    ov_mtime_ns = 0
+    if is_master_file and getattr(_cfg, "is_dev_sandbox_overlay", lambda: False)():
+        ov_p = _cfg.get_sandbox_checklist_overlay_path()
+        if ov_p.is_file():
+            try:
+                ov_mtime_ns = int(ov_p.stat().st_mtime_ns)
+            except OSError:
+                ov_mtime_ns = 0
+    cache_sig = (str(checklist_path), mtime, ov_mtime_ns)
     if not force_reload and _CACHED_CHECKLIST_TUPLE is not None and _CACHED_CHECKLIST_MTIME == cache_sig:
         return _CACHED_CHECKLIST_TUPLE
 
@@ -447,11 +457,12 @@ def load_master_checklist(
         if not force_reload and _CACHED_CHECKLIST_TUPLE is not None and _CACHED_CHECKLIST_MTIME == cache_sig:
             return _CACHED_CHECKLIST_TUPLE
 
-        if is_master_file and not force_reload and CHECKLIST_CACHE_FILE.exists():
+        chk_cache_read = _cfg.resolve_sandbox_read_path(CHECKLIST_CACHE_FILE)
+        if is_master_file and not force_reload and chk_cache_read.exists():
             try:
-                with open(CHECKLIST_CACHE_FILE, "rb") as f:
+                with open(chk_cache_read, "rb") as f:
                     cached = pickle.load(f)
-                if isinstance(cached, dict) and cached.get("mtime") == mtime and "data" in cached:
+                if isinstance(cached, dict) and cached.get("mtime") == (mtime, ov_mtime_ns) and "data" in cached:
                     cached_data = cached["data"]
                     cached_root = cached_data[0] if isinstance(cached_data, tuple) and len(cached_data) >= 1 else None
                     if (
@@ -467,6 +478,16 @@ def load_master_checklist(
                 pass
 
         df = pd.read_csv(checklist_path, dtype=str, keep_default_na=False)
+        if ov_p is not None and ov_p.is_file() and ov_p.stat().st_size > 0:
+            try:
+                ov_df = pd.read_csv(ov_p, dtype=str, keep_default_na=False)
+                if not ov_df.empty and "Set" in ov_df.columns:
+                    ov_sets = {normalize_set_name(s) for s in ov_df["Set"].dropna().tolist() if str(s).strip()}
+                    if ov_sets and "Set" in df.columns:
+                        df = df[~df["Set"].map(normalize_set_name).isin(ov_sets)]
+                    df = pd.concat([df, ov_df], ignore_index=True)
+            except Exception:
+                pass
         for col in ("Set", "Subset", "Card Number", "Player", "Team", "Print Run", "Attributes"):
             if col not in df.columns:
                 df[col] = ""
@@ -576,10 +597,12 @@ def load_master_checklist(
 
         if is_master_file:
             try:
+                chk_cache_write = _cfg.resolve_sandbox_write_path(CHECKLIST_CACHE_FILE)
+
                 def _dump_chk_cache(tmp_p: Path):
                     with open(tmp_p, "wb") as f:
-                        pickle.dump({"mtime": mtime, "data": result_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
-                atomic_write_bytes(CHECKLIST_CACHE_FILE, _dump_chk_cache)
+                        pickle.dump({"mtime": (mtime, ov_mtime_ns), "data": result_tuple}, f, protocol=pickle.HIGHEST_PROTOCOL)
+                atomic_write_bytes(chk_cache_write, _dump_chk_cache)
             except Exception:
                 pass
 
@@ -1623,21 +1646,36 @@ def resolve_template_reference_paths(
         "cid_tag": "",
     }
     set_name = normalize_set_name(set_name)
-    if not set_name or not REFERENCE_TEMPLATES_DIR.exists():
+    if not set_name:
         return empty_res
 
-    s_dir = REFERENCE_TEMPLATES_DIR / sanitize_filename_part(set_name)
-    if not s_dir.exists() or not s_dir.is_dir():
-        target_s_key = canonical_set_key(set_name)
-        s_dir = next(
-            (
-                d for d in REFERENCE_TEMPLATES_DIR.iterdir()
-                if d.is_dir()
-                and d.name.lower() not in ("logs", "reports", ".verified_backups")
-                and canonical_set_key(d.name.replace("_", " ")) == target_s_key
-            ),
-            None,
-        )
+    ref_dirs = (
+        _cfg.get_reference_templates_read_dirs()
+        if hasattr(_cfg, "get_reference_templates_read_dirs") and Path(REFERENCE_TEMPLATES_DIR) == Path(getattr(_cfg, "REFERENCE_TEMPLATES_DIR", REFERENCE_TEMPLATES_DIR))
+        else [REFERENCE_TEMPLATES_DIR]
+    )
+    s_dir = None
+    matched_ref_root = REFERENCE_TEMPLATES_DIR
+    target_s_key = canonical_set_key(set_name)
+    sanitized_sn = sanitize_filename_part(set_name)
+    for r_root in ref_dirs:
+        if not r_root.exists():
+            continue
+        cand = r_root / sanitized_sn
+        if not cand.exists() or not cand.is_dir():
+            cand = next(
+                (
+                    d for d in r_root.iterdir()
+                    if d.is_dir()
+                    and d.name.lower() not in ("logs", "reports", ".verified_backups")
+                    and canonical_set_key(d.name.replace("_", " ")) == target_s_key
+                ),
+                None,
+            )
+        if cand is not None and cand.exists():
+            s_dir = cand
+            matched_ref_root = r_root
+            break
     if s_dir is None or not s_dir.exists():
         return empty_res
 
@@ -1692,8 +1730,8 @@ def resolve_template_reference_paths(
     )
     chosen_cid = exact_cid or exemplar_cid
 
-    front_rel = chosen_f.relative_to(REFERENCE_TEMPLATES_DIR).as_posix() if chosen_f else ""
-    back_rel = chosen_b.relative_to(REFERENCE_TEMPLATES_DIR).as_posix() if chosen_b else ""
+    front_rel = chosen_f.relative_to(matched_ref_root).as_posix() if chosen_f else ""
+    back_rel = chosen_b.relative_to(matched_ref_root).as_posix() if chosen_b else ""
 
     return {
         "front_rel": front_rel,
@@ -3268,11 +3306,16 @@ def _record_committed_cards_to_prototype_bank(
 
         if storage_dir is not None:
             target_storage_dir = Path(storage_dir)
-        elif os.environ.get("CARDS_BASE_DIR"):
-            target_storage_dir = Path(os.environ["CARDS_BASE_DIR"]) / "Cache" / "Scanner_Prototypes"
         else:
-            from Core.config import CACHE_DIR
-            target_storage_dir = Path(CACHE_DIR) / "Scanner_Prototypes"
+            from Core.config import CACHE_DIR, resolve_sandbox_write_path, prepare_sandbox_cow_write_path
+
+            cand_dir = Path(CACHE_DIR) / "Scanner_Prototypes"
+            if os.environ.get("CARDS_BASE_DIR") and cand_dir == Path(_cfg._INITIAL_BASE_DIR) / "Cache" / "Scanner_Prototypes":
+                cand_dir = Path(os.environ["CARDS_BASE_DIR"]) / "Cache" / "Scanner_Prototypes"
+            target_storage_dir = resolve_sandbox_write_path(cand_dir)
+            if target_storage_dir != cand_dir:
+                for fn in ("prototypes_vectors.npz", "prototypes_meta.json"):
+                    prepare_sandbox_cow_write_path(cand_dir / fn, copy_if_missing=True)
 
         extractor = PatchEmbeddingExtractor(auto_discover_model=True)
         bank = LocalScannerPrototypeBank(storage_dir=target_storage_dir)

@@ -95,9 +95,11 @@ def _resolve_runtime_paths() -> dict[str, Any]:
         if processed_archive_dir == _cfg._INITIAL_ARCHIVE_DIR / "Committed_Batches":
             processed_archive_dir = cfg_archive / "Committed_Batches"
 
-    cache_dir = Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
+    cache_dir = _cfg.resolve_sandbox_write_path(
+        Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
+    )
     if cfg_base != _cfg._INITIAL_BASE_DIR and cache_dir == _cfg._INITIAL_BASE_DIR / "Cache":
-        cache_dir = cfg_base / "Cache"
+        cache_dir = _cfg.resolve_sandbox_write_path(cfg_base / "Cache")
     cache_system_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", cache_dir / "System"))
     if (
         cache_dir != _cfg._INITIAL_BASE_DIR / "Cache"

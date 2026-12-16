@@ -2612,30 +2612,34 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
 
     _sys_log("🛠️ Running Tabulas System Maintenance...", 0, 3)
 
+    _sb_active = bool(getattr(_cfg, "is_sandbox_write_redirect_active", lambda: False)())
+    _sb_root = _cfg._resolve_sandbox_data_dir() if (_sb_active and hasattr(_cfg, "_resolve_sandbox_data_dir")) else None
+
     # Self-heal any accidentally double-nested folders inside Reference_Library\ (from v0.24.0-beta.1..3)
     rescued_nested_imgs = 0
-    for nested_name, real_target in (
-        ("Reference_Library", REFERENCE_TEMPLATES_DIR),
-        ("_My_Collection", REVIEWED_CARDS_DIR),
-        ("Unprocessed_Cards", UNPROCESSED_CARDS_DIR),
-    ):
-        nested_dir = REFERENCE_TEMPLATES_DIR / nested_name
-        if nested_dir.exists() and nested_dir.is_dir():
-            try:
-                if nested_dir.resolve() != real_target.resolve():
-                    for f_item in list(nested_dir.rglob("*")):
-                        if f_item.is_file():
-                            rel_p = f_item.relative_to(nested_dir)
-                            dst_p = real_target / rel_p
-                            dst_p.parent.mkdir(parents=True, exist_ok=True)
-                            if not dst_p.exists():
-                                shutil.move(str(f_item), str(dst_p))
-                                rescued_nested_imgs += 1
-                            else:
-                                f_item.unlink()
-                    shutil.rmtree(nested_dir, ignore_errors=True)
-            except Exception as heal_e:
-                append_job_log(f"[!] Nested library cleanup note ({nested_name}): {heal_e}", lane=sys_slot, run_log_file=log_file)
+    if not _sb_active:
+        for nested_name, real_target in (
+            ("Reference_Library", REFERENCE_TEMPLATES_DIR),
+            ("_My_Collection", REVIEWED_CARDS_DIR),
+            ("Unprocessed_Cards", UNPROCESSED_CARDS_DIR),
+        ):
+            nested_dir = REFERENCE_TEMPLATES_DIR / nested_name
+            if nested_dir.exists() and nested_dir.is_dir():
+                try:
+                    if nested_dir.resolve() != real_target.resolve():
+                        for f_item in list(nested_dir.rglob("*")):
+                            if f_item.is_file():
+                                rel_p = f_item.relative_to(nested_dir)
+                                dst_p = real_target / rel_p
+                                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                                if not dst_p.exists():
+                                    shutil.move(str(f_item), str(dst_p))
+                                    rescued_nested_imgs += 1
+                                else:
+                                    f_item.unlink()
+                        shutil.rmtree(nested_dir, ignore_errors=True)
+                except Exception as heal_e:
+                    append_job_log(f"[!] Nested library cleanup note ({nested_name}): {heal_e}", lane=sys_slot, run_log_file=log_file)
     if rescued_nested_imgs > 0:
         append_job_log(
             f"🩹 Rescued {rescued_nested_imgs:,} image(s) from nested Reference_Library\\ into {REFERENCE_TEMPLATES_DIR} and removed stray folders.",
@@ -2655,6 +2659,12 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
     for leg_r in list(getattr(_cfg, "LEGACY_DAILY_LOGS_ROOTS", []) or []) + [Path(DAILY_LOGS_ROOT) / "Logs"]:
         if Path(leg_r) not in prune_roots:
             prune_roots.append(Path(leg_r))
+    if _sb_active and _sb_root is not None:
+        _sb_res = Path(os.path.abspath(str(_sb_root))).resolve()
+        prune_roots = [
+            pr for pr in prune_roots
+            if Path(os.path.abspath(str(pr))).resolve() == _sb_res or Path(os.path.abspath(str(pr))).resolve().is_relative_to(_sb_res)
+        ]
     for prune_root in prune_roots:
         if not prune_root.exists():
             continue
@@ -2701,9 +2711,16 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
     archived_pkgs, archived_snaps = 0, 0
     try:
         import updater
-        upd_arc = updater.archive_old_updates(keep_recent=keep_recent_updates)
-        archived_pkgs = int(upd_arc.get("archived_packages", 0))
-        archived_snaps = int(upd_arc.get("archived_snapshots", 0))
+        _upd_dir = Path(getattr(updater, "UPDATES_DIR", ""))
+        _upd_is_temp = bool(getattr(_cfg, "_is_temp_override_path", lambda _p: False)(_upd_dir))
+        _upd_in_sb = bool(
+            _sb_root is not None
+            and Path(os.path.abspath(str(_upd_dir))).resolve().is_relative_to(Path(os.path.abspath(str(_sb_root))).resolve())
+        )
+        if not _sb_active or _upd_is_temp or _upd_in_sb:
+            upd_arc = updater.archive_old_updates(keep_recent=keep_recent_updates)
+            archived_pkgs = int(upd_arc.get("archived_packages", 0))
+            archived_snaps = int(upd_arc.get("archived_snapshots", 0))
     except Exception as e:
         append_job_log(f"[!] Update archiving skipped: {e}", lane=sys_slot, run_log_file=log_file)
     _sys_log(f"Update retention (keep {keep_recent_updates}): archived {archived_pkgs} package(s) & {archived_snaps} snapshot(s) -> {ARCHIVE_DIR / 'Updates'}", 2, 3)
@@ -2745,33 +2762,34 @@ def run_startup_maintenance(keep_logs_days: int = 30, keep_recent_updates: int =
         "cleanup_and_init.py",
         "File_List.py",
     )
-    for search_root in (BASE_DIR, APP_DIR, APP_DIR / "Tools"):
-        if not search_root.exists():
-            continue
-        for fname in obsolete_names:
-            cand_f = search_root / fname
-            if cand_f.exists() and cand_f.is_file():
-                try:
-                    retired_dst_dir.mkdir(parents=True, exist_ok=True)
-                    dst_f = retired_dst_dir / fname
-                    moved_ok = False
-                    if callable(_fast_move):
-                        res_mv = _fast_move(cand_f, dst_f, merge_if_exists=True)
-                        moved_ok = bool(res_mv[0]) if isinstance(res_mv, tuple) else bool(res_mv)
-                    if not moved_ok:
-                        if dst_f.exists():
-                            dst_f.unlink()
-                        shutil.move(str(cand_f), str(dst_f))
-                    retired_scripts_cnt += 1
-                except Exception:
-                    pass
-    tools_dir_cand = APP_DIR / "Tools"
-    if tools_dir_cand.exists() and tools_dir_cand.is_dir():
-        try:
-            if not any(tools_dir_cand.iterdir()):
-                tools_dir_cand.rmdir()
-        except Exception:
-            pass
+    if not _sb_active:
+        for search_root in (BASE_DIR, APP_DIR, APP_DIR / "Tools"):
+            if not search_root.exists():
+                continue
+            for fname in obsolete_names:
+                cand_f = search_root / fname
+                if cand_f.exists() and cand_f.is_file():
+                    try:
+                        retired_dst_dir.mkdir(parents=True, exist_ok=True)
+                        dst_f = retired_dst_dir / fname
+                        moved_ok = False
+                        if callable(_fast_move):
+                            res_mv = _fast_move(cand_f, dst_f, merge_if_exists=True)
+                            moved_ok = bool(res_mv[0]) if isinstance(res_mv, tuple) else bool(res_mv)
+                        if not moved_ok:
+                            if dst_f.exists():
+                                dst_f.unlink()
+                            shutil.move(str(cand_f), str(dst_f))
+                        retired_scripts_cnt += 1
+                    except Exception:
+                        pass
+        tools_dir_cand = APP_DIR / "Tools"
+        if tools_dir_cand.exists() and tools_dir_cand.is_dir():
+            try:
+                if not any(tools_dir_cand.iterdir()):
+                    tools_dir_cand.rmdir()
+            except Exception:
+                pass
     if retired_scripts_cnt > 0:
         append_job_log(
             f"🧹 Retired {retired_scripts_cnt} obsolete one-time script(s) -> {retired_dst_dir}",

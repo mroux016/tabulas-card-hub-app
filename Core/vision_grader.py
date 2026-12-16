@@ -9198,11 +9198,12 @@ def _get_lazy_scanner_prototype_bank(storage_dir: Optional[Path | str] = None) -
             target_dir = Path(storage_dir)
         elif SCANNER_PROTOTYPES_DIR is not None:
             target_dir = Path(SCANNER_PROTOTYPES_DIR)
-        elif os.environ.get("CARDS_BASE_DIR"):
-            target_dir = Path(os.environ["CARDS_BASE_DIR"]) / "Cache" / "Scanner_Prototypes"
         else:
-            from Core.config import CACHE_DIR
-            target_dir = Path(CACHE_DIR) / "Scanner_Prototypes"
+            from Core.config import CACHE_DIR, resolve_sandbox_read_path
+            cand_dir = Path(CACHE_DIR) / "Scanner_Prototypes"
+            if os.environ.get("CARDS_BASE_DIR") and cand_dir == Path(_cfg._INITIAL_BASE_DIR) / "Cache" / "Scanner_Prototypes":
+                cand_dir = Path(os.environ["CARDS_BASE_DIR"]) / "Cache" / "Scanner_Prototypes"
+            target_dir = resolve_sandbox_read_path(cand_dir)
 
         vec_p = target_dir / "prototypes_vectors.npz"
         meta_p = target_dir / "prototypes_meta.json"
@@ -18200,12 +18201,22 @@ def resolve_card_row_and_images(
         return {"success": False, "error": f"SKU {sku_s} not found in batch '{b_name}'."}
     r_idx = hits[0]
     row_d = df.loc[r_idx].to_dict()
-    f_name = str(row_d.get("Front_File") or "").strip()
-    b_name_file = str(row_d.get("Back_File") or "").strip()
-    c_name_file = str(row_d.get("Corners_File") or "").strip()
-    f_p = (batch_dir / f_name) if (f_name and (batch_dir / f_name).exists()) else None
-    b_p = (batch_dir / b_name_file) if (b_name_file and (batch_dir / b_name_file).exists()) else None
-    c_p = (batch_dir / c_name_file) if (c_name_file and (batch_dir / c_name_file).exists()) else None
+    def _resolve_batch_side(primary_keys: tuple[str, ...], side_suffix: str) -> Optional[Path]:
+        for k in primary_keys:
+            fn = str(row_d.get(k) or "").strip()
+            if fn:
+                cand = batch_dir / fn
+                if cand.exists() and cand.is_file():
+                    return cand
+        for pat in (f"{sku_s}_{side_suffix}.*", f"*_[{sku_s}]_{side_suffix}.*"):
+            for cand in sorted(batch_dir.glob(pat)):
+                if cand.is_file():
+                    return cand
+        return None
+
+    f_p = _resolve_batch_side(("Front_File", "Deferred_Front_File", "deferred_front_file"), "F")
+    b_p = _resolve_batch_side(("Back_File", "Deferred_Back_File", "deferred_back_file"), "B")
+    c_p = _resolve_batch_side(("Corners_File", "Deferred_Corners_File", "deferred_corners_file"), "Corners")
     return {
         "success": True,
         "target_type": "batch",

@@ -979,7 +979,10 @@ def persist_synced_release_dates(
                     changed_dir = True
                     counts["directory_updated"] += 1
             if changed_dir:
-                _cfg.atomic_write_text(dir_p, df_dir.to_csv(index=False), encoding="utf-8-sig")
+                if hasattr(_se, "_save_master_directory_df"):
+                    _se._save_master_directory_df(df_dir, dir_file=dir_p)
+                else:
+                    _cfg.atomic_write_text(_cfg.resolve_sandbox_write_path(dir_p), df_dir.to_csv(index=False), encoding="utf-8-sig")
                 # Invalidate scraper_engine's mtime cache so subsequent lookups see fresh dates
                 if hasattr(_se, "_DIR_RELEASE_DATE_CACHE"):
                     _se._DIR_RELEASE_DATE_CACHE["mtime"] = -1.0

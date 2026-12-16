@@ -184,7 +184,7 @@ def _store_cache_sig(path: Path) -> Optional[tuple[str, int, int]]:
 
 def load_pack_odds_store(store_path: Optional[Path | str] = None) -> dict[str, Any]:
     """Loads `Set_Pack_Odds.json` safely with mtime+size LRU caching."""
-    path = get_pack_odds_json_path(store_path)
+    path = _cfg.resolve_sandbox_read_path(get_pack_odds_json_path(store_path))
     sig = _store_cache_sig(path)
     if sig is None:
         return _empty_store()
@@ -223,7 +223,7 @@ def save_pack_odds_store(
     store_path: Optional[Path | str] = None,
 ) -> dict[str, Any]:
     """Atomically writes `Set_Pack_Odds.json` AND flat `Set_Pack_Odds.csv` summary."""
-    json_path = get_pack_odds_json_path(store_path)
+    json_path = _cfg.prepare_sandbox_cow_write_path(get_pack_odds_json_path(store_path), copy_if_missing=True)
     csv_path = get_pack_odds_csv_path(json_path)
     json_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = json_path.with_suffix(".json.lock")

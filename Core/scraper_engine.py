@@ -3795,7 +3795,39 @@ def _normalize_and_deduplicate_directory_df(df: pd.DataFrame) -> tuple[pd.DataFr
     return out_df, removed
 
 
+def _save_master_directory_df(df: pd.DataFrame, dir_file: Optional[Path] = None) -> Path:
+    """
+    Atomically persists `TCDB_Set_Directory.csv` respecting sandbox isolation and `--dev-sandbox` overlay.
+    Never mutates Prod `TCDB_Set_Directory.csv` when sandbox is active.
+    """
+    import Core.config as _c
+
+    default_dir_p = _resolve_live_master_directory_file()
+    target = Path(dir_file) if dir_file is not None else default_dir_p
+    if _c.is_dev_sandbox_overlay():
+        try:
+            is_default_prod = target.resolve() == default_dir_p.resolve() or target.resolve() == Path(MASTER_DIRECTORY_FILE).resolve()
+        except Exception:
+            is_default_prod = target.name == "TCDB_Set_Directory.csv"
+        if is_default_prod:
+            target = _c.get_sandbox_directory_overlay_path()
+        else:
+            target = _c.resolve_sandbox_write_path(target)
+    else:
+        target = _c.resolve_sandbox_write_path(target)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with interprocess_file_lock(target.with_suffix(".csv.lock")):
+        atomic_write_bytes(
+            target,
+            lambda tmp_p: df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+        )
+    return target
+
+
 def load_tcdb_master_directory() -> pd.DataFrame:
+    import Core.config as _c
+
     ensure_directories()
 
     def _seed_from_tracked() -> pd.DataFrame:
@@ -3836,23 +3868,36 @@ def load_tcdb_master_directory() -> pd.DataFrame:
         df_s, _ = _normalize_and_deduplicate_directory_df(pd.DataFrame(rows, columns=MASTER_DIRECTORY_COLUMNS))
         return df_s
 
-    if not MASTER_DIRECTORY_FILE.exists():
+    dir_p = _resolve_live_master_directory_file()
+    if not dir_p.exists():
         df = _seed_from_tracked()
-        df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+        _save_master_directory_df(df, dir_file=dir_p)
         return df
     try:
-        raw_df = pd.read_csv(MASTER_DIRECTORY_FILE, dtype=str, keep_default_na=False)
+        raw_df = pd.read_csv(dir_p, dtype=str, keep_default_na=False)
+        if _c.is_dev_sandbox_overlay():
+            ov_p = _c.get_sandbox_directory_overlay_path()
+            if ov_p.is_file() and ov_p.stat().st_size > 0:
+                try:
+                    ov_df = pd.read_csv(ov_p, dtype=str, keep_default_na=False)
+                    if not ov_df.empty:
+                        ov_sids = {str(s).strip() for s in ov_df.get("SID", pd.Series(dtype=str)) if str(s).strip()}
+                        if ov_sids and "SID" in raw_df.columns:
+                            raw_df = raw_df[~raw_df["SID"].astype(str).str.strip().isin(ov_sids)]
+                        raw_df = pd.concat([raw_df, ov_df], ignore_index=True)
+                except Exception:
+                    pass
         clean_df, removed_cnt = _normalize_and_deduplicate_directory_df(raw_df)
         if clean_df.empty:
             seeded_df = _seed_from_tracked()
             if not seeded_df.empty:
                 if len(raw_df) == 0:
-                    seeded_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+                    _save_master_directory_df(seeded_df, dir_file=dir_p)
                 return seeded_df[MASTER_DIRECTORY_COLUMNS]
             # Never destructively overwrite a non-empty directory CSV on disk with 0 rows!
             return clean_df[MASTER_DIRECTORY_COLUMNS]
-        if removed_cnt > 0:
-            clean_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+        if removed_cnt > 0 and not _c.is_dev_sandbox_overlay():
+            _save_master_directory_df(clean_df, dir_file=dir_p)
         return clean_df[MASTER_DIRECTORY_COLUMNS]
     except Exception:
         return pd.DataFrame(columns=MASTER_DIRECTORY_COLUMNS)
@@ -3978,7 +4023,7 @@ def deduplicate_tracked_sets_and_directory() -> dict:
             raw_dir = pd.read_csv(dir_file, dtype=str, keep_default_na=False)
             dir_before = len(raw_dir)
             clean_dir, dir_removed = _normalize_and_deduplicate_directory_df(raw_dir)
-            clean_dir.to_csv(dir_file, index=False, encoding="utf-8-sig")
+            _save_master_directory_df(clean_dir, dir_file=dir_file)
             dir_after = len(clean_dir)
         except Exception:
             pass
@@ -4139,11 +4184,7 @@ def persist_set_release_date(set_url: str, release_date_iso: str, is_unreleased:
                     df_dir.loc[mask, "Release_Date"] = rel_iso
                 df_dir.loc[mask, "Release_Status"] = rel_status
                 clean_df, _ = _normalize_and_deduplicate_directory_df(df_dir)
-                atomic_write_text(
-                    MASTER_DIRECTORY_FILE,
-                    clean_df.to_csv(index=False),
-                    encoding="utf-8-sig",
-                )
+                _save_master_directory_df(clean_df, dir_file=MASTER_DIRECTORY_FILE)
     except Exception:
         pass
 
@@ -4305,7 +4346,7 @@ def repair_tcdb_set_directory(fetch_missing_image_pct: bool = False, max_live_fe
     before_cnt = len(raw_df)
     log_msg(f"[1/2] Inspecting & normalizing {before_cnt:,} directory rows (Manufacturers, Categories, Uniform Names & Local Img %)...")
     clean_df, dup_rm = _normalize_and_deduplicate_directory_df(raw_df)
-    clean_df.to_csv(dir_file, index=False, encoding="utf-8-sig")
+    _save_master_directory_df(clean_df, dir_file=dir_file)
 
     live_updated = 0
     if fetch_missing_image_pct and not clean_df.empty:
@@ -4365,7 +4406,7 @@ def repair_tcdb_set_directory(fetch_missing_image_pct: bool = False, max_live_fe
                     clean_df, _ = _normalize_and_deduplicate_directory_df(
                         pd.DataFrame(list(existing_by_sid.values()), columns=MASTER_DIRECTORY_COLUMNS)
                     )
-                    clean_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+                    _save_master_directory_df(clean_df, dir_file=dir_file)
         finally:
             cleanup_orphaned_drivers()
 
@@ -4559,14 +4600,14 @@ def crawl_tcdb_master_set_directory(
                     chk_df, _ = _normalize_and_deduplicate_directory_df(
                         pd.DataFrame(list(existing_by_sid.values()), columns=MASTER_DIRECTORY_COLUMNS)
                     )
-                    chk_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
+                    _save_master_directory_df(chk_df, dir_file=MASTER_DIRECTORY_FILE)
     finally:
         cleanup_orphaned_drivers()
 
     raw_out_df = pd.DataFrame(list(existing_by_sid.values()), columns=MASTER_DIRECTORY_COLUMNS)
     out_df, dup_rm = _normalize_and_deduplicate_directory_df(raw_out_df)
-    out_df.to_csv(MASTER_DIRECTORY_FILE, index=False, encoding="utf-8-sig")
-    log_msg(f"✅ Saved {len(out_df):,} unique uniform-named sets to {MASTER_DIRECTORY_FILE} ({dup_rm} duplicate(s) removed)")
+    saved_dir_p = _save_master_directory_df(out_df, dir_file=MASTER_DIRECTORY_FILE)
+    log_msg(f"✅ Saved {len(out_df):,} unique uniform-named sets to {saved_dir_p} ({dup_rm} duplicate(s) removed)")
     return out_df
 
 
@@ -5354,10 +5395,15 @@ def _catalog_dir() -> Path:
 
 
 def load_catalog(set_folder_name: str) -> dict:
+    import Core.config as _c
+
     ensure_directories()
     fname = f"{sanitize_filename_part(set_folder_name)}_catalog.json"
+    cands = []
     for cand_dir in (_catalog_dir(), SET_LIBRARY_CACHE_DIR):
-        path = cand_dir / fname
+        cands.append(_c.resolve_sandbox_read_path(cand_dir / fname))
+        cands.append(cand_dir / fname)
+    for path in cands:
         if path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -5368,8 +5414,10 @@ def load_catalog(set_folder_name: str) -> dict:
 
 
 def save_catalog(set_folder_name: str, catalog: dict):
+    import Core.config as _c
+
     ensure_directories()
-    target_dir = _catalog_dir()
+    target_dir = _c.resolve_sandbox_write_path(_catalog_dir())
     target_dir.mkdir(parents=True, exist_ok=True)
     path = target_dir / f"{sanitize_filename_part(set_folder_name)}_catalog.json"
     try:
@@ -5381,11 +5429,14 @@ def save_catalog(set_folder_name: str, catalog: dict):
 
 def load_dead_backs_cache() -> dict[str, float]:
     """Loads `tcdb_dead_backs_cache.json` and auto-prunes entries older than `DEAD_BACKS_TTL_DAYS`."""
+    import Core.config as _c
+
     ensure_directories()
-    if not DEAD_BACKS_CACHE_FILE.exists():
+    read_p = _c.resolve_sandbox_read_path(DEAD_BACKS_CACHE_FILE)
+    if not read_p.exists():
         return {}
     try:
-        raw = json.loads(DEAD_BACKS_CACHE_FILE.read_text(encoding="utf-8-sig"))
+        raw = json.loads(read_p.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return {}
         cutoff = time.time() - (DEAD_BACKS_TTL_DAYS * 86400.0)
@@ -5404,11 +5455,14 @@ def save_dead_backs_cache(cache_dict: dict[str, float]):
 
 def load_dead_fronts_cache() -> dict[str, float]:
     """Loads `tcdb_dead_fronts_cache.json` and auto-prunes entries older than `DEAD_FRONTS_TTL_DAYS`."""
+    import Core.config as _c
+
     ensure_directories()
-    if not DEAD_FRONTS_CACHE_FILE.exists():
+    read_p = _c.resolve_sandbox_read_path(DEAD_FRONTS_CACHE_FILE)
+    if not read_p.exists():
         return {}
     try:
-        raw = json.loads(DEAD_FRONTS_CACHE_FILE.read_text(encoding="utf-8-sig"))
+        raw = json.loads(read_p.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             return {}
         cutoff = time.time() - (DEAD_FRONTS_TTL_DAYS * 86400.0)
@@ -5657,13 +5711,20 @@ def _load_local_set_csv_rows_by_subset(
     Reads `Set_Checklists/<Set>.csv` and groups rows by `canonical_subset_key(Subset)`.
     Returns `(rows_by_canon_key, display_name_by_canon_key, csv_path_used)`.
     """
+    import Core.config as _c
+
     rows_by_key: dict[str, list[dict]] = defaultdict(list)
     names_by_key: dict[str, str] = {}
-    candidates = [
-        SET_CHECKLISTS_DIR / f"{sanitize_filename_part(chk_title)}.csv",
-    ]
-    if folder_name:
-        candidates.append(SET_CHECKLISTS_DIR / f"{sanitize_filename_part(folder_name)}.csv")
+    search_dirs = (
+        _c.get_set_checklists_read_dirs()
+        if hasattr(_c, "get_set_checklists_read_dirs") and Path(SET_CHECKLISTS_DIR) == Path(getattr(_c, "SET_CHECKLISTS_DIR", SET_CHECKLISTS_DIR))
+        else [SET_CHECKLISTS_DIR]
+    )
+    candidates: list[Path] = []
+    for s_dir in search_dirs:
+        candidates.append(s_dir / f"{sanitize_filename_part(chk_title)}.csv")
+        if folder_name:
+            candidates.append(s_dir / f"{sanitize_filename_part(folder_name)}.csv")
     csv_p = next((p for p in candidates if p.exists()), None)
     if not csv_p:
         return dict(rows_by_key), names_by_key, None
@@ -5732,17 +5793,24 @@ def _try_bootstrap_subset_checkpoint(
     return entry
 
 
-def _index_existing_set_dir_by_cid(set_dir: Path) -> dict[tuple[str, str], Path]:
-    """Pre-indexes all existing `.jpg` files in `set_dir` by `(numeric_TCDB_CID, 'F'|'B')` for 0ms skips & local renames."""
+def _index_existing_set_dir_by_cid(set_dir: Path, extra_readonly_dirs: Optional[list[Path]] = None) -> dict[tuple[str, str], Path]:
+    """Pre-indexes all existing `.jpg` files in `set_dir` (and optional read-only Prod dirs) by `(numeric_TCDB_CID, 'F'|'B')`."""
     idx_map: dict[tuple[str, str], Path] = {}
-    if not set_dir.exists():
-        return idx_map
-    for p in set_dir.glob("*.jpg"):
-        parsed = parse_unified_card_filename(p.name)
-        if parsed and parsed.get("is_template") and parsed.get("cid"):
-            cid_n = normalize_numeric_tcdb_cid(parsed["cid"])
-            if cid_n and cid_n != "0":
-                idx_map[(cid_n, parsed["side"])] = p
+    dirs_to_scan: list[Path] = []
+    for ed in (extra_readonly_dirs or []):
+        if ed is not None and Path(ed) not in dirs_to_scan:
+            dirs_to_scan.append(Path(ed))
+    if set_dir not in dirs_to_scan:
+        dirs_to_scan.append(set_dir)
+    for d in dirs_to_scan:
+        if not d.exists():
+            continue
+        for p in d.glob("*.jpg"):
+            parsed = parse_unified_card_filename(p.name)
+            if parsed and parsed.get("is_template") and parsed.get("cid"):
+                cid_n = normalize_numeric_tcdb_cid(parsed["cid"])
+                if cid_n and cid_n != "0":
+                    idx_map[(cid_n, parsed["side"])] = p
     return idx_map
 
 
@@ -5756,12 +5824,16 @@ def _check_or_rename_existing_cid_file(
     Returns `'Skip(Exists)'` if `expected_path` exists, `'Skip(Renamed)'` if an earlier-named
     file for the same `(cid, side)` was renamed in-place to `expected_path`, or `None` if missing.
     """
+    import Core.config as _c
+
     if expected_path.exists():
         disk_cid_index[(cid, side)] = expected_path
         return "Skip(Exists)"
     existing_p = disk_cid_index.get((cid, side))
     if existing_p is not None and existing_p.exists():
         try:
+            _c.assert_sandbox_write_allowed(existing_p)
+            _c.assert_sandbox_write_allowed(expected_path)
             expected_path.parent.mkdir(parents=True, exist_ok=True)
             existing_p.replace(expected_path)
             disk_cid_index[(cid, side)] = expected_path
@@ -5893,9 +5965,13 @@ def sync_set_library_download_status(
             df["Front_Downloaded"] = f_flags
             df["Back_Downloaded"] = b_flags
             df = df[CHECKLIST_COLUMNS]
-            with interprocess_file_lock(csv_p.with_suffix(".csv.lock")):
+            import Core.config as _c_sync
+
+            write_csv_p = _c_sync.resolve_sandbox_write_path(csv_p)
+            write_csv_p.parent.mkdir(parents=True, exist_ok=True)
+            with interprocess_file_lock(write_csv_p.with_suffix(".csv.lock")):
                 atomic_write_bytes(
-                    csv_p,
+                    write_csv_p,
                     lambda tmp_p: df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
                 )
 
@@ -5937,33 +6013,43 @@ def sync_set_library_download_status(
             continue
 
     if rebuild_master_checklist and dfs_all:
+        import Core.config as _c_chk
+
         log_msg(f"📦 Rebuilding Master_Checklist.csv from {len(dfs_all)} set checklist(s)...")
         master_df = pd.concat(dfs_all, ignore_index=True).drop_duplicates(
             subset=["Set", "Subset", "Card Number", "Player", "TCDB_CID"], keep="first"
+        )
+        eff_master_target = (
+            _c_chk.get_sandbox_checklist_overlay_path()
+            if _c_chk.is_dev_sandbox_overlay()
+            else _c_chk.resolve_sandbox_write_path(CHECKLIST_PATH)
         )
         try:
             from Core.checklist_cleaner import apply_auto_clean_to_dataframe
 
             master_df, _ = apply_auto_clean_to_dataframe(
                 master_df,
-                quarantine_path=CHECKLIST_PATH.parent / "Master_Checklist_Quarantine.csv",
+                quarantine_path=eff_master_target.parent / "Master_Checklist_Quarantine.csv",
                 log_fn=log_msg,
             )
         except Exception as _ac_err:
             log_msg(f"  [!] Auto-clean skipped during Master_Checklist rebuild: {_ac_err}")
-        with interprocess_file_lock(CHECKLIST_PATH.with_suffix(".csv.lock")):
+        eff_master_target.parent.mkdir(parents=True, exist_ok=True)
+        with interprocess_file_lock(eff_master_target.with_suffix(".csv.lock")):
             atomic_write_bytes(
-                CHECKLIST_PATH,
+                eff_master_target,
                 lambda tmp_p: master_df[CHECKLIST_COLUMNS].to_csv(tmp_p, index=False, encoding="utf-8-sig"),
             )
-            try:
-                atomic_write_bytes(
-                    CHECKLIST_BACKUP_PATH,
-                    lambda tmp_p: shutil.copy2(CHECKLIST_PATH, tmp_p),
-                )
-            except Exception:
-                pass
-        log_msg(f"  ✅ Wrote {len(master_df):,} total rows to Master_Checklist.csv in {time.time() - t_sync0:.2f}s.")
+            if not _c_chk.is_dev_sandbox_overlay():
+                try:
+                    bak_target = _c_chk.resolve_sandbox_write_path(CHECKLIST_BACKUP_PATH)
+                    atomic_write_bytes(
+                        bak_target,
+                        lambda tmp_p: shutil.copy2(eff_master_target, tmp_p),
+                    )
+                except Exception:
+                    pass
+        log_msg(f"  ✅ Wrote {len(master_df):,} total rows to {eff_master_target.name} in {time.time() - t_sync0:.2f}s.")
 
     log_msg(
         f"📊 Set Library Status Synced ({updated_sets} sets, {total_rows:,} rows): "
@@ -6309,6 +6395,8 @@ def apply_excel_formulas_and_combine(
 
 
 def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: str, replace_set_cleanly: bool = True):
+    import Core.config as _c
+
     if set_df is None or set_df.empty:
         return
     ensure_directories()
@@ -6318,7 +6406,8 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
     for col in CHECKLIST_COLUMNS:
         if col not in set_df.columns:
             set_df[col] = ""
-    set_csv_path = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(checklist_set_name)}.csv"
+    set_csv_path = _c.resolve_sandbox_write_path(SET_CHECKLISTS_DIR / f"{sanitize_filename_part(checklist_set_name)}.csv")
+    set_csv_path.parent.mkdir(parents=True, exist_ok=True)
     set_df = set_df[CHECKLIST_COLUMNS]
     with interprocess_file_lock(set_csv_path.with_suffix(".csv.lock")):
         atomic_write_bytes(
@@ -6326,32 +6415,72 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
             lambda tmp_p: set_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
         )
 
-    with interprocess_file_lock(CHECKLIST_PATH.with_suffix(".csv.lock")):
+    if _c.is_dev_sandbox_overlay():
+        overlay_p = _c.get_sandbox_checklist_overlay_path()
+        overlay_p.parent.mkdir(parents=True, exist_ok=True)
+        with interprocess_file_lock(overlay_p.with_suffix(".csv.lock")):
+            if overlay_p.exists() and overlay_p.stat().st_size > 0:
+                try:
+                    ov_df = pd.read_csv(overlay_p, dtype=str, keep_default_na=False)
+                    for col in CHECKLIST_COLUMNS:
+                        if col not in ov_df.columns:
+                            ov_df[col] = ""
+                    ov_df["Set"] = ov_df["Set"].map(canonicalize_checklist_set_title)
+                    other_ov = ov_df[ov_df["Set"] != checklist_set_name][CHECKLIST_COLUMNS].copy()
+                    merged_ov = pd.concat([other_ov, set_df], ignore_index=True) if not other_ov.empty else set_df
+                except Exception:
+                    merged_ov = set_df
+            else:
+                merged_ov = set_df
+            try:
+                from Core.checklist_cleaner import apply_auto_clean_to_dataframe
+
+                merged_ov, _ = apply_auto_clean_to_dataframe(
+                    merged_ov,
+                    quarantine_path=overlay_p.parent / "Master_Checklist_Quarantine.csv",
+                    log_fn=log_msg,
+                )
+            except Exception:
+                pass
+            atomic_write_bytes(
+                overlay_p,
+                lambda tmp_p: merged_ov[CHECKLIST_COLUMNS].to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+            )
+        try:
+            chk_cache_p = _c.resolve_sandbox_write_path(CHECKLIST_CACHE_FILE)
+            if chk_cache_p != CHECKLIST_CACHE_FILE or not _c.is_sandbox_write_redirect_active():
+                chk_cache_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return
+
+    master_target = _c.resolve_sandbox_write_path(CHECKLIST_PATH)
+    bak_target = _c.resolve_sandbox_write_path(CHECKLIST_BACKUP_PATH)
+    with interprocess_file_lock(master_target.with_suffix(".csv.lock")):
         merged_master = None
-        if CHECKLIST_PATH.exists() and CHECKLIST_PATH.stat().st_size > 0:
+        if master_target.exists() and master_target.stat().st_size > 0:
             master_df = None
             last_read_err = None
             for attempt in range(4):
                 try:
-                    master_df = pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False)
+                    master_df = pd.read_csv(master_target, dtype=str, keep_default_na=False)
                     break
                 except Exception as read_err:
                     last_read_err = read_err
                     time.sleep(0.08 * (attempt + 1))
 
-            if master_df is None and CHECKLIST_BACKUP_PATH.exists() and CHECKLIST_BACKUP_PATH.stat().st_size > 0:
+            if master_df is None and bak_target.exists() and bak_target.stat().st_size > 0:
                 try:
-                    master_df = pd.read_csv(CHECKLIST_BACKUP_PATH, dtype=str, keep_default_na=False)
+                    master_df = pd.read_csv(bak_target, dtype=str, keep_default_na=False)
                     log_msg(f"  [!] Master_Checklist.csv read locked ({last_read_err}); recovered other sets from Master_Checklist_Backup.csv.")
                 except Exception:
                     master_df = None
 
             if master_df is None:
-                # Never wipe Master_Checklist.csv with a single set on transient read/lock error.
-                # Try safe rebuild from all Set_Checklists/*.csv; abort master write if any other set CSV fails to load.
                 rebuilt_parts = []
                 rebuild_ok = True
-                for other_csv in sorted(SET_CHECKLISTS_DIR.glob("*.csv")):
+                src_chk_dir = _c.resolve_sandbox_write_path(SET_CHECKLISTS_DIR)
+                for other_csv in sorted(src_chk_dir.glob("*.csv")) if src_chk_dir.exists() else []:
                     if other_csv.resolve() == set_csv_path.resolve():
                         continue
                     try:
@@ -6388,20 +6517,20 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
 
             merged_master, _ = apply_auto_clean_to_dataframe(
                 merged_master,
-                quarantine_path=CHECKLIST_PATH.parent / "Master_Checklist_Quarantine.csv",
+                quarantine_path=master_target.parent / "Master_Checklist_Quarantine.csv",
                 log_fn=log_msg,
             )
         except Exception as _ac_err:
             log_msg(f"  [!] Auto-clean skipped during Master_Checklist merge: {_ac_err}")
 
         atomic_write_bytes(
-            CHECKLIST_PATH,
+            master_target,
             lambda tmp_p: merged_master[CHECKLIST_COLUMNS].to_csv(tmp_p, index=False, encoding="utf-8-sig"),
         )
         try:
             atomic_write_bytes(
-                CHECKLIST_BACKUP_PATH,
-                lambda tmp_p: shutil.copy2(CHECKLIST_PATH, tmp_p),
+                bak_target,
+                lambda tmp_p: shutil.copy2(master_target, tmp_p),
             )
         except Exception:
             pass
@@ -7290,17 +7419,21 @@ def scrape_tcdb_checklist_set(
         log_msg(f"  [SKIP: PRE-RELEASE] '{checklist_set_name}' checklist is not yet available on TCDB — preserving existing local data.")
         return pd.DataFrame(columns=CHECKLIST_COLUMNS), []
 
+    import Core.config as _c_set
+
     urls = _resolve_tcdb_set_urls(viewset_url)
     cat_key = folder_name or sanitize_filename_part(checklist_set_name)
     catalog = load_catalog(cat_key)
-    target_set_dir = set_dir or (REFERENCE_TEMPLATES_DIR / sanitize_filename_part(cat_key))
+    raw_target_dir = set_dir or (REFERENCE_TEMPLATES_DIR / sanitize_filename_part(cat_key))
+    target_set_dir = _c_set.resolve_sandbox_write_path(raw_target_dir)
     if download_images_card_by_card:
         target_set_dir.mkdir(parents=True, exist_ok=True)
 
     mode_desc = "Checklist + Card-by-Card Images" if download_images_card_by_card else "Checklist + CIDs Only"
     log_msg(f"🏛️ Scraping TCDB ({mode_desc}) for '{checklist_set_name}' ({urls['checklist']})...")
 
-    disk_cid_index = _index_existing_set_dir_by_cid(target_set_dir) if download_images_card_by_card else {}
+    extra_ro_dirs = [raw_target_dir] if target_set_dir != raw_target_dir else []
+    disk_cid_index = _index_existing_set_dir_by_cid(target_set_dir, extra_readonly_dirs=extra_ro_dirs) if download_images_card_by_card else {}
     dead_backs = load_dead_backs_cache() if download_images_card_by_card else {}
     dead_fronts = load_dead_fronts_cache() if download_images_card_by_card else {}
     dead_backs_dirty = False
@@ -7811,7 +7944,9 @@ def scrape_tcdb_checklist_set(
     subsets_interpolated = 0
     pages_saved_by_interpolation = 0
     changed_since_flush = 0
-    set_csv_checkpoint = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(canonicalize_checklist_set_title(checklist_set_name))}.csv"
+    set_csv_checkpoint = _c_set.resolve_sandbox_write_path(
+        SET_CHECKLISTS_DIR / f"{sanitize_filename_part(canonicalize_checklist_set_title(checklist_set_name))}.csv"
+    )
 
     parent_cards_pool: dict[str, tuple[str, list[dict]]] = {}
 
@@ -8127,7 +8262,12 @@ def scrape_tcdb_checklist_set(
                         save_catalog(cat_key, catalog)
                         save_set_checkpoint(checklist_set_name, checkpoint)
                         partial_df = apply_excel_formulas_and_combine(merged_partial, checklist_set_name)
-                        partial_df.to_csv(set_csv_checkpoint, index=False, encoding="utf-8-sig")
+                        set_csv_checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                        with interprocess_file_lock(set_csv_checkpoint.with_suffix(".csv.lock")):
+                            atomic_write_bytes(
+                                set_csv_checkpoint,
+                                lambda tmp_p: partial_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                            )
                     changed_since_flush = 0
 
     all_raw_rows = [r for rows_l in subset_rows_store.values() for r in rows_l]
@@ -8147,7 +8287,11 @@ def scrape_tcdb_checklist_set(
     if not final_df.empty and changed_since_flush > 0:
         try:
             set_csv_checkpoint.parent.mkdir(parents=True, exist_ok=True)
-            final_df.to_csv(set_csv_checkpoint, index=False, encoding="utf-8-sig")
+            with interprocess_file_lock(set_csv_checkpoint.with_suffix(".csv.lock")):
+                atomic_write_bytes(
+                    set_csv_checkpoint,
+                    lambda tmp_p: final_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                )
         except Exception:
             pass
     # Reconcile checkpoint local_deduped_count & rows_sha256 against final deduped CSV rows
@@ -8278,8 +8422,10 @@ def run_tcdb_checklist_pipeline(
             p_ctx["active_set_subset_counts"] = set_m.get("subset_card_counts", {})
             try:
                 rem_queue = {u_r: fn_r for u_r, fn_r in queue_items[idx - 1 :]}
+                import Core.config as _c_res
+
                 atomic_write_text(
-                    RESUME_FILE,
+                    _c_res.resolve_sandbox_write_path(RESUME_FILE),
                     json.dumps({"mode": "checklist_only", "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "remaining_queue": rem_queue}, indent=2),
                     encoding="utf-8",
                 )
@@ -9010,13 +9156,20 @@ def mode_checklist_and_images_card_by_card(
             p_ctx["active_set_base_cards"] = set_m.get("base_cards", 0)
             p_ctx["active_set_subset_counts"] = set_m.get("subset_card_counts", {})
             try:
+                import Core.config as _c_res
+
                 rem_queue = {u_r: fn_r for u_r, fn_r in queue_items[idx - 1 :]}
-                RESUME_FILE.write_text(json.dumps({"mode": "checklist_and_images", "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "remaining_queue": rem_queue}, indent=2), encoding="utf-8")
+                atomic_write_text(
+                    _c_res.resolve_sandbox_write_path(RESUME_FILE),
+                    json.dumps({"mode": "checklist_and_images", "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "remaining_queue": rem_queue}, indent=2),
+                    encoding="utf-8",
+                )
             except Exception:
                 pass
 
             chk_title = canonicalize_checklist_set_title(folder_name.replace("_", " ").strip())
-            set_dir = REFERENCE_TEMPLATES_DIR / sanitize_filename_part(folder_name)
+            import Core.config as _c_sd
+            set_dir = _c_sd.resolve_sandbox_write_path(REFERENCE_TEMPLATES_DIR / sanitize_filename_part(folder_name))
             set_dir.mkdir(parents=True, exist_ok=True)
             log_msg(f"[{idx}/{total_sets}] Combined Card-by-Card Scrape & Image Download: '{chk_title}' ({set_m.get('total_cards', 0):,} est. cards) -> {set_dir}")
 
@@ -9791,19 +9944,25 @@ def build_scraper_execution_plan(
 # 7. RESUME STATE, CHECKLIST CLEANER & SCHEDULE CONFIG HELPERS
 # ==============================================================================
 def load_resume_state() -> dict:
-    if not RESUME_FILE.exists():
+    import Core.config as _c
+
+    res_p = _c.resolve_sandbox_read_path(RESUME_FILE) if hasattr(_c, "resolve_sandbox_read_path") else RESUME_FILE
+    if not res_p.exists():
         return {}
     try:
-        data = json.loads(RESUME_FILE.read_text(encoding="utf-8-sig"))
+        data = json.loads(res_p.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def clear_resume_state():
-    if RESUME_FILE.exists():
+    import Core.config as _c
+
+    res_p = _c.resolve_sandbox_write_path(RESUME_FILE) if hasattr(_c, "resolve_sandbox_write_path") else RESUME_FILE
+    if res_p.exists():
         try:
-            RESUME_FILE.unlink()
+            res_p.unlink()
         except Exception:
             pass
 
@@ -10330,6 +10489,8 @@ def configure_scheduled_pipeline(
     time_24h: str = "03:00",
     enabled: bool = True,
 ) -> tuple[bool, str]:
+    import Core.config as _c
+
     cfg = load_schedule_config()
     cfg.update({
         "enabled": bool(enabled),
@@ -10337,7 +10498,7 @@ def configure_scheduled_pipeline(
         "frequency": frequency.upper(),
         "time_24h": time_24h,
     })
-    SCHEDULE_CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    atomic_write_text(_c.resolve_sandbox_write_path(SCHEDULE_CONFIG_FILE), json.dumps(cfg, indent=2), encoding="utf-8")
     return True, f"Saved pipeline schedule ({frequency} at {time_24h})."
 
 
@@ -10346,11 +10507,13 @@ def configure_directory_crawl_schedule(
     time_24h: str = "04:00",
     enabled: bool = True,
 ) -> tuple[bool, str]:
+    import Core.config as _c
+
     cfg = load_schedule_config()
     cfg.update({
         "dir_crawl_enabled": bool(enabled),
         "dir_crawl_frequency": frequency.upper(),
         "dir_crawl_time_24h": time_24h,
     })
-    SCHEDULE_CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    atomic_write_text(_c.resolve_sandbox_write_path(SCHEDULE_CONFIG_FILE), json.dumps(cfg, indent=2), encoding="utf-8")
     return True, f"Saved directory crawl schedule ({frequency} at {time_24h})."

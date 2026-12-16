@@ -114,9 +114,11 @@ def invalidate_memory_stats_cache() -> None:
 def _resolve_runtime_paths() -> dict[str, Path]:
     """Resolves active 3-drive paths dynamically so env overrides & pytest monkeypatches apply."""
     cfg_base = Path(_cfg.get_live_base_dir())
-    cache_dir = Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
+    cache_dir = _cfg.resolve_sandbox_write_path(
+        Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
+    )
     if cfg_base != _cfg._INITIAL_BASE_DIR and cache_dir == _cfg._INITIAL_BASE_DIR / "Cache":
-        cache_dir = cfg_base / "Cache"
+        cache_dir = _cfg.resolve_sandbox_write_path(cfg_base / "Cache")
 
     cache_system_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", cache_dir / "System"))
     if (

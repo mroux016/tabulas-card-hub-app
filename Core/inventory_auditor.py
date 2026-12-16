@@ -91,9 +91,11 @@ def _resolve_runtime_paths(
     if cache_dir is not None:
         res_cache = Path(cache_dir)
     else:
-        res_cache = Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
+        res_cache = _cfg.resolve_sandbox_write_path(
+            Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
+        )
         if cfg_base != _cfg._INITIAL_BASE_DIR and res_cache == _cfg._INITIAL_BASE_DIR / "Cache":
-            res_cache = cfg_base / "Cache"
+            res_cache = _cfg.resolve_sandbox_write_path(cfg_base / "Cache")
         # If inventory_file was explicitly overridden to an isolated temp dir while base_dir wasn't rebound,
         # derive cache_dir alongside inventory_file's root so quarantine/prototypes stay isolated.
         if inventory_file is not None and not _is_path_under_dir(res_inv, cfg_base):

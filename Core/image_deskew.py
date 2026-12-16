@@ -125,8 +125,10 @@ def _get_session_undo_root() -> Path:
         return Path(CACHE_SESSION_SNAPSHOTS_DIR)
     live_base = _cfg.get_live_base_dir()
     if _norm_abs_path(live_base) != _norm_abs_path(_cfg.BASE_DIR):
-        return live_base / "Cache" / SESSION_UNDO_DIRNAME
-    return Path(_cfg.CACHE_DIR) / SESSION_UNDO_DIRNAME
+        cand = live_base / "Cache" / SESSION_UNDO_DIRNAME
+    else:
+        cand = Path(_cfg.CACHE_DIR) / SESSION_UNDO_DIRNAME
+    return _cfg.resolve_sandbox_write_path(cand)
 
 
 def _get_session_snapshot_dir(session_id: str, sku: str) -> Path:

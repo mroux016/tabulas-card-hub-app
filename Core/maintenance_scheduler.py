@@ -579,7 +579,7 @@ def _run_housekeeping_hygiene(
         if archive_logs_dir is not None
         else (ARCHIVE_LOGS_DIR if daily_logs_dir is None else None)
     )
-    c_dir = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    c_dir = Path(cache_dir) if cache_dir is not None else _cfg.resolve_sandbox_write_path(CACHE_DIR)
     da_dir = Path(data_dir) if data_dir is not None else DATA_DIR
 
     cutoff_dt = datetime.now() - timedelta(days=keep_logs_days)

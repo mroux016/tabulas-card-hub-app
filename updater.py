@@ -44,6 +44,7 @@ from Core.app_version import (
     normalize_version,
     parse_version_tuple as _app_parse_version_tuple,
 )
+import Core.config as _cfg_u
 from Core.config import (
     UPDATER_CONFIG_FILE,
     _is_temp_override_path,
@@ -212,6 +213,14 @@ def _resolve_live_app_version() -> str:
 # 2. VERSION REGISTRY DATABASE (Updates/version_registry.json)
 # ==============================================================================
 def ensure_updater_dirs():
+    if _cfg_u.is_sandbox_write_redirect_active():
+        for d in (UPDATES_DIR, SNAPSHOTS_DIR, VERIFIED_BACKUPS_DIR):
+            try:
+                _cfg_u.assert_sandbox_write_allowed(d)
+                d.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+        return
     UPDATES_DIR.mkdir(parents=True, exist_ok=True)
     SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     VERIFIED_BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
@@ -225,9 +234,10 @@ def load_version_registry() -> dict:
     """
     ensure_updater_dirs()
     live_ver = _resolve_live_app_version()
-    if REGISTRY_FILE.exists():
+    reg_read_p = _cfg_u.resolve_sandbox_read_path(REGISTRY_FILE)
+    if reg_read_p.exists():
         try:
-            data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8-sig"))
+            data = json.loads(reg_read_p.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and "current_release_version" in data:
                 reg_ver = normalize_version(data.get("current_release_version"))
                 if live_ver and (not reg_ver or is_newer_version(live_ver, reg_ver)):
@@ -278,9 +288,10 @@ def load_version_registry() -> dict:
 def save_version_registry(reg: dict):
     ensure_updater_dirs()
     reg["last_checked"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with interprocess_file_lock(REGISTRY_FILE.with_suffix(".lock")):
-        atomic_write_text(REGISTRY_FILE, json.dumps(reg, indent=2), encoding="utf-8")
+    reg_write_p = _cfg_u.prepare_sandbox_cow_write_path(REGISTRY_FILE, copy_if_missing=True)
+    reg_write_p.parent.mkdir(parents=True, exist_ok=True)
+    with interprocess_file_lock(reg_write_p.with_suffix(".lock")):
+        atomic_write_text(reg_write_p, json.dumps(reg, indent=2), encoding="utf-8")
 
 
 # ==============================================================================

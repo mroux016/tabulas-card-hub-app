@@ -1231,6 +1231,7 @@ _TABULAS_HTML_SHELL_V2 = r"""<!DOCTYPE html>
       } catch (_e) {}
     })();
   </script>
+__TABULAS_BOOT_SANDBOX_SCRIPT__
 __TABULAS_VENDOR_SCRIPTS__
 </head>
 <body class="bg-slate-950 text-slate-100">
@@ -1508,7 +1509,16 @@ def _build_tabulas_react_html_v2(jsx_path: Path) -> str:
 
     # Prevent any literal </script sequence inside App.jsx from prematurely closing the source tag
     safe_jsx = re.sub(r"</script", r"<\/script", cleaned, flags=re.IGNORECASE)
-    html_out = _TABULAS_HTML_SHELL_V2.replace("__TABULAS_VENDOR_SCRIPTS__", _build_vendor_script_tags())
+    boot_sb_script = ""
+    try:
+        from Core.health_checks import sandbox_status as _boot_sb_status
+
+        sb_json = json.dumps(_boot_sb_status(), default=str).replace("</", "<\\/")
+        boot_sb_script = f"<script>window.__TABULAS_BOOT_SANDBOX_STATUS__ = {sb_json};</script>"
+    except Exception:
+        boot_sb_script = "<script>window.__TABULAS_BOOT_SANDBOX_STATUS__ = null;</script>"
+    html_out = _TABULAS_HTML_SHELL_V2.replace("__TABULAS_BOOT_SANDBOX_SCRIPT__", boot_sb_script)
+    html_out = html_out.replace("__TABULAS_VENDOR_SCRIPTS__", _build_vendor_script_tags())
     return html_out.replace("__TABULAS_JSX_SOURCE__", safe_jsx)
 
 
@@ -2348,15 +2358,22 @@ def _get_cached_directory_records() -> list[dict]:
             )
 
         with _MEM_CACHE_LOCK:
-            if MASTER_DIRECTORY_CSV_FILE.exists():
-                mt = MASTER_DIRECTORY_CSV_FILE.stat().st_mtime
-                if _DIR_MEM_CACHE["mtime"] == mt and _DIR_MEM_CACHE["rows"]:
-                    return _enrich_dir_rows(_DIR_MEM_CACHE["rows"])
+            import Core.config as _cfg_d
+
+            mt_dir = MASTER_DIRECTORY_CSV_FILE.stat().st_mtime if MASTER_DIRECTORY_CSV_FILE.exists() else 0.0
+            mt_ov = 0
+            if getattr(_cfg_d, "is_dev_sandbox_overlay", lambda: False)():
+                ov_dir_p = _cfg_d.get_sandbox_directory_overlay_path()
+                if ov_dir_p.is_file():
+                    mt_ov = int(ov_dir_p.stat().st_mtime_ns)
+            sig_dir = (mt_dir, mt_ov)
+            if MASTER_DIRECTORY_CSV_FILE.exists() and _DIR_MEM_CACHE["mtime"] == sig_dir and _DIR_MEM_CACHE["rows"]:
+                return _enrich_dir_rows(_DIR_MEM_CACHE["rows"])
             df_dir = load_tcdb_master_directory()
             rows = df_dir.to_dict(orient="records")
             if MASTER_DIRECTORY_CSV_FILE.exists():
                 _DIR_MEM_CACHE["rows"] = rows
-                _DIR_MEM_CACHE["mtime"] = MASTER_DIRECTORY_CSV_FILE.stat().st_mtime
+                _DIR_MEM_CACHE["mtime"] = sig_dir
             return _enrich_dir_rows(rows)
     except Exception:
         return []
@@ -2575,13 +2592,29 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
             df_in["Set"] = df_in["Set"].map(val_map)
         return df_in
 
+    import Core.config as _cfg_chk
     import Core.database as _db
+
+    set_chk_dirs = (
+        _cfg_chk.get_set_checklists_read_dirs()
+        if hasattr(_cfg_chk, "get_set_checklists_read_dirs") and Path(SET_CHECKLISTS_DIR) == Path(getattr(_cfg_chk, "SET_CHECKLISTS_DIR", SET_CHECKLISTS_DIR))
+        else [SET_CHECKLISTS_DIR]
+    )
 
     if set_name:
         cand_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(set_name)}.csv"
-        if not cand_csv.exists() and SET_CHECKLISTS_DIR.exists():
-            target_low = sanitize_filename_part(set_name).lower()
-            cand_csv = next((p for p in SET_CHECKLISTS_DIR.glob("*.csv") if p.stem.lower() == target_low), cand_csv)
+        target_low = sanitize_filename_part(set_name).lower()
+        for sc_dir in set_chk_dirs:
+            if not sc_dir.exists():
+                continue
+            direct_cand = sc_dir / f"{sanitize_filename_part(set_name)}.csv"
+            if direct_cand.exists():
+                cand_csv = direct_cand
+                break
+            fuzzy_cand = next((p for p in sc_dir.glob("*.csv") if p.stem.lower() == target_low), None)
+            if fuzzy_cand is not None and fuzzy_cand.exists():
+                cand_csv = fuzzy_cand
+                break
         if cand_csv.exists():
             st = cand_csv.stat()
             mt_ns = int(st.st_mtime_ns)
@@ -2608,7 +2641,16 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
     if not CHECKLIST_PATH.exists():
         return pd.DataFrame(columns=CHECKLIST_COLUMNS), None
 
-    mt_master_ns = int(CHECKLIST_PATH.stat().st_mtime_ns)
+    ov_p = None
+    ov_mt_ns = 0
+    if getattr(_cfg_chk, "is_dev_sandbox_overlay", lambda: False)():
+        ov_p = _cfg_chk.get_sandbox_checklist_overlay_path()
+        if ov_p.is_file():
+            try:
+                ov_mt_ns = int(ov_p.stat().st_mtime_ns)
+            except OSError:
+                ov_mt_ns = 0
+    mt_master_ns = (int(CHECKLIST_PATH.stat().st_mtime_ns), ov_mt_ns)
     with _MEM_CACHE_LOCK:
         need_master = (
             _CHK_MASTER_CACHE["df"] is None
@@ -2625,6 +2667,16 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
                 )
             if need_master:
                 df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
+                if ov_p is not None and ov_p.is_file() and ov_p.stat().st_size > 0:
+                    try:
+                        ov_df = _ensure_cols(pd.read_csv(ov_p, dtype=str, keep_default_na=False))
+                        if not ov_df.empty:
+                            ov_sets = {str(s).strip().casefold() for s in ov_df["Set"].dropna().tolist() if str(s).strip()}
+                            if ov_sets:
+                                df_m = df_m[~df_m["Set"].astype(str).str.strip().str.casefold().isin(ov_sets)]
+                            df_m = pd.concat([df_m, ov_df], ignore_index=True)
+                    except Exception:
+                        pass
                 k_sets_cf: dict[str, str] = {}
                 for raw_s in df_m["Set"].dropna().unique().tolist():
                     s_clean = normalize_set_name_casing(str(raw_s), canonical_lookup=canon_lkp)
@@ -6487,9 +6539,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             page_num = max(1, int((query.get("page") or ["1"])[0] or 1))
             limit_val = max(50, min(5000, int((query.get("limit") or ["350"])[0] or 350)))
 
+            import Core.config as _cfg_cs
             chk_path = CHECKLIST_PATH
-            set_dir = SET_CHECKLISTS_DIR
-            set_files = sorted([p.name for p in set_dir.glob("*.csv")]) if set_dir.exists() else []
+            set_chk_dirs = (
+                _cfg_cs.get_set_checklists_read_dirs()
+                if hasattr(_cfg_cs, "get_set_checklists_read_dirs") and Path(SET_CHECKLISTS_DIR) == Path(getattr(_cfg_cs, "SET_CHECKLISTS_DIR", SET_CHECKLISTS_DIR))
+                else [SET_CHECKLISTS_DIR]
+            )
+            set_files_set: set[str] = set()
+            for sc_d in set_chk_dirs:
+                if sc_d.exists():
+                    for p in sc_d.glob("*.csv"):
+                        set_files_set.add(p.name)
+            set_files = sorted(set_files_set)
 
             # Populate knownSets / knownYears from cached master metadata
             master_df = _get_cached_checklist_df("")
@@ -12390,6 +12452,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             chk_cache = eff_cache / chk_cache.relative_to(Path(init_base) / "Cache")
                         if feat_cache.is_relative_to(Path(init_base)):
                             feat_cache = eff_cache / feat_cache.relative_to(Path(init_base) / "Cache")
+                    chk_cache = _cfg_cc.resolve_sandbox_write_path(chk_cache)
+                    feat_cache = _cfg_cc.resolve_sandbox_write_path(feat_cache)
                     removed = []
                     for cf in (chk_cache, feat_cache):
                         if cf.exists():
@@ -12441,7 +12505,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     cfg_cdir = Path(getattr(_cfg_pb, "CACHE_DIR", _get_effective_hub_base_dir() / "Cache"))
                     if init_base is not None and _get_effective_hub_base_dir() != Path(init_base) and cfg_cdir == Path(init_base) / "Cache":
                         cfg_cdir = _get_effective_hub_base_dir() / "Cache"
-                    proto_dir = cfg_cdir / "Scanner_Prototypes"
+                    proto_dir = _cfg_pb.resolve_sandbox_read_path(cfg_cdir / "Scanner_Prototypes")
                     bank = LocalScannerPrototypeBank(storage_dir=proto_dir)
                     entries = list(getattr(bank, "_meta", []) or [])
                     sets_seen = sorted({str(e.get("set_name") or "") for e in entries if e.get("set_name")})
@@ -12481,8 +12545,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                     init_base = getattr(_cfg_ni, "_INITIAL_BASE_DIR", None)
                     cdir = Path(getattr(_cfg_ni, "CACHE_DIR", _get_effective_hub_base_dir() / "Cache"))
-                    if init_base is not None and _get_effective_hub_base_dir() != Path(init_base) and cdir == Path(init_base) / "Cache":
-                        cdir = _get_effective_hub_base_dir() / "Cache"
+                    cdir = _cfg_ni.resolve_sandbox_read_path(cdir)
                     idx_files = []
                     if cdir.exists():
                         for pat in ("*neural*", "*dinov2*", "*embed*", "*.npz", "*.pkl"):
@@ -13712,7 +13775,7 @@ def main():
         default=int(os.environ.get("TABULAS_PORT", 5000)),
         help="Port to bind the local server (default: TABULAS_PORT env or 5000)",
     )
-    parser.add_argument("--no-open", action="store_true", help="Start server without launching a new browser/desktop window")
+    parser.add_argument("--no-open", "--no-window", dest="no_open", action="store_true", help="Start server without launching a new browser/desktop window")
     parser.add_argument("--dev-sandbox", action="store_true", help="Run App_Sandbox in Hybrid Dev/Sandbox mode (read-only Prod reference assets, Sandbox_Data writes)")
     parser.add_argument("--sandbox", action="store_true", help="Run with isolated Sandbox_Data writes")
     parser.add_argument("--wait-port-release", type=float, default=0.0, help="Seconds to wait for port release during environment handoff")

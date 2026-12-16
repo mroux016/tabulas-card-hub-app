@@ -73,9 +73,11 @@ def _resolve_runtime_paths() -> dict[str, Path]:
     cache_dir = Path(getattr(_db, "CACHE_DIR", getattr(_cfg, "CACHE_DIR", cfg_base / "Cache")))
     if cfg_base != _cfg._INITIAL_BASE_DIR and cache_dir == _cfg._INITIAL_BASE_DIR / "Cache":
         cache_dir = cfg_base / "Cache"
+    cache_dir = _cfg.resolve_sandbox_write_path(cache_dir)
     cache_system_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", cache_dir / "System"))
     if cache_dir != _cfg._INITIAL_BASE_DIR / "Cache" and cache_system_dir == _cfg._INITIAL_BASE_DIR / "Cache" / "System":
         cache_system_dir = cache_dir / "System"
+    cache_system_dir = _cfg.resolve_sandbox_write_path(cache_system_dir)
 
     logs_dir = Path(getattr(_db, "LOGS_DIR", getattr(_cfg, "LOGS_DIR", cache_system_dir)))
     if cfg_base != _cfg._INITIAL_BASE_DIR and logs_dir == _cfg._INITIAL_BASE_DIR / "Cache" / "System":
@@ -636,9 +638,9 @@ def run_phase2_from_manifest(
 
     paths = _resolve_runtime_paths()
     env_paths = manifest.get("env_paths") if isinstance(manifest.get("env_paths"), dict) else {}
-    eff_archive_scan_path = Path(env_paths.get("ARCHIVE_SCAN_PATH") or paths["archive_scan_path"])
-    eff_processed_archive_dir = Path(env_paths.get("PROCESSED_ARCHIVE_DIR") or paths["processed_archive_dir"])
-    eff_cache_dir = Path(env_paths.get("CACHE_DIR") or paths["cache_dir"])
+    eff_archive_scan_path = _cfg.resolve_sandbox_write_path(Path(env_paths.get("ARCHIVE_SCAN_PATH") or paths["archive_scan_path"]))
+    eff_processed_archive_dir = _cfg.resolve_sandbox_write_path(Path(env_paths.get("PROCESSED_ARCHIVE_DIR") or paths["processed_archive_dir"]))
+    eff_cache_dir = _cfg.resolve_sandbox_write_path(Path(env_paths.get("CACHE_DIR") or paths["cache_dir"]))
 
     move_images = bool(manifest.get("move_images", True))
     batches_info = manifest.get("batches") or []
@@ -876,7 +878,15 @@ def _spawn_phase2_worker(manifest_path: Path, paths: dict[str, Path]) -> int:
     popen_kwargs["env"] = env
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
-    return int(getattr(proc, "pid", 0) or 0)
+    pid = int(getattr(proc, "pid", 0) or 0)
+    if pid > 0:
+        try:
+            from Core.memory_manager import register_child_pid
+
+            register_child_pid(pid)
+        except Exception:
+            pass
+    return pid
 
 
 def _classify_manifest_rows_for_commit(

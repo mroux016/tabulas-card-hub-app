@@ -301,17 +301,66 @@ def isolated_ui_boot_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "ARCHIVE_SCAN_PATH": arc_dir / "Raw_Scans",
         "PROCESSED_ARCHIVE_DIR": arc_dir / "Committed_Batches",
     }
-    for mod in (
-        core_config,
-        core_database,
-        cli,
-        hub,
-        label_engine,
-        sales_engine,
-        scraper_engine,
-        pack_odds_engine,
-        health_checks,
+    for _sub_d in (
+        base_dir / "Cache" / "System",
+        base_dir / "Cache" / "Grading_Diagnostics",
+        base_dir / "Cache" / "Grading_Feedback",
+        base_dir / "Cache" / "Sales_and_Market",
+        base_dir / "Data" / "Collection",
+        base_dir / "Updates",
     ):
+        _sub_d.mkdir(parents=True, exist_ok=True)
+
+    import sys as _sys
+    import importlib as _importlib
+
+    for _mname in (
+        "updater",
+        "Core.vision_grader",
+        "Core.image_deskew",
+        "Core.market_engine",
+        "Core.maintenance_scheduler",
+        "Core.compute_backend",
+        "Core.undo_commit",
+        "Core.commit_pipeline",
+        "Core.inventory_auditor",
+        "Core.release_date_sync",
+    ):
+        try:
+            _importlib.import_module(_mname)
+        except Exception:
+            pass
+
+    _orig_base = Path(r"C:\Tabulas Card Hub")
+    _orig_set_lib = Path(r"D:\Tabulas Set Library")
+    _orig_arc_d = Path(r"D:\Tabulas Archive")
+    _orig_arc_f = Path(r"F:\Tabulas Archive")
+    _swept_mods: list[Any] = []
+    for _mname, _mod in list(_sys.modules.items()):
+        if _mod is None or not (_mname == "Core" or _mname.startswith("Core.") or _mname in ("cli", "launch_tabulas_hub", "updater")):
+            continue
+        _swept_mods.append(_mod)
+        for _ak, _av in list(vars(_mod).items()):
+            if _ak.startswith("__") or _ak in ("REPO_ROOT", "LIVE_HUB_DATA_RO", "_CLI_SCRIPT_DIR"):
+                continue
+            if not isinstance(_av, Path):
+                continue
+            if _av.is_relative_to(REPO_ROOT):
+                continue
+            if _ak == "APP_DIR" and _av.is_relative_to(REPO_ROOT):
+                continue
+            if _av.is_relative_to(_orig_base / "App"):
+                monkeypatch.setattr(_mod, _ak, base_dir / "App" / _av.relative_to(_orig_base / "App"))
+            elif _av.is_relative_to(_orig_base):
+                monkeypatch.setattr(_mod, _ak, base_dir / _av.relative_to(_orig_base))
+            elif _av.is_relative_to(_orig_set_lib):
+                monkeypatch.setattr(_mod, _ak, set_lib / _av.relative_to(_orig_set_lib))
+            elif _av.is_relative_to(_orig_arc_d):
+                monkeypatch.setattr(_mod, _ak, arc_dir / _av.relative_to(_orig_arc_d))
+            elif _av.is_relative_to(_orig_arc_f):
+                monkeypatch.setattr(_mod, _ak, arc_dir / _av.relative_to(_orig_arc_f))
+
+    for mod in _swept_mods:
         for attr_k, attr_v in path_overrides.items():
             if hasattr(mod, attr_k):
                 monkeypatch.setattr(mod, attr_k, attr_v)
@@ -467,6 +516,10 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
             assert client_error_reports == [], f"Client error reports sent: {client_error_reports}"
             assert "Tabulas" in root_text
             assert expected_version in root_text
+            boot_sb = page.evaluate("() => window.__TABULAS_BOOT_SANDBOX_STATUS__")
+            assert isinstance(boot_sb, dict) and "data_mode" in boot_sb and "app_mode" in boot_sb
+            if boot_sb.get("data_mode") == "sandbox":
+                assert page.locator("[data-testid='sandbox-mode-ribbon']").is_visible()
 
             # Verify Settings -> Text Size & UI Density live updates
             settings_gear = page.locator("[data-testid='top-right-settings-gear']")

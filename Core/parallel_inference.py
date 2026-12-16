@@ -979,7 +979,7 @@ def resolve_set_pack_odds_path(pack_odds_path: Optional[Path | str] = None) -> P
 
 def load_set_pack_odds(pack_odds_path: Optional[Path | str] = None) -> dict[str, Any]:
     """Safely loads and mtime-caches `Data/Checklists_and_Resources/Set_Pack_Odds.json`."""
-    target = resolve_set_pack_odds_path(pack_odds_path)
+    target = Core.config.resolve_sandbox_read_path(resolve_set_pack_odds_path(pack_odds_path))
     try:
         st = target.stat()
     except OSError:

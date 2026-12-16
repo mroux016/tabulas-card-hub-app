@@ -693,6 +693,8 @@ def migrate_legacy_plaintext_keys(base_dir: Optional[Path] = None) -> dict[str, 
             raise PermissionError(
                 f"Refusing to mutate non-temp directory {root} while TABULAS_TEST_VAULT_DIR is active."
             )
+    if _cfg.is_sandbox_write_redirect_active() and not _cfg._is_temp_override_path(root):
+        return {"migrated_keys": [], "scrubbed_files": [], "migrated_count": 0}
 
     protected_filenames = {"test_vault_store.json", "mobile_devices.json"}
     candidate_files: list[Path] = []
@@ -807,7 +809,7 @@ def _get_mobile_devices_path() -> Path:
     test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
     if test_vault_env:
         return Path(test_vault_env) / "mobile_devices.json"
-    return _cfg.get_live_base_dir() / "Data" / "Settings" / "mobile_devices.json"
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Data" / "Settings" / "mobile_devices.json")
 
 
 def _load_mobile_device_records(path: Optional[Path] = None) -> list[dict[str, Any]]:

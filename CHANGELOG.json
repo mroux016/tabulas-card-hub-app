@@ -3,6 +3,26 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.29.0-beta.15",
+      "date": "2026-12-15",
+      "title": "Wave 3 Bug Hunt: Complete Sandbox Overlay Isolation (Caches, Checklists, Updater, Startup Maintenance), Frame-0 Sandbox Ribbon Hydration, & Fast-ID Batch Grading Image Resolution",
+      "summary": "Comprehensive Find-and-Fix Bug Hunt release (v0.29.0-beta.15) hardened through full static audit and end-to-end Playwright verification in --dev-sandbox mode: closes all remaining Prod write-leakage paths across Sandbox_Data overlays (Library/Catalog/Neural caches, Reference_Library, Updates/version_registry.json, Checklists/Set_Checklists/Master_Checklist overlay, image_deskew undo roots, commit_pipeline runtime paths & PID tracking, startup maintenance sweeps, pack_odds_engine, parallel_inference, secret_vault, and market_engine); eliminates the HTTP 500 on GET /api/status caused by a missing _cfg_u import in updater.py; embeds window.__TABULAS_BOOT_SANDBOX_STATUS__ at HTML boot for instant Frame-0 DEV/SANDBOX ribbon rendering; fixes missing Core.config import in Core/database.py; and adds Deferred_*_File + SKU glob fallbacks in resolve_card_row_and_images() for Fast-ID batch grading.",
+      "sections": {
+        "Bug Fixes": [
+          "Sandbox Root Map & Write-Guard Hardening (Core/config.py, Core/health_checks.py, Core/image_deskew.py, Core/commit_pipeline.py, Core/undo_commit.py, Core/inventory_auditor.py, Core/memory_manager.py, Core/maintenance_scheduler.py, Core/pack_odds_engine.py, Core/parallel_inference.py, Core/secret_vault.py, Core/market_engine.py): Redirected Cache/Library, Cache/Catalogs, Cache/Models, Reference_Library, Updates, legacy log roots, and session undo roots into Sandbox_Data; enforced assert_sandbox_write_allowed() inside interprocess_file_lock(), case_safe_rename_path(), fast_atomic_move_dir_or_file(), and Updates/; guarded ensure_directories(); and registered Phase-2 detached commit workers with memory_manager.register_child_pid().",
+          "Sandbox Checklist & Template Overlay Routing (Core/scraper_engine.py, Core/database.py, Core/release_date_sync.py, launch_tabulas_hub.py): Added Sandbox_Checklist_Overlay.csv and Sandbox_TCDB_Set_Directory_Overlay.csv merge/read helpers, routed Set_Checklists/templates/catalog/dead-cache/resume writes into Sandbox_Data, and added import Core.config as _cfg in Core/database.py.",
+          "Startup Maintenance & CLI Sandbox Guards (cli.py, launch_tabulas_hub.py): Guarded run_startup_maintenance() in sandbox mode against Prod template rescue, Prod prune roots, and retired-script sweeps; added --no-window CLI alias and sandbox path fields in sandbox_status().",
+          "Auto-Updater /api/status 500 & COW Registry (updater.py): Added missing import Core.config as _cfg_u and routed load_version_registry()/save_version_registry() through Sandbox_Data copy-on-write.",
+          "Frame-0 Sandbox Ribbon Hydration (launch_tabulas_hub.py, App.jsx): Injected window.__TABULAS_BOOT_SANDBOX_STATUS__ in _build_tabulas_react_html_v2() and hydrated sandboxStatus synchronously at boot.",
+          "Fast-ID Batch Grading Image Resolution (Core/vision_grader.py): Added Deferred_*_File and SKU glob fallbacks in resolve_card_row_and_images() so Deep Dive inspect-card, micro-rotate, and geometry tools work cleanly on Fast-ID batches before commit."
+        ],
+        "Tests": [
+          "Beta.15 Bug Hunt Regression Suite & Boot Ribbon Check (tests/test_wave3_beta15_bughunt.py, tests/test_ui_boot_smoke.py): Added isolated tests for all Sandbox_Data overlay/COW paths, updater registry isolation, startup maintenance guards, boot sandbox status injection, and Fast-ID batch image resolution.",
+          "Full sys.modules Test-Harness Prod-Path Isolation (tests/test_bughunt_all_endpoints.py, tests/test_ui_boot_smoke.py): Swept all loaded Core/*, cli, launch_tabulas_hub, and updater Path globals into tmp_path inside isolated_bughunt_server and isolated_ui_boot_server to eliminate S3-01 test-harness Prod-root leakage."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.14",
       "date": "2026-12-15",
       "title": "Wave 3 Hotfix: Sandbox Write Redirection & COW Audit, Zero-Choke CMP Vetoes + Per-Card Live Progress, Clean Prod Handoff Env, Live Density Scaling & Nav Stacking Fix",

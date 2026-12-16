@@ -778,7 +778,7 @@ def assert_sandbox_write_allowed(target_path: Path | str) -> Path:
     }
     protected_roots: list[Path] = []
     for b_p in base_cands:
-        for sub in ("Data", "Cache", "Logs", "Inventory", "Checklists", "Incoming_Scans", "Raw_Scans", "_Cards"):
+        for sub in ("Data", "Cache", "Logs", "Inventory", "Checklists", "Incoming_Scans", "Raw_Scans", "_Cards", "Updates"):
             protected_roots.append(b_p / sub)
     for sl_p in sl_cands:
         protected_roots.append(sl_p)
@@ -1880,11 +1880,20 @@ def ensure_directories():
         ])
 
     for d in dirs_to_create:
+        if is_sandbox_write_redirect_active():
+            try:
+                p_d = Path(os.path.abspath(str(d))).resolve()
+                app_res = Path(os.path.abspath(str(APP_DIR))).resolve()
+                if not (p_d == app_res or _is_subpath(p_d, app_res)):
+                    assert_sandbox_write_allowed(p_d)
+            except Exception:
+                continue
         try:
             d.mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
-    relocate_root_downloaded_files()
+    if not is_sandbox_write_redirect_active():
+        relocate_root_downloaded_files()
 
 
 # ==============================================================================
@@ -2074,8 +2083,8 @@ def case_safe_rename_path(src: Path | str, dst: Path | str) -> bool:
     renames (`foo.jpg` -> `Foo.jpg` or `set_a` -> `Set_A`) via a 2-step unique temp rename.
     Returns True if `dst` exists with the requested exact name after the operation.
     """
-    src_p = Path(src)
-    dst_p = Path(dst)
+    src_p = assert_sandbox_write_allowed(src)
+    dst_p = assert_sandbox_write_allowed(dst)
     if not src_p.exists():
         return False
     try:
@@ -2121,8 +2130,8 @@ def fast_atomic_move_dir_or_file(
     ONLY across different volumes (`EXDEV` / `WinError 17`) or when merging existing dirs.
     Returns `(ok, final_dst_path, warning_or_error)`.
     """
-    src_p = Path(src)
-    dst_p = Path(dst)
+    src_p = assert_sandbox_write_allowed(src)
+    dst_p = assert_sandbox_write_allowed(dst)
     if not src_p.exists():
         return False, None, f"Source path does not exist: {src_p}"
 
@@ -2340,7 +2349,7 @@ def interprocess_file_lock(
     Re-entrant, stale-safe cross-process & multi-thread file lock using atomic `O_CREAT|O_EXCL`.
     Automatically recovers stale locks left by crashed/force-killed workers (dead PID or age > `stale_seconds`).
     """
-    lp = Path(lock_path)
+    lp = assert_sandbox_write_allowed(lock_path)
     lp_parent_s = str(lp.parent)
     if lp_parent_s and not os.path.isdir(lp_parent_s):
         lp.parent.mkdir(parents=True, exist_ok=True)
@@ -2649,6 +2658,14 @@ _SANDBOX_EXCLUDED_NAMES = frozenset({
     "LEGACY_SET_TEMPLATES_DIR",
     "SET_LIBRARY_ROOT",
     "REFERENCE_TEMPLATES_DIR",
+    "CACHE_LIBRARY_DIR",
+    "SET_LIBRARY_CACHE_DIR",
+    "CACHE_CATALOGS_DIR",
+    "NEURAL_MODELS_DIR",
+    "NEURAL_EMBEDDINGS_CACHE_FILE",
+    "FEATURE_CACHE_FILE",
+    "DEAD_BACKS_CACHE_PATH",
+    "DEAD_FRONTS_CACHE_PATH",
 })
 
 # Heavy reference assets read directly from Prod (read-only) in Hybrid Dev/Sandbox overlay mode
@@ -2690,6 +2707,9 @@ def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[P
             (base / "Cache" / "System", sb / "Cache" / "System"),
             (base / "Cache" / "Grading_Diagnostics", sb / "Cache" / "Grading_Diagnostics"),
             (base / "Cache" / "Grading_Feedback", sb / "Cache" / "Grading_Feedback"),
+            (base / "Cache" / "Library", sb / "Cache" / "Library"),
+            (base / "Cache", sb / "Cache"),
+            (base / "Updates", sb / "Updates"),
             (base / "Logs", sb / "Logs"),
             (base / "Inventory", sb / "Inventory"),
             (base / "Checklists", sb / "Checklists"),
@@ -2701,6 +2721,7 @@ def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[P
         pairs.extend([
             (sl_root / "_My_Collection", sb / "_My_Collection"),
             (sl_root / "Unprocessed_Cards", sb / "Unprocessed_Cards"),
+            (sl_root / "Reference_Library", sb / "Reference_Library"),
         ])
     for arc_root in arc_roots:
         pairs.append((arc_root, sb / "Archive"))
@@ -2751,7 +2772,48 @@ def _apply_sandbox_path_redirection() -> list[str]:
         if sb_p is not None and g.get(name) != sb_p:
             g[name] = sb_p
             changed.append(name)
+    if "DAILY_LOGS_ROOT" in changed or overlay or is_sandbox_write_redirect_active():
+        eff_dl = Path(g.get("DAILY_LOGS_ROOT") or DAILY_LOGS_ROOT)
+        g["LEGACY_DAILY_LOGS_ROOTS"] = [eff_dl / "Logs"]
     return changed
+
+
+def get_sandbox_checklist_overlay_path(sandbox_root: Optional[Path] = None) -> Path:
+    """Returns `<Sandbox_Data>/Data/Checklists_and_Resources/Sandbox_Checklist_Overlay.csv`."""
+    return _resolve_sandbox_data_dir(sandbox_root) / "Data" / "Checklists_and_Resources" / "Sandbox_Checklist_Overlay.csv"
+
+
+def get_sandbox_directory_overlay_path(sandbox_root: Optional[Path] = None) -> Path:
+    """Returns `<Sandbox_Data>/Data/Checklists_and_Resources/Sandbox_TCDB_Set_Directory_Overlay.csv`."""
+    return _resolve_sandbox_data_dir(sandbox_root) / "Data" / "Checklists_and_Resources" / "Sandbox_TCDB_Set_Directory_Overlay.csv"
+
+
+def get_set_checklists_read_dirs(sandbox_root: Optional[Path] = None) -> list[Path]:
+    """
+    Returns ordered directories to search for per-set checklist CSVs.
+    In sandbox mode: `[Sandbox Set_Checklists, Prod Set_Checklists]` (deduplicated).
+    """
+    prod_d = Path(globals().get("SET_CHECKLISTS_DIR") or SET_CHECKLISTS_DIR)
+    if not is_sandbox_write_redirect_active():
+        return [prod_d]
+    sb_d = resolve_sandbox_write_path(prod_d, sandbox_root=sandbox_root)
+    if sb_d != prod_d:
+        return [sb_d, prod_d]
+    return [prod_d]
+
+
+def get_reference_templates_read_dirs(sandbox_root: Optional[Path] = None) -> list[Path]:
+    """
+    Returns ordered directories to search for Reference_Library templates.
+    In sandbox mode: `[Sandbox Reference_Library, Prod Reference_Library]` (deduplicated).
+    """
+    prod_d = Path(globals().get("REFERENCE_TEMPLATES_DIR") or REFERENCE_TEMPLATES_DIR)
+    if not is_sandbox_write_redirect_active():
+        return [prod_d]
+    sb_d = resolve_sandbox_write_path(prod_d, sandbox_root=sandbox_root)
+    if sb_d != prod_d:
+        return [sb_d, prod_d]
+    return [prod_d]
 
 
 def get_sandbox_seed_targets(sandbox_root: Optional[Path] = None) -> dict[str, Path]:

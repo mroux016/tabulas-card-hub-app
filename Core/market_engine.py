@@ -63,6 +63,7 @@ from Core.config import (
     ensure_directories,
     format_print_run,
     norm,
+    resolve_sandbox_write_path,
     strip_accents,
 )
 from Core.comp_provenance import (
@@ -332,8 +333,7 @@ def load_grading_tiers_cache() -> dict:
             if isinstance(data, dict) and "PSA" in data and "BGS" in data:
                 sanitized, was_dirty = _sanitize_cached_grading_tiers(data)
                 if was_dirty:
-                    with open(GRADING_TIERS_CACHE_FILE, "w", encoding="utf-8") as fw:
-                        json.dump(sanitized, fw, indent=2)
+                    atomic_write_text(resolve_sandbox_write_path(GRADING_TIERS_CACHE_FILE), json.dumps(sanitized, indent=2), encoding="utf-8")
                 return sanitized
         except Exception:
             pass
@@ -344,8 +344,7 @@ def load_grading_tiers_cache() -> dict:
         "BGS": DEFAULT_DUGOUT_VAULT_TIERS["BGS"],
     }
     try:
-        with open(GRADING_TIERS_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(default_payload, f, indent=2)
+        atomic_write_text(resolve_sandbox_write_path(GRADING_TIERS_CACHE_FILE), json.dumps(default_payload, indent=2), encoding="utf-8")
     except Exception:
         pass
     return default_payload
@@ -436,8 +435,7 @@ def refresh_dugout_vault_grading_tiers(include_collectors_club_bulk: bool = Fals
     cached["source"] = DUGOUT_VAULT_TRACKER_URL
 
     try:
-        with open(GRADING_TIERS_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(cached, f, indent=2)
+        atomic_write_text(resolve_sandbox_write_path(GRADING_TIERS_CACHE_FILE), json.dumps(cached, indent=2), encoding="utf-8")
     except Exception:
         pass
 
@@ -2597,8 +2595,7 @@ def save_market_alert_settings(settings: dict) -> dict:
     ensure_directories()
     curr = load_market_alert_settings()
     curr.update(settings)
-    with open(MARKET_SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(curr, f, indent=2)
+    atomic_write_text(resolve_sandbox_write_path(MARKET_SETTINGS_FILE), json.dumps(curr, indent=2), encoding="utf-8")
     return curr
 
 
@@ -2939,8 +2936,7 @@ def refresh_inventory_market_valuations(
     if new_alerts:
         combined_alerts = (new_alerts + existing_alerts)[:250]
         try:
-            with open(MARKET_ALERTS_FILE, "w", encoding="utf-8") as f:
-                json.dump(combined_alerts, f, indent=2)
+            atomic_write_text(resolve_sandbox_write_path(MARKET_ALERTS_FILE), json.dumps(combined_alerts, indent=2), encoding="utf-8")
         except Exception:
             pass
         if settings.get("email_enabled"):
@@ -3000,7 +2996,7 @@ def record_collection_value_snapshot(inv_df: pd.DataFrame, persist_to_disk: bool
             except Exception:
                 pass
         try:
-            hist_df.to_csv(COLLECTION_HISTORY_FILE, index=False, encoding="utf-8-sig")
+            atomic_write_text(resolve_sandbox_write_path(COLLECTION_HISTORY_FILE), hist_df.to_csv(index=False), encoding="utf-8-sig")
         except Exception:
             pass
     return snap
