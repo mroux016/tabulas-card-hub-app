@@ -1030,8 +1030,9 @@ def _compute_checkpoints_revision() -> str:
     import Core.config as _cfg
 
     h = hashlib.sha1()
-    h.update(f"c={_get_revision_counter('checkpoints')}".encode("utf-8"))
+    h.update(f"c={_get_revision_counter('checkpoints')}|ln={_get_revision_counter('lanes')}".encode("utf-8"))
     logs_base = Path(getattr(_cfg, "LOGS_DIR", LOGS_DIR))
+    sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", CACHE_SYSTEM_DIR))
     cp_dir = logs_base / "checkpoints"
     if cp_dir.is_dir():
         try:
@@ -1047,7 +1048,106 @@ def _compute_checkpoints_revision() -> str:
                     pass
         except OSError:
             pass
+    for scan_d in dict.fromkeys([sys_dir, logs_base]):
+        if scan_d.is_dir():
+            try:
+                state_items = sorted(
+                    (e for e in os.scandir(scan_d) if e.name.startswith("job_state_") and e.name.endswith(".json")),
+                    key=lambda x: x.name,
+                )
+                for ent in state_items:
+                    try:
+                        st = ent.stat()
+                        h.update(f"|st:{ent.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
     return f"cp-{_get_revision_counter('checkpoints')}-{h.hexdigest()[:16]}"
+
+
+_ACTIVE_CHECKPOINT_SUPPRESS_STATUSES = frozenset({"RUNNING", "RESUMING"})
+
+
+def _filter_checkpoints_for_active_lanes(
+    checkpoints: list[dict],
+    lane_states: Optional[dict[str, dict]] = None,
+) -> list[dict]:
+    """Suppress resumable checkpoints whose lane is currently RUNNING or RESUMING."""
+    if lane_states is None:
+        try:
+            import cli
+
+            lane_states = cli.get_all_lanes_state()
+        except Exception:
+            lane_states = {}
+    active_lanes: set[str] = set()
+    active_cp_ids: set[str] = set()
+    if isinstance(lane_states, dict):
+        for lk, st in lane_states.items():
+            if not isinstance(st, dict):
+                continue
+            status_u = str(st.get("status") or "").strip().upper()
+            is_paused = bool(st.get("is_paused", False))
+            if status_u in _ACTIVE_CHECKPOINT_SUPPRESS_STATUSES and not is_paused:
+                lk_s = str(lk or "").strip()
+                if lk_s:
+                    active_lanes.add(lk_s)
+                st_lane = str(st.get("lane") or "").strip()
+                if st_lane:
+                    active_lanes.add(st_lane)
+                st_cp = str(st.get("checkpoint_id") or "").strip()
+                if st_cp:
+                    active_cp_ids.add(st_cp)
+    out: list[dict] = []
+    for cp in (checkpoints or []):
+        if not isinstance(cp, dict):
+            continue
+        cp_lane = str(cp.get("lane") or "").strip()
+        cp_id = str(cp.get("checkpoint_id") or "").strip()
+        if cp_lane and cp_lane in active_lanes:
+            continue
+        if cp_id and cp_id in active_cp_ids:
+            continue
+        out.append(cp)
+    return out
+
+
+def _list_active_resumable_checkpoints(lane_states: Optional[dict[str, dict]] = None) -> list[dict]:
+    from Core.job_checkpoints import list_resumable_checkpoints
+
+    return _filter_checkpoints_for_active_lanes(list_resumable_checkpoints(), lane_states=lane_states)
+
+
+def _dismiss_resumable_checkpoints_for_lane(
+    lane: str,
+    checkpoint_id: str = "",
+    job_type: str = "",
+) -> list[str]:
+    """Mark any resumable checkpoints matching a resumed lane/job_type as resumed."""
+    from Core.job_checkpoints import list_resumable_checkpoints, mark_checkpoint_resumed
+
+    dismissed: list[str] = []
+    target_lane = str(lane or "").strip()
+    explicit_cp = str(checkpoint_id or "").strip()
+    target_jt = str(job_type or "").strip()
+    if explicit_cp and mark_checkpoint_resumed(explicit_cp):
+        dismissed.append(explicit_cp)
+    for cp in list_resumable_checkpoints():
+        if not isinstance(cp, dict):
+            continue
+        cid = str(cp.get("checkpoint_id") or "").strip()
+        if not cid or cid in dismissed:
+            continue
+        cp_lane = str(cp.get("lane") or "").strip()
+        cp_jt = str(cp.get("job_type") or "").strip()
+        matched = bool(
+            (target_lane and cp_lane == target_lane)
+            or (target_jt and not cp_lane and cp_jt == target_jt)
+        )
+        if matched and mark_checkpoint_resumed(cid):
+            dismissed.append(cid)
+    return dismissed
 
 
 def _compute_status_revision() -> str:
@@ -4251,6 +4351,8 @@ def _get_live_lanes_and_logs() -> dict:
             else:
                 _st_ps["prior_session"] = False
 
+        resumable_cps = _filter_checkpoints_for_active_lanes(resumable_cps, lane_states=safe_states)
+
         return {
             "lanes": safe_states,
             "logs": logs_by_lane,
@@ -4267,8 +4369,7 @@ def _get_live_lanes_and_logs() -> dict:
     except Exception as e:
         resumable_cps_err: list[dict] = []
         try:
-            from Core.job_checkpoints import list_resumable_checkpoints
-            resumable_cps_err = list_resumable_checkpoints()
+            resumable_cps_err = _list_active_resumable_checkpoints()
         except Exception:
             resumable_cps_err = []
         return {
@@ -7109,11 +7210,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/jobs/checkpoints":
-            from Core.job_checkpoints import list_resumable_checkpoints
             rev_cp = _compute_checkpoints_revision()
             if self._check_etag_304(rev_cp):
                 return
-            self._send_json_with_etag({"success": True, "revision": rev_cp, "checkpoints": list_resumable_checkpoints()}, no_cache=True, etag=rev_cp)
+            self._send_json_with_etag({"success": True, "revision": rev_cp, "checkpoints": _list_active_resumable_checkpoints()}, no_cache=True, etag=rev_cp)
             return
 
         if route == "/api/config/tracked-sets":
@@ -12830,7 +12930,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             from Core.health_checks import get_job_for_lane, resolve_job_lane
 
             target_lane_res = resolve_job_lane(payload)
+            st_before = cli.get_active_job_state(lane=target_lane_res) or {}
             cli.resume_active_job(lane=target_lane_res)
+            dismissed_cp_ids = _dismiss_resumable_checkpoints_for_lane(
+                target_lane_res,
+                checkpoint_id=str(payload.get("checkpoint_id") or st_before.get("checkpoint_id") or ""),
+                job_type=str(payload.get("job_type") or st_before.get("job_type") or ""),
+            )
             _bump_revision("lanes")
             _bump_revision("checkpoints")
             _log_worker_event_safe("job_resume", lane=target_lane_res)
@@ -12838,13 +12944,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "success": True,
                 "lane": target_lane_res,
+                "dismissed_checkpoint_ids": dismissed_cp_ids,
+                "checkpoints": _list_active_resumable_checkpoints(),
                 "job": get_job_for_lane(target_lane_res, cli_mod=cli),
                 "lanes": _get_live_lanes_and_logs(),
             })
             return
 
         if route == "/api/jobs/resume-checkpoint" and isinstance(payload, dict):
-            from Core.job_checkpoints import list_resumable_checkpoints, load_job_checkpoint, mark_checkpoint_resumed
+            from Core.job_checkpoints import load_job_checkpoint, mark_checkpoint_resumed
             import cli
 
             cp_id = str(payload.get("checkpoint_id") or "").strip()
@@ -12868,7 +12976,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 pid_cur = int(st_cur.get("pid", 0) or 0)
                 if st_cur.get("status") == "PAUSED" and pid_cur > 0 and cli._is_pid_running(pid_cur):
                     cli.resume_active_job(lane=cp_lane)
-                    mark_checkpoint_resumed(cp_id)
+                    _dismiss_resumable_checkpoints_for_lane(cp_lane, checkpoint_id=cp_id, job_type=cp_job_type)
                     _bump_revision("checkpoints")
                     _bump_revision("lanes")
                     _log_worker_event_safe(
@@ -12884,7 +12992,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "in_place": True,
                         "checkpoint_id": cp_id,
                         "dismissed_checkpoint_id": cp_id,
-                        "checkpoints": list_resumable_checkpoints(),
+                        "checkpoints": _list_active_resumable_checkpoints(),
                         "lane": cp_lane,
                         "lanes": _get_live_lanes_and_logs(),
                     })
@@ -12916,7 +13024,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "resumed": True,
                     "checkpoint_id": cp_id,
                     "dismissed_checkpoint_id": cp_id,
-                    "checkpoints": list_resumable_checkpoints(),
+                    "checkpoints": _list_active_resumable_checkpoints(),
                     **started_rec,
                     "lanes": _get_live_lanes_and_logs(),
                 })
@@ -12954,14 +13062,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "resumed": True,
                 "checkpoint_id": cp_id,
                 "dismissed_checkpoint_id": cp_id,
-                "checkpoints": list_resumable_checkpoints(),
+                "checkpoints": _list_active_resumable_checkpoints(),
                 **res_job,
                 "lanes": _get_live_lanes_and_logs(),
             })
             return
 
         if route == "/api/jobs/discard-checkpoint" and isinstance(payload, dict):
-            from Core.job_checkpoints import delete_job_checkpoint, list_resumable_checkpoints
+            from Core.job_checkpoints import delete_job_checkpoint
 
             cp_id = str(payload.get("checkpoint_id") or "").strip()
             if not cp_id:
@@ -12974,7 +13082,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "deleted": bool(deleted),
                 "checkpoint_id": cp_id,
-                "checkpoints": list_resumable_checkpoints(),
+                "checkpoints": _list_active_resumable_checkpoints(),
                 "lanes": _get_live_lanes_and_logs(),
             })
             return

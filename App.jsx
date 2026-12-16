@@ -326,12 +326,12 @@ const UI_TEXT_SIZE_STORAGE_KEY = 'tabulas_text_size_v1';
 const UI_DENSITY_STORAGE_KEY = 'tabulas_ui_density_v1';
 
 const UI_TEXT_SIZE_OPTIONS = Object.freeze([
-  { id: 'auto', label: 'Auto', desc: 'Responsive (13.5px compact → 16px wide)' },
-  { id: 'xs', label: 'XS (12px)', desc: '12px base' },
-  { id: 's', label: 'S (13.5px)', desc: '13.5px base' },
-  { id: 'm', label: 'M (15px)', desc: '15px base' },
-  { id: 'l', label: 'L (16.5px)', desc: '16.5px base' },
-  { id: 'xl', label: 'XL (18px)', desc: '18px base' },
+  { id: 'auto', label: 'Auto', shortLabel: 'Auto', previewPx: 14, desc: 'Responsive default (13.5px compact → 16px wide)' },
+  { id: 'xs', label: 'XS', shortLabel: 'XS', previewPx: 12, desc: 'Extra Small — 12px base' },
+  { id: 's', label: 'S', shortLabel: 'S', previewPx: 13.5, desc: 'Small — 13.5px base' },
+  { id: 'm', label: 'M', shortLabel: 'M', previewPx: 15, desc: 'Medium — 15px base' },
+  { id: 'l', label: 'L', shortLabel: 'L', previewPx: 16.5, desc: 'Large — 16.5px base' },
+  { id: 'xl', label: 'XL', shortLabel: 'XL', previewPx: 18, desc: 'Extra Large — 18px base' },
 ]);
 
 const UI_DENSITY_OPTIONS = Object.freeze([
@@ -27257,6 +27257,8 @@ function App() {
   const [showNotifPopup, setShowNotifPopup] = useState(false);
   const [activeToasts, setActiveToasts] = useState([]);
   const notifContainerRef = useRef(null);
+  const [showDisplayPopover, setShowDisplayPopover] = useState(false);
+  const displayPopoverRef = useRef(null);
 
   const pushNotification = useCallback((title, message, category = 'System', severity = 'info', extra = {}) => {
     const nowMs = Date.now();
@@ -27416,6 +27418,8 @@ function App() {
   const [guidedUndoBusy, setGuidedUndoBusy] = useState(false);
   const [guidedSplitBusyBySku, setGuidedSplitBusyBySku] = useState({});
   const dismissedCheckpointIdsRef = useRef(new Map());
+  const resumableCheckpointsRef = useRef([]);
+  resumableCheckpointsRef.current = resumableCheckpoints;
 
   const filterDismissedCheckpoints = useCallback((list) => {
     if (!Array.isArray(list)) return [];
@@ -27427,14 +27431,118 @@ function App() {
     return list.filter((item) => item && !map.has(item.checkpoint_id));
   }, []);
 
+  const filterCheckpointsByActiveLanes = useCallback((list, lanesMap) => {
+    if (!Array.isArray(list)) return [];
+    if (!lanesMap || typeof lanesMap !== 'object') return list;
+    const activeLanes = new Set();
+    const activeCpIds = new Set();
+    Object.entries(lanesMap).forEach(([lk, st]) => {
+      if (!st || typeof st !== 'object') return;
+      const statusU = String(st.status || '').trim().toUpperCase();
+      if ((statusU === 'RUNNING' || statusU === 'RESUMING') && !st.is_paused) {
+        if (lk) activeLanes.add(String(lk).trim());
+        if (st.lane) activeLanes.add(String(st.lane).trim());
+        if (st.checkpoint_id) activeCpIds.add(String(st.checkpoint_id).trim());
+      }
+    });
+    return list.filter((item) => {
+      if (!item) return false;
+      const cpLane = String(item.lane || '').trim();
+      const cpId = String(item.checkpoint_id || '').trim();
+      if (cpLane && activeLanes.has(cpLane)) return false;
+      if (cpId && activeCpIds.has(cpId)) return false;
+      return true;
+    });
+  }, []);
+
+  const optimisticallyDismissCheckpointsForLane = useCallback((laneKey, jobType = '') => {
+    const targetLane = String(laneKey || '').trim();
+    const targetJt = String(jobType || '').trim();
+    const current = Array.isArray(resumableCheckpointsRef.current) ? resumableCheckpointsRef.current : [];
+    const removed = current.filter((item) => {
+      if (!item || !item.checkpoint_id) return false;
+      const cpLane = String(item.lane || '').trim();
+      const cpJt = String(item.job_type || '').trim();
+      return (targetLane && cpLane === targetLane) || (targetJt && !cpLane && cpJt === targetJt);
+    });
+    if (removed.length > 0) {
+      const exp = Date.now() + 20000;
+      const removedIds = new Set();
+      removed.forEach((item) => {
+        dismissedCheckpointIdsRef.current.set(item.checkpoint_id, exp);
+        removedIds.add(item.checkpoint_id);
+      });
+      setResumableCheckpoints((prev) => prev.filter((item) => !removedIds.has(item?.checkpoint_id)));
+    }
+    return removed;
+  }, []);
+
+  const restoreOptimisticCheckpoints = useCallback((removedItems) => {
+    if (!Array.isArray(removedItems) || removedItems.length === 0) return;
+    removedItems.forEach((item) => {
+      if (item?.checkpoint_id) dismissedCheckpointIdsRef.current.delete(item.checkpoint_id);
+    });
+    setResumableCheckpoints((prev) => {
+      const existing = new Set(prev.map((x) => x?.checkpoint_id).filter(Boolean));
+      const toRestore = removedItems.filter((x) => x?.checkpoint_id && !existing.has(x.checkpoint_id));
+      return toRestore.length > 0 ? [...toRestore, ...prev] : prev;
+    });
+  }, []);
+
   const syncLanesPayload = (lanesData) => {
     if (!lanesData || typeof lanesData !== 'object') return;
     if (lanesData.lanes) setLiveLanes(lanesData.lanes);
     if (lanesData.logs) setLiveLogs(lanesData.logs);
     if (Array.isArray(lanesData.inline_tasks)) setLiveInlineTasks(lanesData.inline_tasks);
     if (Array.isArray(lanesData.resumable_checkpoints)) {
-      setResumableCheckpoints(filterDismissedCheckpoints(lanesData.resumable_checkpoints));
+      setResumableCheckpoints(
+        filterCheckpointsByActiveLanes(
+          filterDismissedCheckpoints(lanesData.resumable_checkpoints),
+          lanesData.lanes
+        )
+      );
     }
+  };
+
+  const handleResumeLane = (laneKey) => {
+    if (!laneKey) return;
+    const pausedJobForLane = (liveJobsState?.jobs || []).find(
+      (j) => j && j.lane === laneKey && String(j.status || '').toLowerCase() === 'paused'
+    );
+    const removedCps = optimisticallyDismissCheckpointsForLane(
+      laneKey,
+      pausedJobForLane?.job_type || liveLanes?.[laneKey]?.job_type || ''
+    );
+    setLanePendingAction((prev) => ({ ...prev, [laneKey]: 'resuming' }));
+    fetch(`${NODE_API_BASE}/jobs/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pausedJobForLane?.job_id ? { lane: laneKey, job_id: pausedJobForLane.job_id } : { lane: laneKey }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          restoreOptimisticCheckpoints(removedCps);
+          pushNotification('Resume Failed', res?.error || `HTTP ${status} resuming ${laneKey}.`, 'Worker', 'error');
+          return;
+        }
+        if (res?.job) syncLiveJobInState(res.job);
+        if (res?.lanes) syncLanesPayload(res.lanes);
+        if (Array.isArray(res?.checkpoints)) {
+          setResumableCheckpoints(filterDismissedCheckpoints(res.checkpoints));
+        }
+      })
+      .catch((err) => {
+        restoreOptimisticCheckpoints(removedCps);
+        pushNotification('Resume Failed', err?.message || `Could not resume worker ${laneKey}.`, 'Worker', 'error');
+      })
+      .finally(() => {
+        setLanePendingAction((prev) => {
+          const next = { ...prev };
+          delete next[laneKey];
+          return next;
+        });
+      });
   };
 
   const handlePauseLane = (laneKey) => {
@@ -27497,9 +27605,11 @@ function App() {
   const handleResumeCheckpoint = (cp) => {
     const cpId = cp?.checkpoint_id;
     if (!cpId) return;
-    // Optimistically dismiss checkpoint immediately (0ms latency) and guard against in-flight polls
+    // Optimistically dismiss checkpoint (and any sibling checkpoint on the same lane) immediately
+    const siblingRemoved = cp?.lane ? optimisticallyDismissCheckpointsForLane(cp.lane, cp.job_type || '') : [];
     dismissedCheckpointIdsRef.current.set(cpId, Date.now() + 20000);
     setResumableCheckpoints((prev) => prev.filter((item) => item?.checkpoint_id !== cpId));
+    const rollbackList = siblingRemoved.some((x) => x?.checkpoint_id === cpId) ? siblingRemoved : [cp, ...siblingRemoved];
     setCheckpointActionBusy((prev) => ({ ...prev, [cpId]: 'resuming' }));
     fetch(`${NODE_API_BASE}/jobs/resume-checkpoint`, {
       method: 'POST',
@@ -27509,8 +27619,7 @@ function App() {
       .then((r) => r.json())
       .then((res) => {
         if (!res || !res.success) {
-          dismissedCheckpointIdsRef.current.delete(cpId);
-          setResumableCheckpoints((prev) => (prev.some((x) => x?.checkpoint_id === cpId) ? prev : [cp, ...prev]));
+          restoreOptimisticCheckpoints(rollbackList);
           pushNotification('Resume Error', res?.error || 'Could not resume checkpoint.', 'Task Monitor', 'error');
           return;
         }
@@ -27526,8 +27635,7 @@ function App() {
         );
       })
       .catch((err) => {
-        dismissedCheckpointIdsRef.current.delete(cpId);
-        setResumableCheckpoints((prev) => (prev.some((x) => x?.checkpoint_id === cpId) ? prev : [cp, ...prev]));
+        restoreOptimisticCheckpoints(rollbackList);
         pushNotification('Resume Error', err?.message || 'Network error resuming checkpoint.', 'Task Monitor', 'error');
       })
       .finally(() => {
@@ -29862,19 +29970,45 @@ function App() {
   const [computeStatus, setComputeStatus] = useState(null);
   const [computeBench, setComputeBench] = useState(null);
   const [runningComputeBench, setRunningComputeBench] = useState(false);
-  const [scraperSettings, setScraperSettings] = useState({ scraper_proxy_pool: [] });
+  const [scraperSettings, setScraperSettings] = useState({ scraper_proxy_pool: [], include_direct_in_rotation: true });
   const [proxyPoolText, setProxyPoolText] = useState('');
   const [savingScraperSettings, setSavingScraperSettings] = useState(false);
   const [proxyStatuses, setProxyStatuses] = useState([]);
+  const [proxyStatusMeta, setProxyStatusMeta] = useState({
+    include_direct_in_rotation: true,
+    all_quarantined: false,
+    all_web_quarantined: false,
+    all_images_quarantined: false,
+    min_cooldown_remaining_s: 0,
+  });
   const [restartingProxies, setRestartingProxies] = useState(false);
-  const refreshProxyStatus = () => {
-    fetch(`${NODE_API_BASE}/scraper/proxies/status`)
+  const [runningLogDigestNow, setRunningLogDigestNow] = useState(false);
+  const [recentLogDigests, setRecentLogDigests] = useState([]);
+  const refreshProxyStatus = useCallback((forceRefresh = false) => {
+    fetch(`${NODE_API_BASE}/scraper/proxies/status${forceRefresh ? '?refresh=true' : ''}`)
       .then((r) => r.json())
       .then((st) => {
-        if (st && Array.isArray(st.results)) setProxyStatuses(st.results);
+        if (st && typeof st === 'object') {
+          if (Array.isArray(st.results)) setProxyStatuses(st.results);
+          setProxyStatusMeta({
+            include_direct_in_rotation: st.include_direct_in_rotation !== false,
+            all_quarantined: Boolean(st.all_quarantined),
+            all_web_quarantined: Boolean(st.all_web_quarantined),
+            all_images_quarantined: Boolean(st.all_images_quarantined),
+            min_cooldown_remaining_s: Number(st.min_cooldown_remaining_s || 0),
+          });
+        }
       })
       .catch(() => {});
-  };
+  }, []);
+  const refreshRecentLogDigests = useCallback(() => {
+    fetch(`${NODE_API_BASE}/logs/digests`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d && Array.isArray(d.digests)) setRecentLogDigests(d.digests);
+      })
+      .catch(() => {});
+  }, []);
   const toggleSettingsMod = (modKey, prop) => {
     setSettingsLayout((prev) => ({
       ...prev,
@@ -29951,6 +30085,49 @@ function App() {
       .catch((e) => pushNotification('Maintenance Run Error', e.message || 'Request failed', 'Scheduler', 'error'))
       .finally(() => setRunningMaintTask(''));
   };
+
+  const handleRunLogDigestNow = () => {
+    const dailyCfg = (maintenanceSchedule && maintenanceSchedule.tasks && maintenanceSchedule.tasks.daily_log_digest) || {};
+    setRunningLogDigestNow(true);
+    fetch(`${NODE_API_BASE}/logs/digest/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'today',
+        sync_to_gdrive: dailyCfg.sync_to_gdrive !== false,
+        gdrive_sync_dir: dailyCfg.gdrive_sync_dir ?? '',
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false || res?.ok === false) {
+          pushNotification('Log Digest Failed', res?.error || res?.message || `HTTP ${status}`, 'Scheduler', 'error');
+          return;
+        }
+        const firstOut = (Array.isArray(res?.distilled) && res.distilled[0]?.output_path) || res?.digests_dir || '';
+        const gd = res?.gdrive || {};
+        const driveStatus = gd.synced
+          ? `Drive synced (${Array.isArray(gd.copied_files) ? gd.copied_files.length : 0} file(s))`
+          : (gd.offline ? 'Drive offline (queued)' : (gd.message || 'Drive sync disabled'));
+        const detailParts = [];
+        if (firstOut) detailParts.push(`Output: ${firstOut}`);
+        detailParts.push(driveStatus);
+        if (res?.message) detailParts.push(res.message);
+        pushNotification('Log Digest Complete', detailParts.join(' • '), 'Scheduler', 'success');
+        refreshRecentLogDigests();
+        refreshMaintenanceSchedule();
+      })
+      .catch((e) => pushNotification('Log Digest Error', e?.message || 'Request failed', 'Scheduler', 'error'))
+      .finally(() => setRunningLogDigestNow(false));
+  };
+
+  useEffect(() => {
+    if (activePage === 'general_settings' && settingsCategory === 'integrations') {
+      refreshProxyStatus(false);
+      refreshRecentLogDigests();
+      refreshMaintenanceSchedule();
+    }
+  }, [activePage, settingsCategory, refreshProxyStatus, refreshRecentLogDigests]);
 
   const refreshComputeStatus = (forceRefresh = false) => {
     fetch(`${NODE_API_BASE}/compute/status${forceRefresh ? '?refresh=true' : ''}`)
@@ -30407,11 +30584,13 @@ function App() {
       .then((r) => r.json())
       .then((d) => {
         if (d && d.settings) {
-          setScraperSettings(d.settings);
+          setScraperSettings({
+            ...d.settings,
+            include_direct_in_rotation: d.settings.include_direct_in_rotation !== false,
+          });
           const pool = Array.isArray(d.settings.scraper_proxy_pool) ? d.settings.scraper_proxy_pool : [];
           setProxyPoolText(pool.join('\n'));
-          if (pool.length > 0) refreshProxyStatus();
-          else setProxyStatuses([]);
+          refreshProxyStatus(false);
         }
       })
       .catch(() => {});
@@ -31154,6 +31333,9 @@ function App() {
       lane: jobObj.lane || 'slot_1',
     };
     const isPause = action === 'pause';
+    const removedCps = isPause
+      ? []
+      : optimisticallyDismissCheckpointsForLane(bodyPayload.lane, jobObj.job_type || '');
     const promise = isPause
       ? fetch(`${NODE_API_BASE}/jobs/pause`, {
           method: 'POST',
@@ -31169,6 +31351,7 @@ function App() {
       .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
       .then(({ ok, status, res }) => {
         if (!ok || res?.ok === false || res?.success === false) {
+          if (!isPause) restoreOptimisticCheckpoints(removedCps);
           pushNotification(
             isPause ? 'Pause Failed' : 'Resume Failed',
             res?.message || res?.error || `HTTP ${status}`,
@@ -31179,8 +31362,12 @@ function App() {
         }
         if (res?.job) syncLiveJobInState(res.job);
         if (res?.lanes) syncLanesPayload(res.lanes);
+        if (!isPause && Array.isArray(res?.checkpoints)) {
+          setResumableCheckpoints(filterDismissedCheckpoints(res.checkpoints));
+        }
       })
       .catch((err) => {
+        if (!isPause) restoreOptimisticCheckpoints(removedCps);
         pushNotification(
           isPause ? 'Pause Failed' : 'Resume Failed',
           err?.message || 'Request failed.',
@@ -31189,7 +31376,7 @@ function App() {
         );
       })
       .finally(() => setLiveJobActionBusy(false));
-  }, [liveJobActionBusy, syncLiveJobInState]);
+  }, [liveJobActionBusy, syncLiveJobInState, optimisticallyDismissCheckpointsForLane, restoreOptimisticCheckpoints, filterDismissedCheckpoints]);
 
   useEffect(() => {
     fetchSandboxStatus();
@@ -33365,28 +33552,14 @@ function App() {
                         )}
                         {isPaused && (
                           <button
+                            disabled={Boolean(lanePendingAction[lk])}
                             onClick={(e) => {
                               e.stopPropagation();
-                              const pausedJobForLane = (liveJobsState?.jobs || []).find((j) => j && j.lane === lk && String(j.status || '').toLowerCase() === 'paused');
-                              fetch(`${NODE_API_BASE}/jobs/resume`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify(pausedJobForLane?.job_id ? { lane: lk, job_id: pausedJobForLane.job_id } : { lane: lk }),
-                              })
-                                .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
-                                .then(({ ok, status, res }) => {
-                                  if (!ok || res?.success === false) {
-                                    pushNotification('Resume Failed', res?.error || `HTTP ${status} resuming ${lk}.`, 'Worker', 'error');
-                                    return;
-                                  }
-                                  if (res?.job) syncLiveJobInState(res.job);
-                                  if (res?.lanes) syncLanesPayload(res.lanes);
-                                })
-                                .catch((err) => pushNotification('Resume Failed', err?.message || `Could not resume worker ${lk}.`, 'Worker', 'error'));
+                              handleResumeLane(lk);
                             }}
-                            className="px-2.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-500 font-extrabold shadow-sm shrink-0"
+                            className="px-2.5 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-60 font-extrabold shadow-sm shrink-0"
                           >
-                            ▶️ Resume
+                            {lanePendingAction[lk] === 'resuming' ? '⏳ Resuming...' : '▶️ Resume'}
                           </button>
                         )}
                         <button
@@ -34458,10 +34631,14 @@ function App() {
                 ⏳ {restartStatusMsg || 'Restarting server...'}
               </span>
             )}
-            {devMode && (
+            {(isDevCodeEnv || isSandboxActive) && (
               <button
                 type="button"
-                onClick={() => setActivePage('dev_tools')}
+                data-testid="header-dev-btn"
+                onClick={() => {
+                  if (!devMode) toggleDevMode(true);
+                  setActivePage('dev_tools');
+                }}
                 title="Open Developer Tools & Inventory Integrity Auditor"
                 className={`h-10 px-2.5 rounded-2xl border text-xs font-bold flex items-center gap-1 transition ${
                   activePage === 'dev_tools'
@@ -34586,37 +34763,123 @@ function App() {
                 {showMonitor ? '▶️ Hide Monitor' : `🖥️ Monitor${anyLaneRunning ? ' (Live)' : ''}`}
               </button>
             )}
-            {!showEnvBanner && sandboxStatus?.can_switch_dev && (
+            <div ref={displayPopoverRef} className="relative shrink-0">
               <button
                 type="button"
-                data-testid="header-switch-dev-btn"
-                disabled={envSwitchBusy}
-                onClick={() => handleSwitchEnvironment('dev', false)}
-                title="Switch to App_Sandbox in Hybrid Dev/Sandbox Mode"
-                className="px-2.5 py-1 rounded-xl bg-fuchsia-950/85 hover:bg-fuchsia-900 border border-fuchsia-600/70 text-fuchsia-200 text-[11px] font-bold shrink-0 disabled:opacity-50"
+                data-testid="header-display-dropdown-btn"
+                aria-haspopup="dialog"
+                aria-expanded={showDisplayPopover}
+                onClick={() => setShowDisplayPopover((prev) => !prev)}
+                title="Display: Spacing & Text Size"
+                style={{ height: '34px', fontSize: '12px', lineHeight: 1 }}
+                className={`inline-flex items-center gap-1.5 px-2.5 rounded-xl border font-bold transition shrink-0 ${
+                  showDisplayPopover
+                    ? `${skin.accentActive} shadow`
+                    : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200'
+                }`}
               >
-                {envSwitchBusy ? '⏳...' : '🧪 Dev'}
+                <span className="font-extrabold tracking-tight">Aa</span>
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" className="opacity-85 shrink-0">
+                  <path d="M1.5 3h9M1.5 6h9M1.5 9h6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+                <span className="text-[10px] opacity-80">▾</span>
               </button>
-            )}
-            <div
-              data-testid="header-ui-density-control"
-              title="UI Layout Density (Compact / Standard / Comfortable)"
-              className="hidden sm:inline-flex items-center rounded-xl bg-slate-900/90 border border-slate-700 p-0.5 shrink-0"
-            >
-              {UI_DENSITY_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  data-header-density-option={opt.id}
-                  onClick={() => changeUiDensity(opt.id)}
-                  title={`${opt.label} Density — ${opt.desc}`}
-                  className={`px-1.5 py-0.5 rounded-lg text-[10px] font-bold transition ${
-                    uiDensity === opt.id ? `${skin.accentActive} shadow` : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {opt.shortLabel}
-                </button>
-              ))}
+              <FloatingPortalPopover
+                open={showDisplayPopover}
+                onClose={() => setShowDisplayPopover(false)}
+                anchorRef={displayPopoverRef}
+                align="right"
+                minWidth={304}
+                maxWidth={344}
+                preferredMaxHeight={360}
+                className={`${skin.cardBg} border ${skin.border} rounded-2xl shadow-2xl p-3 backdrop-blur-xl`}
+              >
+                <div data-testid="header-display-popover" className="space-y-3" style={{ fontSize: '12px' }}>
+                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/90">
+                    <span className="text-xs font-extrabold text-white tracking-wide">Display</span>
+                    <button
+                      type="button"
+                      data-testid="header-display-reset-btn"
+                      onClick={() => {
+                        changeUiDensity('standard');
+                        changeUiTextSize('auto');
+                      }}
+                      className="text-[11px] font-semibold text-slate-400 hover:text-white underline-offset-2 hover:underline"
+                    >
+                      Reset
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-slate-300">Spacing</span>
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {UI_DENSITY_OPTIONS.find((o) => o.id === uiDensity)?.label || 'Standard'}
+                      </span>
+                    </div>
+                    <div
+                      data-testid="header-display-density-group"
+                      className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-3 gap-1"
+                    >
+                      {UI_DENSITY_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-header-density-option={opt.id}
+                          aria-pressed={uiDensity === opt.id}
+                          onClick={() => changeUiDensity(opt.id)}
+                          title={`${opt.label} Density — ${opt.desc}`}
+                          style={{ minHeight: '32px', fontSize: '12px', lineHeight: 1 }}
+                          className={`inline-flex items-center justify-center rounded-lg px-2 font-bold transition whitespace-nowrap ${
+                            uiDensity === opt.id
+                              ? `${skin.accentActive} shadow`
+                              : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-slate-300">Font Size</span>
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        {UI_TEXT_SIZE_OPTIONS.find((o) => o.id === uiTextSize)?.shortLabel || 'Auto'}
+                      </span>
+                    </div>
+                    <div
+                      data-testid="header-display-text-size-group"
+                      className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-6 gap-1"
+                    >
+                      {UI_TEXT_SIZE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-header-text-size-option={opt.id}
+                          aria-pressed={uiTextSize === opt.id}
+                          onClick={() => changeUiTextSize(opt.id)}
+                          title={opt.desc}
+                          style={{
+                            minHeight: '36px',
+                            fontSize: `${opt.previewPx}px`,
+                            lineHeight: 1,
+                            padding: '0 4px',
+                          }}
+                          className={`inline-flex items-center justify-center rounded-lg font-bold transition whitespace-nowrap ${
+                            uiTextSize === opt.id
+                              ? `${skin.accentActive} shadow`
+                              : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                          }`}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </FloatingPortalPopover>
             </div>
             <button
               type="button"
@@ -43721,6 +43984,7 @@ function App() {
                           <button
                             key={cat.id}
                             type="button"
+                            data-settings-category={cat.id}
                             onClick={() => setSettingsCategory(cat.id)}
                             className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-bold border transition whitespace-nowrap text-left ${
                               isSel
@@ -43766,6 +44030,18 @@ function App() {
                                 <input type="checkbox" checked={devMode} onChange={(e) => toggleDevMode(e.target.checked)} className="w-3.5 h-3.5 accent-fuchsia-500" />
                                 <span>🧪 Developer Mode: {devMode ? 'ON' : 'OFF'}</span>
                               </label>
+                              {!showEnvBanner && sandboxStatus?.can_switch_dev && (
+                                <button
+                                  type="button"
+                                  data-testid="settings-switch-dev-btn"
+                                  disabled={envSwitchBusy}
+                                  onClick={() => handleSwitchEnvironment('dev', false)}
+                                  title="Switch to App_Sandbox in Hybrid Dev/Sandbox Mode"
+                                  className="px-3 py-1.5 rounded-xl bg-fuchsia-950/85 hover:bg-fuchsia-900 border border-fuchsia-600/70 text-xs font-bold text-fuchsia-200 disabled:opacity-50"
+                                >
+                                  {envSwitchBusy ? '⏳ Switching...' : '🧪 Switch to DEV / SANDBOX'}
+                                </button>
+                              )}
                               <button type="button" onClick={() => openHiddenPage('notification_history')} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200">
                                 🔔 Notification History
                               </button>
@@ -43804,22 +44080,29 @@ function App() {
                               </div>
                               <div className="space-y-1.5">
                                 <div className="text-[11px] font-bold text-slate-300">Text Size</div>
-                                <div data-testid="ui-text-size-selector" className="grid grid-cols-3 gap-1.5">
+                                <div data-testid="ui-text-size-selector" className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-6 gap-1">
                                   {UI_TEXT_SIZE_OPTIONS.map((opt) => (
                                     <button
                                       key={opt.id}
                                       type="button"
+                                      data-density-ignore="1"
                                       data-text-size-option={opt.id}
                                       aria-pressed={uiTextSize === opt.id}
                                       onClick={() => changeUiTextSize(opt.id)}
                                       title={opt.desc}
-                                      className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold transition text-center ${
+                                      style={{
+                                        minHeight: '36px',
+                                        fontSize: `${opt.previewPx}px`,
+                                        lineHeight: 1,
+                                        padding: '0 4px',
+                                      }}
+                                      className={`inline-flex items-center justify-center rounded-lg font-bold transition whitespace-nowrap ${
                                         uiTextSize === opt.id
-                                          ? `${skin.accentActive} border-2 shadow`
-                                          : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                                          ? `${skin.accentActive} shadow`
+                                          : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
                                       }`}
                                     >
-                                      {opt.label}
+                                      {opt.shortLabel}
                                     </button>
                                   ))}
                                 </div>
@@ -44177,6 +44460,90 @@ function App() {
                           </table>
                         </div>
                       )}
+                      {!settingsLayout.maintenance?.collapsed && maintenanceSchedule?.tasks?.daily_log_digest && (() => {
+                        const dailyTask = maintenanceSchedule.tasks.daily_log_digest;
+                        const updateDailyTask = (patch) => {
+                          setMaintenanceSchedule((prev) => ({
+                            ...(prev || {}),
+                            tasks: {
+                              ...((prev && prev.tasks) || {}),
+                              daily_log_digest: { ...dailyTask, ...patch },
+                            },
+                          }));
+                        };
+                        return (
+                          <div
+                            data-testid="daily-log-digest-controls"
+                            className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 space-y-2.5 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="font-bold text-teal-200">📜 Daily Log Digest &amp; Google Drive Sync</div>
+                                <div className="text-[10.5px] text-slate-400">
+                                  Distills daily logs into <span className="font-mono text-slate-300">Logs/Digests/YYYYMMDD_tabulas_digest.txt</span> and optionally mirrors to Google Drive.
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                data-testid="run-log-digest-now-btn"
+                                disabled={runningLogDigestNow}
+                                onClick={handleRunLogDigestNow}
+                                className="px-3 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-600 border border-teal-500/70 text-white text-xs font-bold shadow disabled:opacity-50 shrink-0"
+                              >
+                                {runningLogDigestNow ? '⏳ Running Digest...' : '📜 Run Log Digest Now'}
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                              <div className="md:col-span-8">
+                                <label className="block text-[10px] text-slate-400 mb-1">Google Drive Sync Folder</label>
+                                <input
+                                  type="text"
+                                  data-testid="digest-gdrive-sync-dir-input"
+                                  value={dailyTask.gdrive_sync_dir ?? ''}
+                                  onChange={(e) => updateDailyTask({ gdrive_sync_dir: e.target.value })}
+                                  placeholder="G:\My Drive\Tabulas\Log_Digests"
+                                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-200 focus:outline-none focus:border-teal-500"
+                                />
+                              </div>
+                              <div className="md:col-span-4 flex items-center pb-1">
+                                <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 cursor-pointer text-xs text-slate-200 font-semibold w-full">
+                                  <input
+                                    type="checkbox"
+                                    data-testid="digest-sync-to-gdrive-toggle"
+                                    checked={dailyTask.sync_to_gdrive !== false}
+                                    onChange={(e) => updateDailyTask({ sync_to_gdrive: e.target.checked })}
+                                    className="w-3.5 h-3.5 accent-teal-500"
+                                  />
+                                  <span>Sync to Google Drive</span>
+                                </label>
+                              </div>
+                            </div>
+                            {Array.isArray(recentLogDigests) && recentLogDigests.length > 0 && (
+                              <div data-testid="recent-log-digests-list" className="pt-2 border-t border-slate-800/80 space-y-1">
+                                <div className="text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                                  Recent Digests ({recentLogDigests.length})
+                                </div>
+                                <div className="space-y-1 max-h-28 overflow-y-auto">
+                                  {recentLogDigests.slice(0, 5).map((dig) => (
+                                    <div key={dig.name || dig.path} className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-900/80 border border-slate-800 font-mono text-[10.5px]">
+                                      <span className="text-slate-200 truncate">{dig.name || dig.ymd}</span>
+                                      <div className="flex items-center gap-2 shrink-0 text-[10px]">
+                                        <span className="text-slate-400">{dig.size_kb ?? 0} KB</span>
+                                        <span className={Number(dig.error_warn_count || 0) > 0 ? 'text-amber-300' : 'text-emerald-300'}>
+                                          {Number(dig.error_warn_count || 0)} err/warn
+                                        </span>
+                                        <span className={`px-1.5 py-0.5 rounded border ${dig.gdrive_synced_at ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300' : 'bg-slate-800 border-slate-700 text-slate-400'}`}>
+                                          {dig.gdrive_synced_at ? 'Drive ✓' : 'Local'}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* MODULE 4: 3-DRIVE STORAGE ARCHITECTURE & QUICK UTILITIES */}
@@ -44200,7 +44567,10 @@ function App() {
                     </div>
 
                     {/* MODULE 4A: SCRAPER NETWORK & LOCAL PROXY POOL */}
-                    <div className={`${modSpan('scraper', 'lg:col-span-6')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}>
+                    <div
+                      data-testid="proxy-pool-card"
+                      className={`${modSpan('scraper', 'lg:col-span-6')} ${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}
+                    >
                       <ModHeader
                         modKey="scraper"
                         icon="🌐"
@@ -44212,136 +44582,273 @@ function App() {
                         }
                         accentCls="text-sky-300"
                       />
-                      {!settingsLayout.scraper?.collapsed && (
-                        <div className="space-y-2.5 text-xs">
-                          <div className="text-[11px] text-slate-400">
-                            Optional local HTTP/SOCKS proxies (one per line, e.g. <span className="font-mono text-slate-300">http://127.0.0.1:8881</span>). Both Stealth Browser and image downloads share the active proxy and rotate on 403 blocks.
-                          </div>
-                          <textarea
-                            rows={3}
-                            value={proxyPoolText}
-                            onChange={(e) => setProxyPoolText(e.target.value)}
-                            placeholder={'http://127.0.0.1:8881\nhttp://127.0.0.1:8882'}
-                            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 font-mono text-xs text-slate-200 focus:outline-none focus:border-sky-500"
-                          />
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={savingScraperSettings}
-                              onClick={() => {
-                                setSavingScraperSettings(true);
-                                fetch(`${NODE_API_BASE}/scraper/settings`, {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ scraper_proxy_pool: proxyPoolText }),
-                                })
-                                  .then((r) => r.json())
-                                  .then((res) => {
-                                    if (res && res.success && res.settings) {
-                                      setScraperSettings(res.settings);
-                                      const pool = res.settings.scraper_proxy_pool || [];
-                                      setProxyPoolText(pool.join('\n'));
-                                      if (pool.length > 0) refreshProxyStatus();
-                                      else setProxyStatuses([]);
-                                      pushNotification(
-                                        'Scraper Settings Saved',
-                                        pool.length > 0
-                                          ? `Configured ${pool.length} proxy URL(s).`
-                                          : 'Reset to direct connection (0 proxies).',
-                                        'Settings',
-                                        'success',
-                                        { toastOnly: true }
-                                      );
-                                    } else {
-                                      pushNotification('Save Failed', res?.error || 'Could not save scraper settings.', 'Settings', 'error');
-                                    }
-                                  })
-                                  .catch((e) => pushNotification('Save Error', e.message, 'Settings', 'error'))
-                                  .finally(() => setSavingScraperSettings(false));
-                              }}
-                              className={`px-3 py-1.5 rounded-xl font-bold text-xs disabled:opacity-50 ${skin.accentBtn}`}
-                            >
-                              {savingScraperSettings ? '⏳ Saving...' : '💾 Save Proxy Pool'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={savingScraperSettings}
-                              onClick={() => {
-                                setProxyPoolText('');
-                                setSavingScraperSettings(true);
-                                fetch(`${NODE_API_BASE}/scraper/settings`, {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ scraper_proxy_pool: [] }),
-                                })
-                                  .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
-                                  .then(({ ok, status, res }) => {
-                                    if (ok && res && res.success && res.settings) {
-                                      setScraperSettings(res.settings);
-                                      setProxyStatuses([]);
-                                      pushNotification('Proxy Pool Cleared', 'Scraper switched back to direct connection.', 'Settings', 'info', { toastOnly: true });
-                                    } else {
-                                      pushNotification('Clear Proxy Pool Failed', res?.error || `HTTP ${status}`, 'Settings', 'error');
-                                    }
-                                  })
-                                  .catch((err) => pushNotification('Clear Proxy Pool Error', err?.message || 'Could not clear proxy pool.', 'Settings', 'error'))
-                                  .finally(() => setSavingScraperSettings(false));
-                              }}
-                              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-300 disabled:opacity-50"
-                            >
-                              Clear (Direct)
-                            </button>
-                            <button
-                              type="button"
-                              disabled={restartingProxies || (scraperSettings?.scraper_proxy_pool || []).length === 0}
-                              onClick={() => {
-                                setRestartingProxies(true);
-                                fetch(`${NODE_API_BASE}/scraper/proxies/restart`, { method: 'POST' })
-                                  .then((r) => r.json())
-                                  .then((res) => {
-                                    if (res && res.success) {
-                                      setProxyStatuses(Array.isArray(res.results) ? res.results : []);
-                                      const okCount = (res.healthy_proxies || []).length;
-                                      const totalCount = (res.configured_pool || []).length;
-                                      pushNotification(
-                                        'Proxies Restarted & Validated',
-                                        `${okCount}/${totalCount} configured proxy/proxies healthy.`,
-                                        'Settings',
-                                        okCount > 0 ? 'success' : 'warning'
-                                      );
-                                    } else {
-                                      pushNotification('Proxy Restart Failed', res?.error || 'Could not restart proxies.', 'Settings', 'error');
-                                    }
-                                  })
-                                  .catch((e) => pushNotification('Proxy Restart Error', e.message, 'Settings', 'error'))
-                                  .finally(() => setRestartingProxies(false));
-                              }}
-                              className="px-3 py-1.5 rounded-xl bg-sky-900/60 hover:bg-sky-800/70 border border-sky-700/70 text-xs font-semibold text-sky-200 disabled:opacity-50"
-                            >
-                              {restartingProxies ? '⏳ Restarting...' : '🔄 Restart & Validate Proxies'}
-                            </button>
-                          </div>
-                          {(scraperSettings?.scraper_proxy_pool || []).length > 0 && (
-                            <div className="space-y-1 pt-1">
-                              {(scraperSettings?.scraper_proxy_pool || []).map((pUrl) => {
-                                const st = (proxyStatuses || []).find((r) => r && r.proxy === pUrl);
-                                const isOk = !!(st && st.ok);
-                                return (
-                                  <div key={pUrl} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800 font-mono text-[11px]">
-                                    <div className="flex items-center gap-2 min-w-0">
-                                      <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${st ? (isOk ? 'bg-emerald-400' : 'bg-rose-400') : 'bg-slate-500'}`} />
-                                      <span className="text-slate-200 truncate">{pUrl}</span>
-                                    </div>
-                                    <span className={`truncate ${st ? (isOk ? 'text-emerald-300' : 'text-rose-300') : 'text-slate-500'}`}>
-                                      {st ? (isOk ? `${st.loc || '?'} • ${st.ip}${st.colo ? ` (${st.colo})` : ''}` : (st.error || 'Unreachable')) : 'Pending check...'}
-                                    </span>
-                                  </div>
-                                );
-                              })}
+                      {!settingsLayout.scraper?.collapsed && (() => {
+                        const includeDirect = scraperSettings?.include_direct_in_rotation !== false;
+                        const fmtCooldown = (sec) => {
+                          const s = Math.max(0, Math.round(Number(sec || 0)));
+                          if (s >= 60) return `${Math.floor(s / 60)}m ${s % 60}s`;
+                          return `${s}s`;
+                        };
+                        const poolList = Array.isArray(scraperSettings?.scraper_proxy_pool) ? scraperSettings.scraper_proxy_pool : [];
+                        const displayRows = (Array.isArray(proxyStatuses) && proxyStatuses.length > 0)
+                          ? proxyStatuses
+                          : [
+                              ...poolList.map((pUrl) => ({ proxy: pUrl, is_direct: false, pending: true })),
+                              ...(includeDirect ? [{ proxy: 'direct', profile_id: 'direct', profile_name: 'Direct (No Proxy)', is_direct: true, pending: true }] : []),
+                            ];
+                        const anyQuarantinedBanner = proxyStatusMeta.all_web_quarantined || proxyStatusMeta.all_images_quarantined;
+                        return (
+                          <div className="space-y-2.5 text-xs">
+                            <div className="text-[11px] text-slate-400">
+                              Optional local HTTP/SOCKS proxies (one per line, e.g. <span className="font-mono text-slate-300">http://127.0.0.1:8881</span>). Both Stealth Browser and image downloads share the active proxy and rotate on 403 blocks.
                             </div>
-                          )}
-                        </div>
-                      )}
+                            <textarea
+                              rows={3}
+                              value={proxyPoolText}
+                              onChange={(e) => setProxyPoolText(e.target.value)}
+                              placeholder={'http://127.0.0.1:8881\nhttp://127.0.0.1:8882'}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 font-mono text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+                            />
+                            <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-950/80 border border-slate-800 cursor-pointer text-xs text-slate-200 font-semibold">
+                              <input
+                                type="checkbox"
+                                data-testid="proxy-include-direct-toggle"
+                                disabled={savingScraperSettings}
+                                checked={includeDirect}
+                                onChange={(e) => {
+                                  const nextVal = e.target.checked;
+                                  setScraperSettings((prev) => ({ ...(prev || {}), include_direct_in_rotation: nextVal }));
+                                  setSavingScraperSettings(true);
+                                  fetch(`${NODE_API_BASE}/scraper/settings`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      scraper_proxy_pool: proxyPoolText,
+                                      include_direct_in_rotation: nextVal,
+                                    }),
+                                  })
+                                    .then((r) => r.json())
+                                    .then((res) => {
+                                      if (res && res.success && res.settings) {
+                                        setScraperSettings({
+                                          ...res.settings,
+                                          include_direct_in_rotation: res.settings.include_direct_in_rotation !== false,
+                                        });
+                                        refreshProxyStatus(false);
+                                        pushNotification(
+                                          'Rotation Updated',
+                                          nextVal ? 'Direct (No Proxy) included in rotation.' : 'Direct (No Proxy) excluded from rotation.',
+                                          'Settings',
+                                          'info',
+                                          { toastOnly: true }
+                                        );
+                                      } else {
+                                        pushNotification('Save Failed', res?.error || 'Could not update Direct rotation setting.', 'Settings', 'error');
+                                      }
+                                    })
+                                    .catch((err) => pushNotification('Save Error', err?.message || 'Request failed.', 'Settings', 'error'))
+                                    .finally(() => setSavingScraperSettings(false));
+                                }}
+                                className="w-3.5 h-3.5 accent-sky-500"
+                              />
+                              <span>Include Direct (No Proxy) in rotation</span>
+                            </label>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={savingScraperSettings}
+                                onClick={() => {
+                                  setSavingScraperSettings(true);
+                                  fetch(`${NODE_API_BASE}/scraper/settings`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      scraper_proxy_pool: proxyPoolText,
+                                      include_direct_in_rotation: includeDirect,
+                                    }),
+                                  })
+                                    .then((r) => r.json())
+                                    .then((res) => {
+                                      if (res && res.success && res.settings) {
+                                        setScraperSettings({
+                                          ...res.settings,
+                                          include_direct_in_rotation: res.settings.include_direct_in_rotation !== false,
+                                        });
+                                        const pool = res.settings.scraper_proxy_pool || [];
+                                        setProxyPoolText(pool.join('\n'));
+                                        refreshProxyStatus(false);
+                                        pushNotification(
+                                          'Scraper Settings Saved',
+                                          pool.length > 0
+                                            ? `Configured ${pool.length} proxy URL(s).`
+                                            : 'Reset to direct connection (0 proxies).',
+                                          'Settings',
+                                          'success',
+                                          { toastOnly: true }
+                                        );
+                                      } else {
+                                        pushNotification('Save Failed', res?.error || 'Could not save scraper settings.', 'Settings', 'error');
+                                      }
+                                    })
+                                    .catch((e) => pushNotification('Save Error', e.message, 'Settings', 'error'))
+                                    .finally(() => setSavingScraperSettings(false));
+                                }}
+                                className={`px-3 py-1.5 rounded-xl font-bold text-xs disabled:opacity-50 ${skin.accentBtn}`}
+                              >
+                                {savingScraperSettings ? '⏳ Saving...' : '💾 Save Proxy Pool'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingScraperSettings}
+                                onClick={() => {
+                                  setProxyPoolText('');
+                                  setSavingScraperSettings(true);
+                                  fetch(`${NODE_API_BASE}/scraper/settings`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                      scraper_proxy_pool: [],
+                                      include_direct_in_rotation: includeDirect,
+                                    }),
+                                  })
+                                    .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+                                    .then(({ ok, status, res }) => {
+                                      if (ok && res && res.success && res.settings) {
+                                        setScraperSettings({
+                                          ...res.settings,
+                                          include_direct_in_rotation: res.settings.include_direct_in_rotation !== false,
+                                        });
+                                        refreshProxyStatus(false);
+                                        pushNotification('Proxy Pool Cleared', 'Scraper switched back to direct connection.', 'Settings', 'info', { toastOnly: true });
+                                      } else {
+                                        pushNotification('Clear Proxy Pool Failed', res?.error || `HTTP ${status}`, 'Settings', 'error');
+                                      }
+                                    })
+                                    .catch((err) => pushNotification('Clear Proxy Pool Error', err?.message || 'Could not clear proxy pool.', 'Settings', 'error'))
+                                    .finally(() => setSavingScraperSettings(false));
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-300 disabled:opacity-50"
+                              >
+                                Clear (Direct)
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="proxy-check-status-btn"
+                                onClick={() => refreshProxyStatus(true)}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
+                              >
+                                🔍 Check Status
+                              </button>
+                              <button
+                                type="button"
+                                disabled={restartingProxies || (poolList.length === 0 && !includeDirect)}
+                                onClick={() => {
+                                  setRestartingProxies(true);
+                                  fetch(`${NODE_API_BASE}/scraper/proxies/restart`, { method: 'POST' })
+                                    .then((r) => r.json())
+                                    .then((res) => {
+                                      if (res && res.success) {
+                                        setProxyStatuses(Array.isArray(res.results) ? res.results : []);
+                                        setProxyStatusMeta({
+                                          include_direct_in_rotation: res.include_direct_in_rotation !== false,
+                                          all_quarantined: Boolean(res.all_quarantined),
+                                          all_web_quarantined: Boolean(res.all_web_quarantined),
+                                          all_images_quarantined: Boolean(res.all_images_quarantined),
+                                          min_cooldown_remaining_s: Number(res.min_cooldown_remaining_s || 0),
+                                        });
+                                        const okCount = (res.healthy_proxies || []).length;
+                                        const totalCount = (res.configured_pool || []).length;
+                                        pushNotification(
+                                          'Proxies Restarted & Validated',
+                                          `${okCount}/${totalCount} configured proxy/proxies healthy.`,
+                                          'Settings',
+                                          okCount > 0 || res.include_direct_in_rotation !== false ? 'success' : 'warning'
+                                        );
+                                      } else {
+                                        pushNotification('Proxy Restart Failed', res?.error || 'Could not restart proxies.', 'Settings', 'error');
+                                      }
+                                    })
+                                    .catch((e) => pushNotification('Proxy Restart Error', e.message, 'Settings', 'error'))
+                                    .finally(() => setRestartingProxies(false));
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-sky-900/60 hover:bg-sky-800/70 border border-sky-700/70 text-xs font-semibold text-sky-200 disabled:opacity-50"
+                              >
+                                {restartingProxies ? '⏳ Restarting...' : '🔄 Restart & Validate Proxies'}
+                              </button>
+                            </div>
+                            {anyQuarantinedBanner && (
+                              <div
+                                data-testid="proxy-quarantine-warning"
+                                className="px-3 py-2 rounded-xl bg-amber-950/80 border border-amber-500/70 text-amber-200 text-[11px] font-bold flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <span>
+                                  ⚠️ All profiles quarantined for:{' '}
+                                  {[
+                                    proxyStatusMeta.all_web_quarantined ? 'Web' : null,
+                                    proxyStatusMeta.all_images_quarantined ? 'Images' : null,
+                                  ].filter(Boolean).join(' & ')}
+                                  {proxyStatusMeta.min_cooldown_remaining_s > 0
+                                    ? ` (next cooldown ends in ${fmtCooldown(proxyStatusMeta.min_cooldown_remaining_s)})`
+                                    : ''}
+                                </span>
+                              </div>
+                            )}
+                            {displayRows.length > 0 && (
+                              <div data-testid="proxy-status-list" className="space-y-1.5 pt-1">
+                                {displayRows.map((st, idx) => {
+                                  const isDirect = Boolean(st?.is_direct || st?.proxy === 'direct' || st?.profile_id === 'direct');
+                                  const isPending = Boolean(st?.pending);
+                                  const isOk = Boolean(st?.ok);
+                                  const webQ = Number(st?.web_quarantine_remaining_s || 0);
+                                  const imgQ = Number(st?.images_quarantine_remaining_s || 0);
+                                  const webBadgeCls = webQ > 0
+                                    ? 'bg-amber-950/90 border-amber-600/70 text-amber-200'
+                                    : st?.web_ok === true
+                                    ? 'bg-emerald-950/90 border-emerald-700 text-emerald-300'
+                                    : st?.web_ok === false
+                                    ? 'bg-rose-950/90 border-rose-700 text-rose-300'
+                                    : 'bg-slate-900 border-slate-700 text-slate-400';
+                                  const imgBadgeCls = imgQ > 0
+                                    ? 'bg-amber-950/90 border-amber-600/70 text-amber-200'
+                                    : st?.images_ok === true
+                                    ? 'bg-emerald-950/90 border-emerald-700 text-emerald-300'
+                                    : st?.images_ok === false
+                                    ? 'bg-rose-950/90 border-rose-700 text-rose-300'
+                                    : 'bg-slate-900 border-slate-700 text-slate-400';
+                                  return (
+                                    <div key={st?.proxy || st?.profile_id || idx} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800 font-mono text-[11px]">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${isPending ? 'bg-slate-500' : (isOk ? 'bg-emerald-400' : 'bg-rose-400')}`} />
+                                        {isDirect ? (
+                                          <span
+                                            data-testid="proxy-direct-badge"
+                                            className="px-1.5 py-0.5 rounded bg-sky-950 border border-sky-700/70 text-sky-200 text-[10px] font-bold shrink-0"
+                                          >
+                                            Direct (No Proxy)
+                                          </span>
+                                        ) : (
+                                          <span className="text-slate-200 truncate">{st?.proxy || st?.profile_name || 'Proxy'}</span>
+                                        )}
+                                        <span className={`truncate text-[10.5px] ${isPending ? 'text-slate-500' : (isOk ? 'text-slate-400' : 'text-rose-300')}`}>
+                                          {isPending ? 'Pending check...' : (isOk ? `${st.loc || '?'} • ${st.ip || 'direct'}${st.colo ? ` (${st.colo})` : ''}` : (st.error || 'Unreachable'))}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 shrink-0 text-[10px]">
+                                        <span data-testid="proxy-cap-web" className={`px-1.5 py-0.5 rounded border font-bold ${webBadgeCls}`}>
+                                          {webQ > 0 ? `Web: Cooldown ${fmtCooldown(webQ)}` : (st?.web_ok === true ? 'Web: OK' : (st?.web_ok === false ? 'Web: Blocked' : 'Web: —'))}
+                                        </span>
+                                        <span data-testid="proxy-cap-images" className={`px-1.5 py-0.5 rounded border font-bold ${imgBadgeCls}`}>
+                                          {imgQ > 0 ? `Images: Cooldown ${fmtCooldown(imgQ)}` : (st?.images_ok === true ? 'Images: OK' : (st?.images_ok === false ? 'Images: Blocked' : 'Images: —'))}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                       </div>
                     )}

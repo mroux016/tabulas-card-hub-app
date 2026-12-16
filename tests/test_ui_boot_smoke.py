@@ -9,6 +9,8 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 import pandas as pd
 import pytest
 
@@ -669,12 +671,20 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                                 }"""
                             )
 
-                        page.locator("[data-header-density-option='compact']").click()
-                        page.wait_for_timeout(180)
+                        def _click_header_density(opt_id: str) -> None:
+                            popover = page.locator("[data-testid='header-display-popover']")
+                            if not (popover.count() > 0 and popover.is_visible()):
+                                page.locator("[data-testid='header-display-dropdown-btn']").click()
+                                page.wait_for_timeout(120)
+                            page.locator(f"[data-header-density-option='{opt_id}']").click()
+                            page.wait_for_timeout(180)
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(80)
+
+                        _click_header_density("compact")
                         m_compact = _measure_batch_density_metrics()
 
-                        page.locator("[data-header-density-option='comfortable']").click()
-                        page.wait_for_timeout(180)
+                        _click_header_density("comfortable")
                         m_comf = _measure_batch_density_metrics()
 
                         assert m_compact["rootFs"] == "15px" and m_comf["rootFs"] == "15px", (
@@ -703,8 +713,7 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                         assert page.evaluate("() => getComputedStyle(document.documentElement).fontSize") == "15px"
 
                         # Restore compact + auto text size
-                        page.locator("[data-header-density-option='compact']").click()
-                        page.wait_for_timeout(120)
+                        _click_header_density("compact")
                         page.set_viewport_size({"width": 1440, "height": 900})
                     if nav_label == "🧪 Dev":
                         assert "Loaded Caches Summary" in nav_root_text
