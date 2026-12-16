@@ -145,6 +145,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(rl, "_SINGLETON_LEARNER", rl.AdaptiveRateLearner(state_file=learner_file))
     monkeypatch.setattr(rl.AdaptiveRateLearner, "wait_before_request", lambda _self, _ep: 0.0)
 
+    pm.clear_capability_probe_cache()
     se.reset_proxy_pool_state()
     se.set_log_callback(None)
     se.set_progress_callback(None)
@@ -166,6 +167,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "ref_dir": ref_dir,
     }
 
+    pm.clear_capability_probe_cache()
     se.reset_proxy_pool_state()
     se.set_log_callback(None)
     se.set_progress_callback(None)
@@ -218,6 +220,10 @@ def test_proxy_quarantine_persistence_escalation_selection_and_status(isolated_e
         pm,
         "validate_proxy",
         side_effect=lambda u, timeout=6.0: {"proxy": u, "ok": True, "ip": "198.51.100.1", "loc": "US", "colo": "EWR", "latency_ms": 10, "error": ""},
+    ), mock.patch.object(
+        pm,
+        "probe_tcdb_capabilities",
+        return_value={"web_ok": True, "images_ok": True, "web_status_code": 200, "images_status_code": 200, "web_error": "", "images_error": "", "checked_at": t0, "cached": False},
     ):
         st = pm.get_proxies_status(pool, proxy_dir=proxy_dir)
     assert st["quarantine"][pool[0]]["proxy_url"] == pool[0]
@@ -256,12 +262,17 @@ def test_proxy_quarantine_persistence_escalation_selection_and_status(isolated_e
     assert meta["proxy_is_direct"] is False
     assert meta["proxy_profile_id"] == "wp1"
 
-    # connect_session pauses with cooldown ETA when all profiles are quarantined
+    # connect_session pauses with cooldown ETA when all profiles are quarantined (strict proxy-only)
     pm.quarantine_proxy_profile(pool[0], reason="Cloudflare WAF hardblock")
     pm.quarantine_proxy_profile(pool[1], reason="Cloudflare WAF hardblock")
     with mock.patch.object(se, "ensure_proxies_ready", return_value=fake_pm):
         with pytest.raises(se.CloudflareEdgeBlockPaused) as exc_info:
-            se.connect_session(existing_session=_FakeSession(), proxy_pool=pool, max_attempts=1)
+            se.connect_session(
+                existing_session=_FakeSession(),
+                proxy_pool=pool,
+                max_attempts=1,
+                include_direct_in_rotation=False,
+            )
     assert "quarantined" in str(exc_info.value).lower()
     assert "eta" in str(exc_info.value).lower()
 
@@ -652,3 +663,238 @@ def test_daily_log_digest_classification_sanitization_catchup_and_gdrive_sync(is
     today_digest_p = ld.get_digest_output_path(now_dt, logs_root=logs_root)
     assert today_digest_p.exists()
     assert "Today live event" in today_digest_p.read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------------------------------
+# 7. Phase B Add-On: Capability-Scoped Proxy Health (Web vs. Images) & Direct Slot
+# ------------------------------------------------------------------------------
+def test_capability_scoped_proxy_health_web_vs_images(isolated_env):
+    pm = isolated_env["pm"]
+    se = isolated_env["se"]
+    proxy_dir: Path = isolated_env["proxy_dir"]
+
+    (proxy_dir / "wp1.conf").write_text("WGConfig = wg_ca.conf\n[http]\nBindAddress = 127.0.0.1:8881\n", encoding="utf-8")
+    (proxy_dir / "wp2.conf").write_text("WGConfig = wg_us.conf\n[http]\nBindAddress = 127.0.0.1:8882\n", encoding="utf-8")
+    pool = ["http://127.0.0.1:8881", "http://127.0.0.1:8882"]
+    t0 = 1_700_005_000.0
+
+    # 1. Proxy with web_ok=True, images_ok=False (via probe status) is skipped when require_images=True
+    #    but still selected when require_images=False.
+    cap_status = {
+        pool[0]: {"web_ok": True, "images_ok": False, "images_error": "Images HTTP 403"},
+        pool[1]: {"web_ok": True, "images_ok": True},
+    }
+    sel_img = pm.select_best_available_proxy(
+        pool,
+        preferred_index=0,
+        now=t0,
+        require_images=True,
+        include_direct=False,
+        capability_status=cap_status,
+    )
+    assert sel_img["selected_proxy"] == pool[1]
+
+    sel_web = pm.select_best_available_proxy(
+        pool,
+        preferred_index=0,
+        now=t0,
+        require_images=False,
+        include_direct=False,
+        capability_status=cap_status,
+    )
+    assert sel_web["selected_proxy"] == pool[0]
+
+    # 2. Images-only quarantine leaves web eligible while removing proxy from image jobs
+    q_img = pm.quarantine_proxy_profile(pool[0], reason="403_cf_block", capability="images", now=t0)
+    assert q_img["images_quarantined"] is True
+    assert q_img["web_quarantined"] is False
+    assert q_img["images_quarantine_remaining_s"] == 900
+    assert q_img["web_quarantine_remaining_s"] == 0
+
+    sel_after_img_q_for_imgs = pm.select_best_available_proxy(pool, preferred_index=0, now=t0 + 5.0, require_images=True, include_direct=False)
+    assert sel_after_img_q_for_imgs["selected_proxy"] == pool[1]
+    sel_after_img_q_for_web = pm.select_best_available_proxy(pool, preferred_index=0, now=t0 + 5.0, require_images=False, include_direct=False)
+    assert sel_after_img_q_for_web["selected_proxy"] == pool[0]
+
+    # 3. Full HTML WAF hardblock quarantines BOTH web and images
+    q_both = pm.quarantine_proxy_profile(pool[0], reason="Cloudflare WAF hardblock", capability="both", now=t0 + 10.0)
+    assert q_both["web_quarantined"] is True
+    assert q_both["images_quarantined"] is True
+
+    # 4. get_proxies_status probes web + images (with TTL caching) and exposes structured fields
+    pm.clear_proxy_quarantine()
+    probe_calls = {"n": 0}
+
+    def _fake_requests_get(url: str, **kwargs):
+        probe_calls["n"] += 1
+        px = (kwargs.get("proxies") or {}).get("https") or ""
+        if "/Images/Large/" in url and px == pool[0]:
+            return _MockResponse(403, text="Forbidden", url=url)
+        if "/Images/Large/" in url:
+            return _MockResponse(200, content=b"\xff\xd8\xff\xe0" + b"0" * 600, url=url)
+        if "cdn-cgi/trace" in url:
+            return _MockResponse(200, text="ip=198.51.100.5\ncolo=ORD\nloc=US\n", url=url)
+        return _MockResponse(200, text="<html>TCDB</html>", url=url)
+
+    with mock.patch.object(pm, "_tcp_port_open", return_value=True), \
+         mock.patch.object(pm.requests, "get", side_effect=_fake_requests_get):
+        st = pm.get_proxies_status(pool, proxy_dir=proxy_dir, include_direct=True, check_capabilities=True)
+        calls_first = probe_calls["n"]
+        # Second call within TTL uses cached capability probes
+        st_cached = pm.get_proxies_status(pool, proxy_dir=proxy_dir, include_direct=True, check_capabilities=True)
+        calls_second = probe_calls["n"]
+
+    assert st["include_direct_in_rotation"] is True
+    by_id = {r["profile_id"]: r for r in st["results"]}
+    assert by_id["wp1"]["web_ok"] is True
+    assert by_id["wp1"]["images_ok"] is False
+    assert by_id["wp2"]["web_ok"] is True
+    assert by_id["wp2"]["images_ok"] is True
+    assert by_id["direct"]["is_direct"] is True
+    assert by_id["direct"]["web_ok"] is True
+    assert by_id["direct"]["images_ok"] is True
+    assert "web_quarantine_remaining_s" in by_id["wp1"]
+    assert "images_quarantine_remaining_s" in by_id["wp1"]
+    # Cached call only ran trace checks, not TCDB web/image probes
+    assert (calls_second - calls_first) == 3
+    assert len(st_cached["results"]) == 3
+
+
+def test_direct_no_proxy_rotation_slot_toggle_and_quarantine(isolated_env):
+    pm = isolated_env["pm"]
+    cfg = isolated_env["cfg"]
+
+    # Default include_direct_in_rotation is True
+    defaults = pm.load_proxy_rotation_settings()
+    assert defaults["include_direct_in_rotation"] is True
+
+    # Persist toggle False -> Direct excluded from rotation & status
+    saved_off = pm.save_proxy_rotation_settings({"scraper_proxy_pool": ["http://127.0.0.1:8881"], "include_direct_in_rotation": False})
+    assert saved_off["include_direct_in_rotation"] is False
+    assert pm.load_proxy_rotation_settings()["include_direct_in_rotation"] is False
+
+    pool = ["http://127.0.0.1:8881"]
+    t0 = 1_700_010_000.0
+    pm.quarantine_proxy_profile(pool[0], reason="403_cf_block", capability="images", now=t0)
+
+    sel_no_direct = pm.select_best_available_proxy(pool, now=t0 + 1.0, require_images=True, include_direct=False)
+    assert sel_no_direct["has_selection"] is False
+    assert sel_no_direct["all_quarantined"] is True
+
+    # Enable Direct -> falls back to Direct slot cleanly
+    sel_with_direct = pm.select_best_available_proxy(pool, now=t0 + 1.0, require_images=True, include_direct=True)
+    assert sel_with_direct["has_selection"] is True
+    assert sel_with_direct["selected_is_direct"] is True
+    assert sel_with_direct["selected_proxy"] == ""
+
+    # Direct itself is subject to capability-scoped escalating quarantine (15m -> 30m -> 60m)
+    qd1 = pm.quarantine_proxy_profile("", reason="403_cf_block", capability="images", now=t0 + 2.0)
+    assert qd1["is_direct"] is True
+    assert qd1["images_quarantined"] is True
+    assert qd1["web_quarantined"] is False
+    assert qd1["cooldown_seconds"] == 900
+
+    qd2 = pm.quarantine_proxy_profile("direct", reason="403_cf_block", capability="images", now=t0 + 910.0)
+    assert qd2["images_strikes"] == 2
+    assert qd2["cooldown_seconds"] == 1800
+
+    # With both proxy & Direct quarantined for images, images job has no selection,
+    # while web-only job still selects (since web was not quarantined)
+    pm.quarantine_proxy_profile(pool[0], reason="403_cf_block", capability="images", now=t0 + 905.0)
+    sel_both_img = pm.select_best_available_proxy(pool, now=t0 + 915.0, require_images=True, include_direct=True)
+    assert sel_both_img["has_selection"] is False
+    assert sel_both_img["all_quarantined"] is True
+
+    sel_both_web = pm.select_best_available_proxy(pool, now=t0 + 915.0, require_images=False, include_direct=True)
+    assert sel_both_web["has_selection"] is True
+
+
+def test_autopause_waits_until_all_eligible_profiles_including_direct_quarantined(isolated_env):
+    pm = isolated_env["pm"]
+    se = isolated_env["se"]
+    proxy_dir: Path = isolated_env["proxy_dir"]
+
+    (proxy_dir / "wp1.conf").write_text("WGConfig = wg_ca.conf\n[http]\nBindAddress = 127.0.0.1:8881\n", encoding="utf-8")
+    (proxy_dir / "wp2.conf").write_text("WGConfig = wg_us.conf\n[http]\nBindAddress = 127.0.0.1:8882\n", encoding="utf-8")
+    pool = ["http://127.0.0.1:8881", "http://127.0.0.1:8882"]
+    fake_pm = {
+        "healthy_proxies": pool,
+        "results": [{"proxy": p, "ok": True, "ip": "198.51.100.1", "loc": "US", "colo": "EWR", "latency_ms": 10, "error": ""} for p in pool],
+        "relaunched": False,
+    }
+
+    class _OkSB:
+        def __init__(self, **_kw):
+            self.driver = _FakeDriver()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def uc_open_with_reconnect(self, _u, _t):
+            pass
+
+        def sleep(self, _s):
+            pass
+
+    # Case A: Both proxies hit /Images/Large/ 403 -> rotates to Direct (No Proxy) -> succeeds!
+    def _direct_succeeds_handler(_url, sess_obj):
+        if sess_obj.proxies:
+            return _MockResponse(403, text="Forbidden")
+        return _MockResponse(200, content=b"\xff\xd8\xff\xe0" + b"0" * 600)
+
+    sess_a = _FakeSession(handler=_direct_succeeds_handler)
+    with mock.patch.object(se, "SB", _OkSB), \
+         mock.patch.object(se, "ensure_proxies_ready", return_value=fake_pm), \
+         mock.patch.object(se.time, "sleep", lambda _s: None):
+        out_a = se.connect_session(
+            existing_session=sess_a,
+            proxy_pool=pool,
+            max_attempts=1,
+            require_image_probe=True,
+            include_direct_in_rotation=True,
+        )
+    assert out_a is sess_a
+    assert sess_a.proxies == {}
+    assert se.get_live_scraper_monitor_meta()["proxy_is_direct"] is True
+
+    # Both proxies are quarantined for images ONLY; web is still healthy so checklist-only succeeds!
+    q_wp1 = pm.get_proxy_quarantine_info(pool[0])
+    q_wp2 = pm.get_proxy_quarantine_info(pool[1])
+    assert q_wp1["images_quarantined"] is True and q_wp1["web_quarantined"] is False
+    assert q_wp2["images_quarantined"] is True and q_wp2["web_quarantined"] is False
+
+    with mock.patch.object(se, "SB", _OkSB), \
+         mock.patch.object(se, "ensure_proxies_ready", return_value=fake_pm), \
+         mock.patch.object(se.time, "sleep", lambda _s: None):
+        out_web = se.connect_session(
+            existing_session=_FakeSession(),
+            proxy_pool=pool,
+            max_attempts=1,
+            require_image_probe=False,
+            include_direct_in_rotation=True,
+        )
+    assert out_web.proxies.get("https") == pool[0]
+
+    # Case B: Reset, then all 3 (wp1, wp2, Direct) hit /Images/Large/ 403 -> auto-pauses with ETA
+    pm.clear_proxy_quarantine()
+    se.reset_proxy_pool_state()
+    sess_all_403 = _FakeSession(handler=lambda _u, _s: _MockResponse(403, text="Forbidden"))
+    with mock.patch.object(se, "SB", _OkSB), \
+         mock.patch.object(se, "ensure_proxies_ready", return_value=fake_pm), \
+         mock.patch.object(se.time, "sleep", lambda _s: None):
+        with pytest.raises(se.CloudflareEdgeBlockPaused) as exc_all:
+            se.connect_session(
+                existing_session=sess_all_403,
+                proxy_pool=pool,
+                max_attempts=1,
+                require_image_probe=True,
+                include_direct_in_rotation=True,
+            )
+    assert "(+ Direct)" in str(exc_all.value)
+    assert "eta" in str(exc_all.value).lower()
+    # Direct was tried as the 3rd attempt after both proxies
+    assert len(sess_all_403.calls) == 3
+    assert sess_all_403.calls[2]["proxies"] == {}

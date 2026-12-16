@@ -6051,7 +6051,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/scraper/settings":
-            self._send_json({"success": True, "settings": load_scraper_settings()})
+            from Core.proxy_manager import load_proxy_rotation_settings
+            self._send_json({"success": True, "settings": load_proxy_rotation_settings()})
             return
 
         if route == "/api/graded/settings":
@@ -6167,17 +6168,28 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/scraper/proxies/status":
-            from Core.proxy_manager import get_proxies_status
+            from Core.proxy_manager import get_proxies_status, load_proxy_rotation_settings
             from Core.scraper_engine import get_live_scraper_monitor_meta
-            pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
-            st = get_proxies_status(pool)
+            rot_cfg = load_proxy_rotation_settings()
+            pool = rot_cfg.get("scraper_proxy_pool") or []
+            include_direct = bool(rot_cfg.get("include_direct_in_rotation", True))
+            force_refresh = (query.get("refresh") or ["false"])[0].lower() == "true"
+            st = get_proxies_status(
+                pool,
+                include_direct=include_direct,
+                check_capabilities=True,
+                force_capability_refresh=force_refresh,
+            )
             self._send_json({
                 "success": True,
                 "configured_pool": pool,
+                "include_direct_in_rotation": bool(st.get("include_direct_in_rotation", include_direct)),
                 "healthy_proxies": st.get("healthy_proxies", []),
                 "results": st.get("results", []),
                 "quarantine": st.get("quarantine", {}),
                 "all_quarantined": bool(st.get("all_quarantined", False)),
+                "all_web_quarantined": bool(st.get("all_web_quarantined", False)),
+                "all_images_quarantined": bool(st.get("all_images_quarantined", False)),
                 "min_cooldown_remaining_s": int(st.get("min_cooldown_remaining_s") or 0),
                 "active_profile": get_live_scraper_monitor_meta(),
             })
@@ -13053,20 +13065,25 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/scraper/settings" and isinstance(payload, dict):
-            saved_sc = save_scraper_settings(payload)
+            from Core.proxy_manager import save_proxy_rotation_settings
+            saved_sc = save_proxy_rotation_settings(payload)
             _log_ui_action_to_file(
                 "Settings",
                 "Saved Scraper Proxy Pool",
-                f"proxies={len(saved_sc.get('scraper_proxy_pool') or [])}",
+                f"proxies={len(saved_sc.get('scraper_proxy_pool') or [])}, include_direct={saved_sc.get('include_direct_in_rotation', True)}",
             )
             try:
                 from Core.scraper_engine import initialize_configured_proxy
                 pool_now = saved_sc.get("scraper_proxy_pool") or []
-                if pool_now:
+                if pool_now or saved_sc.get("include_direct_in_rotation", True):
                     threading.Thread(
                         target=initialize_configured_proxy,
                         args=(pool_now,),
-                        kwargs={"launch_local": False, "reason": "scraper settings updated"},
+                        kwargs={
+                            "launch_local": False,
+                            "reason": "scraper settings updated",
+                            "include_direct": bool(saved_sc.get("include_direct_in_rotation", True)),
+                        },
                         daemon=True,
                     ).start()
             except Exception:
@@ -13075,14 +13092,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/scraper/proxies/restart":
-            from Core.proxy_manager import clear_proxy_quarantine, ensure_proxies_ready
+            from Core.proxy_manager import (
+                clear_proxy_quarantine,
+                ensure_proxies_ready,
+                get_proxies_status,
+                load_proxy_rotation_settings,
+            )
             from Core.scraper_engine import get_live_scraper_monitor_meta, initialize_configured_proxy
             if isinstance(payload, dict) and payload.get("clear_quarantine"):
                 clear_proxy_quarantine()
-            pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
-            res = ensure_proxies_ready(pool, force_relaunch=True)
-            initialize_configured_proxy(pool, launch_local=False, reason="manual proxy restart")
-            healthy = res.get("healthy_proxies", [])
+            rot_cfg = load_proxy_rotation_settings()
+            pool = rot_cfg.get("scraper_proxy_pool") or []
+            include_direct = bool(rot_cfg.get("include_direct_in_rotation", True))
+            res_launch = ensure_proxies_ready(pool, force_relaunch=True)
+            st = get_proxies_status(
+                pool,
+                include_direct=include_direct,
+                check_capabilities=True,
+                force_capability_refresh=True,
+            )
+            initialize_configured_proxy(
+                pool,
+                launch_local=False,
+                reason="manual proxy restart",
+                include_direct=include_direct,
+            )
+            healthy = st.get("healthy_proxies", [])
             _log_ui_action_to_file(
                 "Settings",
                 "Restarted & Validated Local Proxies",
@@ -13091,12 +13126,15 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "success": True,
                 "configured_pool": pool,
+                "include_direct_in_rotation": bool(st.get("include_direct_in_rotation", include_direct)),
                 "healthy_proxies": healthy,
-                "results": res.get("results", []),
-                "relaunched": bool(res.get("relaunched")),
-                "quarantine": res.get("quarantine", {}),
-                "all_quarantined": bool(res.get("all_quarantined", False)),
-                "min_cooldown_remaining_s": int(res.get("min_cooldown_remaining_s") or 0),
+                "results": st.get("results", []),
+                "relaunched": bool(res_launch.get("relaunched")),
+                "quarantine": st.get("quarantine", {}),
+                "all_quarantined": bool(st.get("all_quarantined", False)),
+                "all_web_quarantined": bool(st.get("all_web_quarantined", False)),
+                "all_images_quarantined": bool(st.get("all_images_quarantined", False)),
+                "min_cooldown_remaining_s": int(st.get("min_cooldown_remaining_s") or 0),
                 "active_profile": get_live_scraper_monitor_meta(),
             })
             return

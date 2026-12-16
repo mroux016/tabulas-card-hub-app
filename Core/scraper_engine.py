@@ -102,17 +102,22 @@ from Core.config import (
     strip_accents,
 )
 from Core.proxy_manager import (
+    canonical_proxy_key,
     clear_proxy_quarantine,
     discover_wireproxy_configs,
     ensure_proxies_ready,
     format_cooldown_eta,
     format_proxy_profile_display,
     get_proxy_quarantine_info,
+    is_direct_proxy,
     is_localhost_proxy,
     load_proxy_quarantine,
+    load_proxy_rotation_settings,
+    probe_tcdb_capabilities,
     quarantine_proxy_profile,
     record_proxy_healthy_success,
     resolve_proxy_profile_label,
+    save_proxy_rotation_settings,
     select_best_available_proxy,
 )
 from Core.rate_learner import get_rate_learner
@@ -421,22 +426,22 @@ def _quarantine_active_proxy(
     proxy_url: str,
     reason: str,
     configs: Optional[dict] = None,
+    capability: str = "both",
 ) -> dict:
-    """Quarantines `proxy_url` in `Cache/System/proxy_quarantine.json` with escalating cooldown."""
-    px = str(proxy_url or "").strip()
-    if not px:
-        return {"quarantined": False, "proxy_url": "", "remaining_seconds": 0, "strikes": 0}
+    """Quarantines `proxy_url` (including Direct) in `Cache/System/proxy_quarantine.json` by capability."""
+    px = "" if is_direct_proxy(proxy_url) else str(proxy_url or "").strip()
+    cap_norm = str(capability or "both").strip().lower()
     try:
-        q_ent = quarantine_proxy_profile(px, reason=reason, configs=configs)
+        q_ent = quarantine_proxy_profile(px, reason=reason, capability=cap_norm, configs=configs)
         prof = resolve_proxy_profile_label(px, configs=configs)
         disp = format_proxy_profile_display(prof)
         mins = float(q_ent.get("cooldown_seconds") or 0) / 60.0
         strikes = int(q_ent.get("strikes") or 1)
         log_msg(
-            f"  ⏳ [Proxy] [QUARANTINE] Profile '{disp}' quarantined for {mins:.0f}m "
+            f"  ⏳ [Proxy] [QUARANTINE:{cap_norm}] Profile '{disp}' quarantined for {mins:.0f}m "
             f"(strike #{strikes}, reason={reason})"
         )
-        _record_proxy_event(f"QUARANTINE: {disp} ({mins:.0f}m, strike #{strikes})")
+        _record_proxy_event(f"QUARANTINE ({cap_norm}): {disp} ({mins:.0f}m, strike #{strikes})")
         return q_ent
     except Exception:
         return {"quarantined": False, "proxy_url": px, "remaining_seconds": 0, "strikes": 0}
@@ -448,16 +453,24 @@ def initialize_configured_proxy(
     launch_local: bool = True,
     proxy_dir: Optional[Union[str, Path]] = None,
     reason: str = "startup auto-init",
+    require_images: bool = False,
+    include_direct: Optional[bool] = None,
 ) -> dict:
     """
-    Auto-attaches the healthiest non-quarantined configured proxy profile at Hub boot
-    or scraper worker start so configured pools never silently remain on Direct (No Proxy).
+    Auto-attaches the healthiest non-quarantined configured proxy profile (or Direct fallback
+    when enabled) at Hub boot or scraper worker start.
     """
     global _ACTIVE_PROXY_INDEX
+    rot_cfg = load_proxy_rotation_settings()
     pool = normalize_proxy_pool(
-        proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
+        proxy_pool if proxy_pool is not None else rot_cfg.get("scraper_proxy_pool", [])
     )
-    if not pool:
+    eff_include_direct = (
+        bool(rot_cfg.get("include_direct_in_rotation", True))
+        if include_direct is None
+        else bool(include_direct)
+    )
+    if not pool and not eff_include_direct:
         return {
             "attached": False,
             "proxy_url": "",
@@ -467,6 +480,8 @@ def initialize_configured_proxy(
             "min_cooldown_remaining_s": 0,
             "cooldown_eta_str": "",
             "results": [],
+            "include_direct_in_rotation": eff_include_direct,
+            "selected_is_direct": False,
         }
 
     disc_configs: dict = {}
@@ -487,12 +502,21 @@ def initialize_configured_proxy(
             except Exception:
                 pass
 
-    sel = select_best_available_proxy(healthy_pool or pool, preferred_index=_ACTIVE_PROXY_INDEX)
-    chosen = str(sel.get("selected_proxy") or "")
-    if chosen:
-        try:
-            _ACTIVE_PROXY_INDEX = (healthy_pool or pool).index(chosen)
-        except ValueError:
+    sel = select_best_available_proxy(
+        healthy_pool or pool,
+        preferred_index=_ACTIVE_PROXY_INDEX,
+        require_images=require_images,
+        include_direct=eff_include_direct,
+        prefer_proxies_over_direct=True,
+    )
+    if sel.get("has_selection"):
+        chosen = str(sel.get("selected_proxy") or "")
+        if chosen and chosen in (healthy_pool or pool):
+            try:
+                _ACTIVE_PROXY_INDEX = (healthy_pool or pool).index(chosen)
+            except ValueError:
+                _ACTIVE_PROXY_INDEX = 0
+        else:
             _ACTIVE_PROXY_INDEX = 0
         prof = set_active_proxy_profile(chosen, configs=disc_configs, reason=reason)
         log_msg(f"🌐 [Proxy] Auto-attached configured proxy profile: {prof['display']}")
@@ -505,6 +529,8 @@ def initialize_configured_proxy(
             "min_cooldown_remaining_s": 0,
             "cooldown_eta_str": "",
             "results": results,
+            "include_direct_in_rotation": eff_include_direct,
+            "selected_is_direct": is_direct_proxy(chosen),
         }
 
     return {
@@ -516,6 +542,8 @@ def initialize_configured_proxy(
         "min_cooldown_remaining_s": int(sel.get("min_cooldown_remaining_s") or 0),
         "cooldown_eta_str": str(sel.get("cooldown_eta_str") or ""),
         "results": results,
+        "include_direct_in_rotation": eff_include_direct,
+        "selected_is_direct": False,
     }
 
 
@@ -551,9 +579,9 @@ def _switch_active_proxy_profile(
     log_msg(f"  🔄 [Proxy] Switched profile: {old_label} -> {new_label} ({reason_s})")
     if pool_pos is not None:
         idx1, total = pool_pos
+        hp_disp = "Direct (No Proxy)" if is_direct_proxy(new_proxy_url) else format_proxy_host_port(new_proxy_url)
         log_msg(
-            f"  🔄 [PROXY ROTATE] Switching to proxy {idx1}/{total} "
-            f"({format_proxy_host_port(new_proxy_url)})"
+            f"  🔄 [PROXY ROTATE] Switching to proxy {idx1}/{total} ({hp_disp})"
         )
     return new_prof
 
@@ -1329,6 +1357,7 @@ def connect_session(
     max_clearance_failures: int = DEFAULT_MAX_CLEARANCE_FAILURES,
     require_image_probe: Optional[bool] = None,
     proxy_pool: Optional[list[str]] = None,
+    include_direct_in_rotation: Optional[bool] = None,
 ):
     """
     Launches SeleniumBase UC mode to clear Cloudflare on `target_domain`, extracts
@@ -1336,11 +1365,25 @@ def connect_session(
     Waits explicitly up to `clearance_timeout_s` (default 20s) for real TCDB page readiness
     (stopping early as soon as ready), preserves healthy cookies/profile unless recovering
     from failure, runs a `/Images/Large/` pre-flight probe, rotates through `scraper_proxy_pool`
-    on 403/clearance failure when configured, and auto-pauses after exhausting proxies or
-    hitting `max_clearance_failures`.
+    (plus Direct when enabled) on 403/clearance failure, and auto-pauses after exhausting eligible
+    profiles or hitting `max_clearance_failures`.
     """
     global _ACTIVE_PROXY_INDEX
     log_msg(f"🚀 Launching Stealth Browser to clear Cloudflare ({target_domain})...")
+
+    if require_image_probe is not None:
+        effective_require_image_probe = bool(require_image_probe)
+    elif existing_session is not None and hasattr(existing_session, "_require_image_probe"):
+        effective_require_image_probe = bool(getattr(existing_session, "_require_image_probe"))
+    else:
+        effective_require_image_probe = True
+
+    rot_cfg = load_proxy_rotation_settings()
+    effective_include_direct = (
+        bool(rot_cfg.get("include_direct_in_rotation", True))
+        if include_direct_in_rotation is None
+        else bool(include_direct_in_rotation)
+    )
 
     def _reload_pool_and_heal(explicit_pool: Optional[list[str]]) -> tuple[list[str], dict]:
         pool = normalize_proxy_pool(
@@ -1380,7 +1423,7 @@ def connect_session(
         normalize_proxy_pool(proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", []))
     )
     effective_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
-    if had_configured_proxies and not effective_pool:
+    if had_configured_proxies and not effective_pool and not effective_include_direct:
         pause_msg = (
             "Auto-paused: All configured proxies failed to load/validate — "
             "verify wireproxy configs or clear proxy pool in Settings, then click Resume"
@@ -1397,20 +1440,31 @@ def connect_session(
             proxy_pool if proxy_pool is not None else load_scraper_settings().get("scraper_proxy_pool", [])
         ):
             raise CloudflareEdgeBlockPaused(pause_msg)
+    elif had_configured_proxies and not effective_pool and effective_include_direct:
+        log_msg("  ⚠️ [Proxy] Configured local proxies unavailable — falling back to Direct (No Proxy) rotation slot.")
 
     full_healthy_pool = list(effective_pool)
-    if full_healthy_pool:
+    req_cap_label = "images" if effective_require_image_probe else "web"
+    if full_healthy_pool or effective_include_direct:
+        n_cands = max(1, len(full_healthy_pool) + (1 if effective_include_direct else 0))
         pref_idx = (
-            (_ACTIVE_PROXY_INDEX + 1) % len(full_healthy_pool)
-            if (rotate_profile and len(full_healthy_pool) > 1)
-            else (_ACTIVE_PROXY_INDEX % len(full_healthy_pool))
+            (_ACTIVE_PROXY_INDEX + 1) % n_cands
+            if (rotate_profile and n_cands > 1)
+            else (_ACTIVE_PROXY_INDEX % n_cands)
         )
-        sel = select_best_available_proxy(full_healthy_pool, preferred_index=pref_idx)
-        if sel["all_quarantined"]:
+        sel = select_best_available_proxy(
+            full_healthy_pool,
+            preferred_index=pref_idx,
+            require_images=effective_require_image_probe,
+            include_direct=effective_include_direct,
+            prefer_proxies_over_direct=True,
+        )
+        if not sel.get("has_selection"):
             eta_s = sel.get("cooldown_eta_str") or format_cooldown_eta(sel.get("min_cooldown_remaining_s", 0))
+            dir_note = " (+ Direct)" if effective_include_direct else ""
             pause_msg = (
-                f"Auto-paused: All {len(full_healthy_pool)} configured proxy profile(s) hard-blocked/quarantined "
-                f"by Cloudflare WAF — earliest cooldown expires in {eta_s}"
+                f"Auto-paused: All {len(full_healthy_pool)} configured proxy profile(s){dir_note} "
+                f"hard-blocked/quarantined for '{req_cap_label}' — earliest cooldown expires in {eta_s}"
             )
             log_msg(f"  🛑 {pause_msg}")
             mark_cloudflare_action_required(reason=pause_msg, proxy_profile=get_active_proxy_profile().get("display", ""))
@@ -1420,22 +1474,26 @@ def connect_session(
                 if resumed:
                     clear_cloudflare_action_required()
                     full_healthy_pool, discovered_configs = _reload_pool_and_heal(proxy_pool)
-                    sel = select_best_available_proxy(full_healthy_pool, preferred_index=0)
-                    if sel["all_quarantined"]:
+                    sel = select_best_available_proxy(
+                        full_healthy_pool,
+                        preferred_index=0,
+                        require_images=effective_require_image_probe,
+                        include_direct=effective_include_direct,
+                        prefer_proxies_over_direct=True,
+                    )
+                    if not sel.get("has_selection"):
                         raise CloudflareEdgeBlockPaused(pause_msg)
                 else:
                     raise CloudflareEdgeBlockPaused(pause_msg)
             else:
                 raise CloudflareEdgeBlockPaused(pause_msg)
         effective_pool = list(sel["available_proxies"])
-        try:
+        if effective_pool and not is_direct_proxy(effective_pool[0]) and effective_pool[0] in full_healthy_pool:
             _ACTIVE_PROXY_INDEX = full_healthy_pool.index(effective_pool[0])
-        except ValueError:
-            _ACTIVE_PROXY_INDEX = 0
-    elif rotate_profile and len(effective_pool) > 1:
-        _ACTIVE_PROXY_INDEX = (_ACTIVE_PROXY_INDEX + 1) % len(effective_pool)
+        else:
+            _ACTIVE_PROXY_INDEX = len(full_healthy_pool)
 
-    cur_proxy_idx = 0 if effective_pool else 0
+    cur_proxy_idx = 0
     proxies_tried = 0
     local_proxy_self_healed = False
 
@@ -1450,13 +1508,6 @@ def connect_session(
             return _apply_proxy_to_session(existing_session, active_proxy, configs=discovered_configs)
         sess_no_sb = _create_http_session(proxy_url=active_proxy, rotate_tls=rotate_profile)
         return _apply_proxy_to_session(sess_no_sb, active_proxy, configs=discovered_configs)
-
-    if require_image_probe is not None:
-        effective_require_image_probe = bool(require_image_probe)
-    elif existing_session is not None and hasattr(existing_session, "_require_image_probe"):
-        effective_require_image_probe = bool(getattr(existing_session, "_require_image_probe"))
-    else:
-        effective_require_image_probe = True
 
     effective_max_attempts = (
         max(int(max_attempts or 1), len(effective_pool))
@@ -1537,7 +1588,7 @@ def connect_session(
                                     f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{active_prof['display']}' hit Cloudflare WAF hardblock — consider swapping this profile"
                                 )
                                 _record_proxy_event(f"HARDBLOCK: {active_prof['display']} (Cloudflare WAF)")
-                                _quarantine_active_proxy(active_proxy, "Cloudflare WAF hardblock", configs=discovered_configs)
+                                _quarantine_active_proxy(active_proxy, "Cloudflare WAF hardblock", configs=discovered_configs, capability="both")
                                 raise _CloudflareHardBlockError(f"Cloudflare WAF hard block ({title_s or 'HTTP 403'})")
                             if _is_browser_proxy_error(title_s, src_head):
                                 log_msg(
@@ -1620,7 +1671,7 @@ def connect_session(
                         f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{active_prof['display']}' hit Cloudflare hardblock/403 on /Images/Large/ pre-flight — consider swapping this profile"
                     )
                     _record_proxy_event(f"HARDBLOCK: {active_prof['display']} (HTTP 403 pre-flight)")
-                    _quarantine_active_proxy(active_proxy, "403_cf_block", configs=discovered_configs)
+                    _quarantine_active_proxy(active_proxy, "403_cf_block", configs=discovered_configs, capability="images")
                     raise _CloudflareHardBlockError(probe.get("message") or "Pre-flight /Images/Large/ returned HTTP 403")
                 if probe.get("classification") == "network_error" and _is_local_proxy_connection_refused(probe.get("message", ""), active_proxy):
                     raise _LocalProxyUnreachableError(probe.get("message") or "Local proxy unreachable")
@@ -1628,8 +1679,10 @@ def connect_session(
                 log_msg("  ℹ️ Skipping /Images/Large/ pre-flight gate (checklist/HTML-only mode; require_image_probe=False).")
 
             clear_cloudflare_action_required()
-            if active_proxy:
-                record_proxy_healthy_success(active_proxy)
+            record_proxy_healthy_success(
+                active_proxy,
+                capability="both" if effective_require_image_probe else "web",
+            )
             if existing_session is not None:
                 log_msg("✅ Cloudflare session refreshed in-place!")
             else:
@@ -1704,31 +1757,42 @@ def connect_session(
                 raise CloudflareEdgeBlockPaused(pause_msg)
 
             if isinstance(e, _CloudflareHardBlockError):
-                pool_for_q = full_healthy_pool or effective_pool
-                if pool_for_q:
-                    sel_next = select_best_available_proxy(pool_for_q, preferred_index=_ACTIVE_PROXY_INDEX + 1)
-                    if sel_next.get("selected_proxy") and sel_next["selected_proxy"] != active_proxy:
+                pool_for_q = full_healthy_pool
+                if pool_for_q or effective_include_direct:
+                    sel_next = select_best_available_proxy(
+                        pool_for_q,
+                        preferred_index=_ACTIVE_PROXY_INDEX + 1,
+                        require_images=effective_require_image_probe,
+                        include_direct=effective_include_direct,
+                        prefer_proxies_over_direct=True,
+                    )
+                    if sel_next.get("has_selection") and canonical_proxy_key(sel_next["selected_proxy"]) != canonical_proxy_key(active_proxy):
                         proxies_tried += 1
                         effective_pool = list(sel_next["available_proxies"])
                         cur_proxy_idx = 0
-                        try:
-                            _ACTIVE_PROXY_INDEX = pool_for_q.index(effective_pool[0])
-                        except ValueError:
-                            _ACTIVE_PROXY_INDEX = 0
+                        next_px = effective_pool[0]
+                        if not is_direct_proxy(next_px) and next_px in pool_for_q:
+                            _ACTIVE_PROXY_INDEX = pool_for_q.index(next_px)
+                            pool_pos_tuple = (_ACTIVE_PROXY_INDEX + 1, len(pool_for_q))
+                        else:
+                            _ACTIVE_PROXY_INDEX = len(pool_for_q)
+                            pool_pos_tuple = (len(pool_for_q) + 1, len(pool_for_q) + 1)
                         rotate_profile = True
+                        effective_max_attempts = max(effective_max_attempts, attempt + len(effective_pool))
                         active_prof = _switch_active_proxy_profile(
                             active_prof,
-                            effective_pool[0],
+                            next_px,
                             configs=discovered_configs,
                             reason="Cloudflare WAF hardblock",
-                            pool_pos=(_ACTIVE_PROXY_INDEX + 1, len(pool_for_q)),
+                            pool_pos=pool_pos_tuple,
                         )
                         time.sleep(min(4, 2 * attempt))
                         continue
                     eta_note = ""
                     if sel_next.get("all_quarantined"):
                         eta_str = sel_next.get("cooldown_eta_str") or format_cooldown_eta(sel_next.get("min_cooldown_remaining_s", 0))
-                        eta_note = f" (all {len(pool_for_q)} proxy profile(s) quarantined; earliest cooldown expires in {eta_str})"
+                        dir_note = " (+ Direct)" if effective_include_direct else ""
+                        eta_note = f" (all {len(pool_for_q)} proxy profile(s){dir_note} quarantined for '{req_cap_label}'; earliest cooldown expires in {eta_str})"
                     pause_msg = (
                         f"Auto-paused after exhausting all {len(pool_for_q)} configured proxies: "
                         f"IP hard-blocked by Cloudflare WAF{eta_note} — switch VPN node or wait for cooldown, then click Resume"
@@ -1902,7 +1966,11 @@ class CloudflareImageCircuitBreaker:
                 f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare hardblock/403 on {url} — consider swapping this profile"
             )
             _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP 403)")
-            _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "HTTP 403 hardblock")
+            _quarantine_active_proxy(
+                _resolve_session_proxy_url(req_session),
+                "HTTP 403 hardblock",
+                capability="images" if "/images/" in str(url).lower() else "both",
+            )
             log_msg(
                 f"  🛡️ [HTTP 403 Circuit Breaker] Burst #{self.consecutive_blocks} on {url} — "
                 f"Running single stealth-browser re-auth attempt (1/1)..."
@@ -2106,7 +2174,11 @@ def safe_get(
                                 f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare challenge/403 on {clean_url} — consider swapping this profile"
                             )
                             _record_proxy_event(f"HARDBLOCK: {prof_display} (CF challenge)")
-                            _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "CF challenge 200")
+                            _quarantine_active_proxy(
+                                _resolve_session_proxy_url(req_session),
+                                "CF challenge 200",
+                                capability="images" if is_img_url else "both",
+                            )
                             learner.record_cf_challenge(ep_key)
                             if circuit_breaker is not None:
                                 action = circuit_breaker.handle_block(403, clean_url, req_session)
@@ -2158,7 +2230,11 @@ def safe_get(
                     f"  ⚠️ [Proxy] [HARDBLOCK] Profile '{prof_display}' hit Cloudflare hardblock/403 on {clean_url} — consider swapping this profile"
                 )
                 _record_proxy_event(f"HARDBLOCK: {prof_display} (HTTP 403)")
-                _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "HTTP 403")
+                _quarantine_active_proxy(
+                    _resolve_session_proxy_url(req_session),
+                    "HTTP 403",
+                    capability="images" if "/images/" in clean_url.lower() else "both",
+                )
                 log_msg(f"  🛡️ [HTTP 403 Forbidden | {elapsed_ms}ms] {clean_url} — Re-authenticating Cloudflare ({net_attempt}/{retries})")
                 connect_session(
                     existing_session=req_session,
@@ -2204,7 +2280,11 @@ def safe_get(
                     learner.record_cf_challenge(ep_key)
                     prof_display = _resolve_session_proxy_display(req_session)
                     _record_proxy_event(f"HARDBLOCK: {prof_display} (CF 503 challenge)")
-                    _quarantine_active_proxy(_resolve_session_proxy_url(req_session), "CF 503 challenge")
+                    _quarantine_active_proxy(
+                        _resolve_session_proxy_url(req_session),
+                        "CF 503 challenge",
+                        capability="images" if "/images/" in clean_url.lower() else "both",
+                    )
                     if circuit_breaker is not None:
                         action = circuit_breaker.handle_block(503, clean_url, req_session)
                         if action == "retry":
