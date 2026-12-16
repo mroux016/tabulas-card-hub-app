@@ -911,6 +911,9 @@ def _start_background_vendor_js_prewarm():
     threading.Thread(target=_vendor_worker, name="tabulas-vendor-js-prewarm", daemon=True).start()
 
 
+_SERVER_BOOT_EPOCH: float = time.time()
+_SERVER_SESSION_ID: str = uuid.uuid4().hex[:12]
+
 _REVISION_LOCK = threading.Lock()
 _REVISION_COUNTERS: dict[str, int] = {
     "batches": 1,
@@ -1526,11 +1529,16 @@ def _build_tabulas_react_html_v2(jsx_path: Path) -> str:
 # MTIME-KEYED IN-MEMORY CHECKLIST CACHE & SKU RANGE PARSER
 # ==============================================================================
 _MEM_CACHE_LOCK = threading.RLock()
+_INV_LOAD_LOCK = threading.Lock()
+_DIR_LOAD_LOCK = threading.Lock()
+_LOTS_CACHE_LOCK = threading.Lock()
 _SHUTDOWN_EVENT = threading.Event()
 _CHK_MASTER_CACHE = {"mtime": -1.0, "path": "", "df": None, "known_sets": [], "known_years": []}
 _CHK_SET_CACHE: "OrderedDict[str, tuple[float, object]]" = OrderedDict()
 _INV_MEM_CACHE = {"mtime": -1.0, "rows": []}
 _DIR_MEM_CACHE = {"mtime": -1.0, "rows": []}
+_DIR_ENRICHED_CACHE: dict[str, Any] = {"sig": None, "rows": []}
+_SALES_LOTS_CACHE: dict[tuple, dict] = {}
 
 
 def _invalidate_checklist_ram_cache() -> dict[str, object]:
@@ -1595,11 +1603,16 @@ def _build_undo_memory_server_context() -> dict:
                 _INV_MEM_CACHE["rows"] = []
                 _DIR_MEM_CACHE["mtime"] = -1.0
                 _DIR_MEM_CACHE["rows"] = []
+                _DIR_ENRICHED_CACHE["sig"] = None
+                _DIR_ENRICHED_CACHE["rows"] = []
+                _SALES_LOTS_CACHE.clear()
                 cleared.extend([
                     "chk_master_cache",
                     "chk_set_cache",
                     "inventory_mem_cache",
                     "directory_mem_cache",
+                    "directory_enriched_cache",
+                    "sales_lots_cache",
                 ])
         return {"cleared": cleared}
 
@@ -1940,19 +1953,25 @@ def _get_cached_inventory_records() -> list[dict]:
         return rows
 
     try:
+        mt = INVENTORY_FILE.stat().st_mtime
+        meta_mt = meta_p.stat().st_mtime if meta_p.is_file() else -1.0
         with _MEM_CACHE_LOCK:
+            if _INV_MEM_CACHE["mtime"] == (mt, meta_mt):
+                return list(_INV_MEM_CACHE["rows"])
+        with _INV_LOAD_LOCK:
             mt = INVENTORY_FILE.stat().st_mtime
             meta_mt = meta_p.stat().st_mtime if meta_p.is_file() else -1.0
-            if _INV_META_MTIME_CACHE["mtime"] != meta_mt:
-                _INV_META_MTIME_CACHE["map"] = _cli_mod.load_inventory_valuation_meta(meta_p)
+            with _MEM_CACHE_LOCK:
+                if _INV_MEM_CACHE["mtime"] == (mt, meta_mt):
+                    return list(_INV_MEM_CACHE["rows"])
+            meta_map_now = _cli_mod.load_inventory_valuation_meta(meta_p)
+            normed = _norm_rows(_read_csv_records(INVENTORY_FILE, max_rows=50000), meta_map_now)
+            with _MEM_CACHE_LOCK:
+                _INV_META_MTIME_CACHE["map"] = meta_map_now
                 _INV_META_MTIME_CACHE["mtime"] = meta_mt
-            if _INV_MEM_CACHE["mtime"] != (mt, meta_mt):
-                _INV_MEM_CACHE["rows"] = _norm_rows(
-                    _read_csv_records(INVENTORY_FILE, max_rows=50000),
-                    dict(_INV_META_MTIME_CACHE["map"]),
-                )
+                _INV_MEM_CACHE["rows"] = normed
                 _INV_MEM_CACHE["mtime"] = (mt, meta_mt)
-            return list(_INV_MEM_CACHE["rows"])
+                return list(_INV_MEM_CACHE["rows"])
     except Exception:
         return _norm_rows(
             _read_csv_records(INVENTORY_FILE, max_rows=50000),
@@ -2357,24 +2376,68 @@ def _get_cached_directory_records() -> list[dict]:
                 cart_rows=cart_rows,
             )
 
-        with _MEM_CACHE_LOCK:
-            import Core.config as _cfg_d
+        import Core.config as _cfg_d
 
-            mt_dir = MASTER_DIRECTORY_CSV_FILE.stat().st_mtime if MASTER_DIRECTORY_CSV_FILE.exists() else 0.0
+        def _safe_mtime_ns(p_obj) -> int:
+            try:
+                p_c = Path(p_obj)
+                return int(p_c.stat().st_mtime_ns) if p_c.is_file() else 0
+            except Exception:
+                return 0
+
+        def _compute_dir_enriched_sig() -> tuple:
+            mt_dir = _safe_mtime_ns(MASTER_DIRECTORY_CSV_FILE)
             mt_ov = 0
             if getattr(_cfg_d, "is_dev_sandbox_overlay", lambda: False)():
-                ov_dir_p = _cfg_d.get_sandbox_directory_overlay_path()
-                if ov_dir_p.is_file():
-                    mt_ov = int(ov_dir_p.stat().st_mtime_ns)
-            sig_dir = (mt_dir, mt_ov)
-            if MASTER_DIRECTORY_CSV_FILE.exists() and _DIR_MEM_CACHE["mtime"] == sig_dir and _DIR_MEM_CACHE["rows"]:
-                return _enrich_dir_rows(_DIR_MEM_CACHE["rows"])
-            df_dir = load_tcdb_master_directory()
-            rows = df_dir.to_dict(orient="records")
-            if MASTER_DIRECTORY_CSV_FILE.exists():
-                _DIR_MEM_CACHE["rows"] = rows
-                _DIR_MEM_CACHE["mtime"] = sig_dir
-            return _enrich_dir_rows(rows)
+                mt_ov = _safe_mtime_ns(_cfg_d.get_sandbox_directory_overlay_path())
+            base_data_dir = Path(getattr(_cfg_d, "DATA_DIR", Path(_cfg_d.BASE_DIR) / "Data"))
+            rel_p = getattr(_cfg_d, "RELEASE_DATES_FILE", base_data_dir / "release_dates_cache.json")
+            trk_p = getattr(_cfg_d, "TRACKED_SETS_JSON_FILE", base_data_dir / "tracked_sets.json")
+            return (
+                mt_dir,
+                mt_ov,
+                _safe_mtime_ns(rel_p),
+                _safe_mtime_ns(trk_p),
+                _safe_mtime_ns(SET_CART_JSON_FILE),
+            )
+
+        sig_enriched = _compute_dir_enriched_sig()
+        with _MEM_CACHE_LOCK:
+            if (
+                MASTER_DIRECTORY_CSV_FILE.exists()
+                and _DIR_ENRICHED_CACHE.get("sig") == sig_enriched
+                and _DIR_ENRICHED_CACHE.get("rows")
+            ):
+                return list(_DIR_ENRICHED_CACHE["rows"])
+
+        with _DIR_LOAD_LOCK:
+            sig_enriched = _compute_dir_enriched_sig()
+            with _MEM_CACHE_LOCK:
+                if (
+                    MASTER_DIRECTORY_CSV_FILE.exists()
+                    and _DIR_ENRICHED_CACHE.get("sig") == sig_enriched
+                    and _DIR_ENRICHED_CACHE.get("rows")
+                ):
+                    return list(_DIR_ENRICHED_CACHE["rows"])
+                sig_dir = (sig_enriched[0], sig_enriched[1])
+                raw_rows = (
+                    list(_DIR_MEM_CACHE["rows"])
+                    if (MASTER_DIRECTORY_CSV_FILE.exists() and _DIR_MEM_CACHE["mtime"] == sig_dir and _DIR_MEM_CACHE["rows"])
+                    else None
+                )
+
+            if raw_rows is None:
+                df_dir = load_tcdb_master_directory()
+                raw_rows = df_dir.to_dict(orient="records")
+
+            enriched_rows = _enrich_dir_rows(raw_rows)
+            with _MEM_CACHE_LOCK:
+                if MASTER_DIRECTORY_CSV_FILE.exists():
+                    _DIR_MEM_CACHE["rows"] = raw_rows
+                    _DIR_MEM_CACHE["mtime"] = sig_dir
+                    _DIR_ENRICHED_CACHE["sig"] = sig_enriched
+                    _DIR_ENRICHED_CACHE["rows"] = enriched_rows
+            return list(enriched_rows)
     except Exception:
         return []
 
@@ -2480,6 +2543,11 @@ def _start_background_cache_prewarm():
         try:
             from Core.rate_learner import get_rate_learner
             get_rate_learner().get_dashboard_summary()
+        except Exception:
+            pass
+        try:
+            from Core.compute_backend import trigger_background_hardware_probe
+            trigger_background_hardware_probe(force=False)
         except Exception:
             pass
         elapsed = round(time.time() - t0, 2)
@@ -4141,6 +4209,40 @@ def _get_live_lanes_and_logs() -> dict:
         except Exception:
             pass
 
+        def _parse_lane_ts_epoch(raw_ts: Any) -> Optional[float]:
+            if isinstance(raw_ts, (int, float)):
+                val_f = float(raw_ts)
+                return val_f if val_f > 0 else None
+            s_ts = str(raw_ts or "").strip()
+            if not s_ts:
+                return None
+            try:
+                return datetime.fromisoformat(s_ts.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                pass
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+                try:
+                    return datetime.strptime(s_ts, fmt).timestamp()
+                except Exception:
+                    continue
+            return None
+
+        for _lk_ps, _st_ps in safe_states.items():
+            if not isinstance(_st_ps, dict):
+                continue
+            _st_u = str(_st_ps.get("status") or "").strip().upper()
+            if _st_u in ("COMPLETED", "FAILED", "STOPPED", "INTERRUPTED"):
+                _fin_ep = _parse_lane_ts_epoch(
+                    _st_ps.get("finished_epoch")
+                    or _st_ps.get("end_epoch")
+                    or _st_ps.get("updated_at")
+                )
+                _st_ps["prior_session"] = bool(
+                    _fin_ep is not None and _fin_ep < (_SERVER_BOOT_EPOCH - 1.0)
+                )
+            else:
+                _st_ps["prior_session"] = False
+
         return {
             "lanes": safe_states,
             "logs": logs_by_lane,
@@ -4151,6 +4253,8 @@ def _get_live_lanes_and_logs() -> dict:
             "cloudflare_alert": cloudflare_alert,
             "active_queue_summary": active_q_summary,
             "runLogFiles": [],
+            "server_boot_epoch": _SERVER_BOOT_EPOCH,
+            "server_session_id": _SERVER_SESSION_ID,
         }
     except Exception as e:
         resumable_cps_err: list[dict] = []
@@ -4241,6 +4345,8 @@ def _build_empty_lanes_snapshot() -> dict:
         },
         "active_queue_summary": {},
         "runLogFiles": [],
+        "server_boot_epoch": _SERVER_BOOT_EPOCH,
+        "server_session_id": _SERVER_SESSION_ID,
         "revision": "ln-0-init",
     }
 
@@ -5933,7 +6039,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/compute/status":
             from Core.compute_backend import probe_system_hardware
             force_p = (query.get("refresh") or ["false"])[0].lower() == "true"
-            self._send_json(probe_system_hardware(force_refresh=force_p))
+            self._send_json(probe_system_hardware(force_refresh=force_p, wait=False))
             return
 
         if route == "/api/scraper/settings":
@@ -7112,7 +7218,6 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/sales/lots":
             import math
-            from Core.database import load_inventory_df
             from Core.sales_engine import build_card_level_inventory_df, generate_lot_and_set_recommendations
 
             def _sanitize_lot_val(v):
@@ -7124,27 +7229,48 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     return {str(k): _sanitize_lot_val(val) for k, val in v.items()}
                 return v
 
-            inv_df = load_inventory_df()
             strict_multi = (query.get("strictMulti") or ["true"])[0].lower() == "true"
-            lots_df = generate_lot_and_set_recommendations(inv_df, only_surplus_multi_copies=strict_multi)
-            card_lvl_df = build_card_level_inventory_df(inv_df, default_retain_qty=1)
-            raw_lots = lots_df.to_dict(orient="records") if not lots_df.empty else []
-            clean_lots = []
-            for row in raw_lots:
-                cleaned = _sanitize_lot_val(row)
-                if not isinstance(cleaned.get("Included_Cards"), list):
-                    cleaned["Included_Cards"] = []
-                if not isinstance(cleaned.get("Missing_Cards"), list):
-                    cleaned["Missing_Cards"] = []
-                cleaned["Target_Total_Cards"] = int(cleaned.get("Target_Total_Cards") or cleaned.get("Total_Cards") or 0)
-                cleaned["Included_Count"] = int(cleaned.get("Included_Count") or len(cleaned["Included_Cards"]) or cleaned.get("Total_Cards") or 0)
-                cleaned["Missing_Count"] = int(cleaned.get("Missing_Count") or len(cleaned["Missing_Cards"]) or 0)
-                cleaned["Completion_Summary"] = str(cleaned.get("Completion_Summary") or "")
-                clean_lots.append(cleaned)
-            self._send_json({
-                "lots": clean_lots,
-                "cardLevel": card_lvl_df.to_dict(orient="records") if not card_lvl_df.empty else [],
-            })
+            inv_df, inv_mt_ns = _get_cached_inventory_df_and_mtime()
+            try:
+                tgt_mt = int(CARD_LEVEL_TARGETS_FILE.stat().st_mtime_ns) if CARD_LEVEL_TARGETS_FILE.exists() else 0
+            except OSError:
+                tgt_mt = 0
+            try:
+                ms_mt = int(MARKET_SETTINGS_FILE.stat().st_mtime_ns) if MARKET_SETTINGS_FILE.exists() else 0
+            except OSError:
+                ms_mt = 0
+            lots_cache_key = (int(inv_mt_ns), bool(strict_multi), tgt_mt, ms_mt)
+
+            with _MEM_CACHE_LOCK:
+                cached_lots = _SALES_LOTS_CACHE.get(lots_cache_key)
+            if cached_lots is None:
+                with _LOTS_CACHE_LOCK:
+                    with _MEM_CACHE_LOCK:
+                        cached_lots = _SALES_LOTS_CACHE.get(lots_cache_key)
+                    if cached_lots is None:
+                        lots_df = generate_lot_and_set_recommendations(inv_df, only_surplus_multi_copies=strict_multi)
+                        card_lvl_df = build_card_level_inventory_df(inv_df, default_retain_qty=1)
+                        raw_lots = lots_df.to_dict(orient="records") if not lots_df.empty else []
+                        clean_lots = []
+                        for row in raw_lots:
+                            cleaned = _sanitize_lot_val(row)
+                            if not isinstance(cleaned.get("Included_Cards"), list):
+                                cleaned["Included_Cards"] = []
+                            if not isinstance(cleaned.get("Missing_Cards"), list):
+                                cleaned["Missing_Cards"] = []
+                            cleaned["Target_Total_Cards"] = int(cleaned.get("Target_Total_Cards") or cleaned.get("Total_Cards") or 0)
+                            cleaned["Included_Count"] = int(cleaned.get("Included_Count") or len(cleaned["Included_Cards"]) or cleaned.get("Total_Cards") or 0)
+                            cleaned["Missing_Count"] = int(cleaned.get("Missing_Count") or len(cleaned["Missing_Cards"]) or 0)
+                            cleaned["Completion_Summary"] = str(cleaned.get("Completion_Summary") or "")
+                            clean_lots.append(cleaned)
+                        cached_lots = {
+                            "lots": clean_lots,
+                            "cardLevel": card_lvl_df.to_dict(orient="records") if not card_lvl_df.empty else [],
+                        }
+                        with _MEM_CACHE_LOCK:
+                            _SALES_LOTS_CACHE.clear()
+                            _SALES_LOTS_CACHE[lots_cache_key] = cached_lots
+            self._send_json(cached_lots)
             return
         if route == "/api/config/set-cart":
             self._send_json(_read_json_file(SET_CART_JSON_FILE, []))
@@ -8189,7 +8315,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/inventory/backfill-stage2":
             from Core.database import load_inventory_df
             from Core.global_scan_queue import (
-                _committed_row_needs_stage2_pregrade,
+                classify_committed_stage2_eligibility,
                 enqueue_batch_for_manual_pregrade,
                 enqueue_stage2_polish,
                 ensure_stage2_polish_workers,
@@ -8239,12 +8365,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             inv_df = load_inventory_df()
             matched_skus: list[str] = []
+            skipped_missing_image = 0
             if inv_df is not None and not inv_df.empty and "SKU" in inv_df.columns:
                 for _, row in inv_df.iterrows():
                     sku_s = str(row.get("SKU") or "").strip()
                     if not sku_s:
-                        continue
-                    if not _committed_row_needs_stage2_pregrade(row, REVIEWED_CARDS_DIR):
                         continue
                     if req_skus:
                         if sku_s not in req_skus:
@@ -8255,6 +8380,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 continue
                         except Exception:
                             continue
+                    elig = classify_committed_stage2_eligibility(row, REVIEWED_CARDS_DIR)
+                    if elig == "missing_front_image":
+                        skipped_missing_image += 1
+                        continue
+                    if elig != "eligible":
+                        continue
                     matched_skus.append(sku_s)
 
             total_enqueued = 0
@@ -8285,6 +8416,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "enqueued": total_enqueued,
                     "matched": len(matched_skus),
+                    "skipped_missing_image": skipped_missing_image,
                     "skus": matched_skus,
                     "workers_started": workers_started,
                     "dormant": dormant_s2,
@@ -12879,7 +13011,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 f"Saved GPU Settings (mode={saved_cs['compute_mode']})",
                 f"ocr_gpu={saved_cs['enable_ocr_gpu']}, opencl={saved_cs['enable_opencl_cv']}, max_gpu_workers={saved_cs['max_concurrent_gpu_workers']}",
             )
-            self._send_json({"success": True, "settings": saved_cs, "status": probe_system_hardware(force_refresh=True)})
+            self._send_json({"success": True, "settings": saved_cs, "status": probe_system_hardware(force_refresh=True, wait=False)})
             return
 
         if route == "/api/scraper/settings" and isinstance(payload, dict):

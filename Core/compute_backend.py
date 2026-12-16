@@ -99,8 +99,13 @@ _SETTINGS_LOCK = threading.Lock()
 _OCR_LOCK = threading.Lock()
 _ORT_PATCH_LOCK = threading.Lock()
 _DML_RUN_LOCK = threading.Lock()
+_HW_PROBE_LOCK = threading.RLock()
 
 _CACHED_HW_PROBE: Optional[dict] = None
+_HW_PROBE_TIMESTAMP: float = 0.0
+_HW_PROBE_TTL_SEC: float = 120.0
+_HW_PROBE_INFLIGHT: bool = False
+_HW_PROBE_DONE_EVENT: Optional[threading.Event] = None
 _CACHED_PRIMARY_VRAM_GB: Optional[float] = None
 _CACHED_OCR_ENGINE = None
 _CACHED_OCR_PROVIDER = "CPUExecutionProvider"
@@ -210,7 +215,7 @@ def get_effective_max_scan_workers(settings: Optional[dict] = None) -> int:
     return max(1, min(MAX_CONCURRENT_SCAN_WORKERS, parsed))
 
 
-def load_compute_settings() -> dict:
+def load_compute_settings(*, probe_vram: bool = True) -> dict:
     ensure_directories()
     out = dict(DEFAULT_COMPUTE_SETTINGS)
     has_explicit_gpu_workers = False
@@ -272,7 +277,10 @@ def load_compute_settings() -> dict:
         )
     except Exception:
         out["max_concurrent_scan_workers"] = MAX_CONCURRENT_SCAN_WORKERS
-    rec_default, _ = get_recommended_max_gpu_workers(compute_mode=out["compute_mode"])
+    if probe_vram or _CACHED_PRIMARY_VRAM_GB is not None:
+        rec_default, _ = get_recommended_max_gpu_workers(compute_mode=out["compute_mode"])
+    else:
+        rec_default, _ = get_recommended_max_gpu_workers(vram_gb=0.0, compute_mode=out["compute_mode"])
     if has_explicit_gpu_workers:
         out["max_concurrent_gpu_workers"] = clamp_gpu_worker_count(
             out.get("max_concurrent_gpu_workers"), fallback=rec_default
@@ -336,7 +344,8 @@ def save_compute_settings(updates: dict) -> dict:
         except Exception:
             pass
     _PROCESS_FORCED_CPU = False
-    _CACHED_HW_PROBE = None
+    with _HW_PROBE_LOCK:
+        _HW_PROBE_TIMESTAMP = 0.0
     _CACHED_PRIMARY_VRAM_GB = None
     with _OCR_LOCK:
         _CACHED_OCR_ENGINE = None
@@ -591,7 +600,7 @@ def resolve_target_gpu_device(
       - Default (`-1`, Auto) -> ALWAYS prioritizes the discrete GPU (`dGPU`) with the highest
         dedicated VRAM (e.g. RX 9070 XT 16 GB over Ryzen iGPU 512 MB)!
     """
-    cfg = settings or load_compute_settings()
+    cfg = settings if settings is not None else load_compute_settings()
     dxgi_list = adapters if adapters is not None else _probe_dxgi_adapters()
     if not dxgi_list:
         return 0, {"device_id": 0, "name": "Default GPU #0", "vendor": "Unknown", "vram_gb": 0.0, "is_discrete": True, "adapter_type": "GPU"}
@@ -774,7 +783,7 @@ def resolve_target_onnx_provider(
     """Resolves the active ONNX Execution Provider according to the user's mode, purpose ('ocr' vs 'neural'), and hardware cascade."""
     if _PROCESS_FORCED_CPU:
         return "CPUExecutionProvider"
-    cfg = settings or load_compute_settings()
+    cfg = settings if settings is not None else load_compute_settings()
     mode = str(cfg.get("compute_mode") or "auto").lower()
     if mode == "cpu":
         return "CPUExecutionProvider"
@@ -811,7 +820,7 @@ def get_recommended_neural_batch_size(settings: Optional[dict] = None) -> int:
       - Caps at 8 when running on CPUExecutionProvider.
       - Caps at 16 when target GPU reports 0 < vram_gb < 8.0.
     """
-    cfg = settings or load_compute_settings()
+    cfg = settings if settings is not None else load_compute_settings()
     try:
         bs = int(cfg.get("neural_batch_size", 32))
     except Exception:
@@ -830,37 +839,83 @@ def get_recommended_neural_batch_size(settings: Optional[dict] = None) -> int:
     return max(4, min(64, bs))
 
 
-def probe_system_hardware(force_refresh: bool = False) -> dict:
-    """
-    Runs a full non-destructive hardware & acceleration probe across Windows GPUs,
-    ONNX Runtime providers (DirectML/CUDA/CPU), OpenCV OpenCL, VRAM worker slots,
-    and Step-3 Neural Vision readiness.
-    """
-    global _CACHED_HW_PROBE
-    if _CACHED_HW_PROBE is not None and not force_refresh:
-        # Refresh dynamic fields (settings, claims, neural models) cheaply
-        settings = load_compute_settings()
-        claims = get_active_gpu_worker_claims()
-        res = dict(_CACHED_HW_PROBE)
-        res["settings"] = settings
-        res["active_ocr_provider"] = resolve_target_onnx_provider(settings, res.get("onnxruntime"))
-        res["active_gpu_workers"] = claims
-        res["active_gpu_worker_count"] = len(claims)
-        _pg_vram = float((res.get("primary_gpu") or {}).get("vram_gb", 0.0) or 0.0)
-        _rec_gpu_w, _cap_gpu_w = get_recommended_max_gpu_workers(
-            vram_gb=_pg_vram, compute_mode=settings.get("compute_mode")
-        )
-        res["recommended_gpu_workers"] = _rec_gpu_w
-        res["max_configurable_gpu_workers"] = _cap_gpu_w
-        res["opencl"] = _probe_opencv_opencl_info()
-        try:
-            from Core.neural_vision import get_neural_foundation_status
-            res["neural_foundation"] = get_neural_foundation_status()
-        except Exception:
-            res["neural_foundation"] = {}
-        return res
-
+def _overlay_dynamic_compute_fields(base_probe: dict, *, refreshing: bool = False) -> dict:
+    """Overlays fast (<2ms) live settings & worker claims onto a cached hardware probe without blocking."""
     settings = load_compute_settings()
+    claims = get_active_gpu_worker_claims()
+    res = dict(base_probe)
+    res["settings"] = settings
+    active_prov = resolve_target_onnx_provider(settings, res.get("onnxruntime"))
+    res["active_ocr_provider"] = active_prov
+    res["gpu_ocr_ready"] = active_prov in ("DmlExecutionProvider", "CUDAExecutionProvider")
+    res["active_gpu_workers"] = claims
+    res["active_gpu_worker_count"] = len(claims)
+    _pg_vram = float((res.get("primary_gpu") or {}).get("vram_gb", 0.0) or 0.0)
+    _rec_gpu_w, _cap_gpu_w = get_recommended_max_gpu_workers(
+        vram_gb=_pg_vram, compute_mode=settings.get("compute_mode")
+    )
+    res["recommended_gpu_workers"] = _rec_gpu_w
+    res["max_configurable_gpu_workers"] = _cap_gpu_w
+    if refreshing:
+        res["refreshing"] = True
+    return res
+
+
+def _build_initial_compute_placeholder(refreshing: bool = True) -> dict:
+    """Lightweight non-blocking payload returned when `/api/compute/status` is queried before first probe completes."""
+    settings = load_compute_settings(probe_vram=False)
+    claims = get_active_gpu_worker_claims()
+    rec_gpu_w, cap_gpu_w = get_recommended_max_gpu_workers(
+        vram_gb=0.0, compute_mode=settings.get("compute_mode")
+    )
+    return {
+        "probed_at": "",
+        "probing": True,
+        "refreshing": bool(refreshing),
+        "platform": sys.platform,
+        "python_exe": sys.executable,
+        "cpu_count": os.cpu_count() or 1,
+        "gpus": [],
+        "dxgi_adapters": [],
+        "selected_gpu_device_id": int(settings.get("preferred_gpu_device_id", -1)),
+        "selected_gpu": {
+            "device_id": 0,
+            "name": "Detecting GPU...",
+            "vendor": "Unknown",
+            "vram_gb": 0.0,
+            "is_discrete": False,
+            "adapter_type": "CPU",
+            "driver_version": "",
+        },
+        "primary_gpu": {
+            "device_id": 0,
+            "name": "Detecting GPU...",
+            "vendor": "Unknown",
+            "vram_gb": 0.0,
+            "is_discrete": False,
+            "adapter_type": "CPU",
+            "driver_version": "",
+        },
+        "onnxruntime": {},
+        "opencl": {},
+        "settings": settings,
+        "recommended_gpu_workers": rec_gpu_w,
+        "max_configurable_gpu_workers": cap_gpu_w,
+        "active_ocr_provider": "CPUExecutionProvider",
+        "gpu_ocr_ready": False,
+        "needs_directml_install": False,
+        "active_gpu_workers": claims,
+        "active_gpu_worker_count": len(claims),
+        "neural_foundation": {},
+        "phase_b_status": "Planned (Phase A VRAM Guardrails Active; SharedInferenceClient Ready)",
+    }
+
+
+def _run_full_hardware_probe_sync() -> dict:
+    """Executes the full DXGI + WMI + ONNX + OpenCL + Neural probe and updates the module cache."""
+    global _CACHED_HW_PROBE, _HW_PROBE_TIMESTAMP, _CACHED_PRIMARY_VRAM_GB
+
+    settings = load_compute_settings(probe_vram=False)
     dxgi_adapters = _probe_dxgi_adapters()
     gpus = dxgi_adapters if dxgi_adapters else _probe_windows_gpus()
     sel_dev_id, sel_gpu = resolve_target_gpu_device(settings=settings, adapters=dxgi_adapters)
@@ -917,8 +972,90 @@ def probe_system_hardware(force_refresh: bool = False) -> dict:
         "neural_foundation": neural_status,
         "phase_b_status": "Planned (Phase A VRAM Guardrails Active; SharedInferenceClient Ready)",
     }
-    _CACHED_HW_PROBE = probe_out
+    with _HW_PROBE_LOCK:
+        _CACHED_HW_PROBE = probe_out
+        _HW_PROBE_TIMESTAMP = time.time()
+        _CACHED_PRIMARY_VRAM_GB = max(0.0, float(primary_gpu.get("vram_gb", 0.0) or 0.0))
     return probe_out
+
+
+def trigger_background_hardware_probe(force: bool = False) -> bool:
+    """
+    Starts a single-flight background hardware probe if none is currently running
+    (and either `force=True` or no valid cache exists). Returns True if a new thread was launched.
+    """
+    global _HW_PROBE_INFLIGHT, _HW_PROBE_DONE_EVENT
+
+    with _HW_PROBE_LOCK:
+        if _HW_PROBE_INFLIGHT:
+            return False
+        if not force and _CACHED_HW_PROBE is not None and (time.time() - _HW_PROBE_TIMESTAMP) <= _HW_PROBE_TTL_SEC:
+            return False
+        ev = threading.Event()
+        _HW_PROBE_INFLIGHT = True
+        _HW_PROBE_DONE_EVENT = ev
+
+    def _bg_probe_worker():
+        global _HW_PROBE_INFLIGHT
+        try:
+            _run_full_hardware_probe_sync()
+        except Exception:
+            pass
+        finally:
+            with _HW_PROBE_LOCK:
+                _HW_PROBE_INFLIGHT = False
+            ev.set()
+
+    threading.Thread(target=_bg_probe_worker, name="tabulas-hw-probe", daemon=True).start()
+    return True
+
+
+def probe_system_hardware(
+    force_refresh: bool = False,
+    *,
+    wait: bool = True,
+    max_age_sec: Optional[float] = None,
+) -> dict:
+    """
+    Non-destructive hardware & acceleration probe across Windows GPUs, ONNX Runtime
+    providers, OpenCV OpenCL, VRAM worker slots, and Step-3 Neural Vision readiness.
+    When `wait=False` (HTTP request path), returns cached results immediately (<2ms)
+    and refreshes stale/forced probes on a single-flight background thread.
+    """
+    ttl = _HW_PROBE_TTL_SEC if max_age_sec is None else max(0.0, float(max_age_sec))
+
+    with _HW_PROBE_LOCK:
+        cached = _CACHED_HW_PROBE
+        age = (time.time() - _HW_PROBE_TIMESTAMP) if cached is not None else float("inf")
+        inflight_ev = _HW_PROBE_DONE_EVENT if _HW_PROBE_INFLIGHT else None
+
+    if cached is not None and not force_refresh:
+        if age > ttl:
+            trigger_background_hardware_probe(force=True)
+        return _overlay_dynamic_compute_fields(cached, refreshing=bool(_HW_PROBE_INFLIGHT))
+
+    if not wait:
+        trigger_background_hardware_probe(force=bool(force_refresh or cached is None))
+        if cached is not None:
+            return _overlay_dynamic_compute_fields(cached, refreshing=True)
+        return _build_initial_compute_placeholder(refreshing=True)
+
+    # Synchronous wait=True path coalesced through the single-flight background probe
+    if inflight_ev is not None and not force_refresh:
+        inflight_ev.wait(timeout=30.0)
+        with _HW_PROBE_LOCK:
+            if _CACHED_HW_PROBE is not None:
+                return _overlay_dynamic_compute_fields(_CACHED_HW_PROBE)
+
+    trigger_background_hardware_probe(force=True)
+    with _HW_PROBE_LOCK:
+        ev_wait = _HW_PROBE_DONE_EVENT
+    if ev_wait is not None:
+        ev_wait.wait(timeout=30.0)
+    with _HW_PROBE_LOCK:
+        if _CACHED_HW_PROBE is not None:
+            return _overlay_dynamic_compute_fields(_CACHED_HW_PROBE)
+    return _run_full_hardware_probe_sync()
 
 
 # ==============================================================================
@@ -1145,7 +1282,7 @@ def create_onnx_session(model_path: Path, prefer_gpu: bool = True, purpose: str 
 def configure_opencv_opencl(settings: Optional[dict] = None, log_cb: Optional[Callable[[str], None]] = None) -> bool:
     """Enables or disables OpenCV OpenCL (`cv2.UMat`) according to user settings & hardware support (defaults to CPU False)."""
     global _OPENCL_ACTIVE_FOR_PROCESS
-    cfg = settings or load_compute_settings()
+    cfg = settings if settings is not None else load_compute_settings()
     ocl_enabled = cfg.get("enable_opencl_cv", cfg.get("enable_opencl", cfg.get("opencl", False)))
     want_ocl = (
         not _PROCESS_FORCED_CPU

@@ -8752,6 +8752,27 @@ def _verify_candidate_whole_image(
     return best
 
 
+TIER4_MAX_WALL_CLOCK_SEC = float(os.environ.get("TABULAS_TIER4_MAX_SEC", "12.0") or 12.0)
+TIER4_MAX_COLLECTION_EVALS = int(os.environ.get("TABULAS_TIER4_MAX_COLLECTION_EVALS", "400") or 400)
+TIER4_MAX_REF_EVALS = int(os.environ.get("TABULAS_TIER4_MAX_REF_EVALS", "600") or 600)
+
+
+def _get_tier4_budget_cfg() -> tuple[float, int, int]:
+    try:
+        wall = max(0.5, float(os.environ.get("TABULAS_TIER4_MAX_SEC", str(TIER4_MAX_WALL_CLOCK_SEC)) or TIER4_MAX_WALL_CLOCK_SEC))
+    except Exception:
+        wall = TIER4_MAX_WALL_CLOCK_SEC
+    try:
+        col_cap = max(10, int(os.environ.get("TABULAS_TIER4_MAX_COLLECTION_EVALS", str(TIER4_MAX_COLLECTION_EVALS)) or TIER4_MAX_COLLECTION_EVALS))
+    except Exception:
+        col_cap = TIER4_MAX_COLLECTION_EVALS
+    try:
+        ref_cap = max(10, int(os.environ.get("TABULAS_TIER4_MAX_REF_EVALS", str(TIER4_MAX_REF_EVALS)) or TIER4_MAX_REF_EVALS))
+    except Exception:
+        ref_cap = TIER4_MAX_REF_EVALS
+    return wall, col_cap, ref_cap
+
+
 def _search_set_visually(
     front_img: Image.Image,
     front_box: tuple[int, int, int, int],
@@ -8771,6 +8792,7 @@ def _search_set_visually(
     detected_sport: Optional[str] = None,
     allowed_recency_years: Optional[set[int]] = None,
     scope_filters: Any = None,
+    deadline_mono: Optional[float] = None,
 ) -> Optional[dict]:
     """
     Tier 4 Full-Set Visual Search (constrained strictly to `detected_sport`,
@@ -8877,6 +8899,11 @@ def _search_set_visually(
             scan_back_crop = _crop_inner_card_for_id(back_img)
         q_back_vec = _compute_visual_feature_vector(back_img, back_box, pre_cropped_rgb=scan_back_crop)
 
+    t4_t0 = time.perf_counter()
+    t4_wall_cfg, t4_col_cap, t4_ref_cap = _get_tier4_budget_cfg()
+    eff_deadline = float(deadline_mono) if deadline_mono is not None else (t4_t0 + t4_wall_cfg)
+    budget_capped = False
+
     stage1_hits: list[tuple[float, dict]] = []
 
     # 1. Instant scan against already-ID'd high-confidence cards from this same batch
@@ -8911,8 +8938,12 @@ def _search_set_visually(
                 "source": "Batch_Visual",
             }))
 
-    # 2. Scan _My_Collection cards for allowed sets
+    # 2. Scan _My_Collection cards for allowed sets (bounded by collection cap & wall-clock deadline)
+    col_evaluated = 0
     for rev_k, r_list in reviewed_by_card.items():
+        if col_evaluated >= t4_col_cap or time.perf_counter() >= eff_deadline:
+            budget_capped = True
+            break
         if not isinstance(rev_k, tuple) or len(rev_k) != 2:
             continue
         r_sk, r_cn = rev_k
@@ -8929,6 +8960,7 @@ def _search_set_visually(
             r_fv = _get_lazy_visual_feature_vector(r_fp)
         if r_fv is None:
             continue
+        col_evaluated += 1
         f_s1 = float(np.dot(q_front_vec, r_fv))
         if q_back_vec is not None and r_bv is None and r_bp:
             r_bv = _get_lazy_visual_feature_vector(r_bp)
@@ -8943,9 +8975,52 @@ def _search_set_visually(
             "source": "Collection_Visual",
         }))
 
-    # 3. Scan Reference_Library cards across allowed sets
+    # 3. Instant (<2ms) Full-Set DINOv2 Semantic Vector Search across allowed sets (runs before disk-heavy RefLibrary scan)
+    q_t4_neural_desc = scan_front_desc
+    q_t4_neural_emb = q_t4_neural_desc.get("vec") if isinstance(q_t4_neural_desc, dict) else None
+    if is_neural_embeddings_enabled() and time.perf_counter() < eff_deadline:
+        try:
+            eng_n = get_neural_embedding_engine(load_now=True)
+            if eng_n is not None and eng_n.is_ready:
+                if q_t4_neural_desc is None:
+                    q_t4_neural_desc = eng_n.extract_descriptor(scan_front_crop, include_color_foil=False)
+                    q_t4_neural_emb = q_t4_neural_desc.get("vec") if isinstance(q_t4_neural_desc, dict) else None
+                if q_t4_neural_emb is not None:
+                    for cand_s_name in candidate_sets:
+                        if time.perf_counter() >= eff_deadline:
+                            budget_capped = True
+                            break
+                        cand_sk = canonical_set_key(cand_s_name)
+                        try:
+                            n_hits = search_set_neural_embeddings(
+                                q_t4_neural_emb, set_name=cand_s_name, side="F", top_k=10, scope_filters=norm_scope or None
+                            )
+                        except TypeError:
+                            n_hits = search_set_neural_embeddings(q_t4_neural_emb, set_name=cand_s_name, side="F", top_k=10)
+                        for n_cos, n_meta in n_hits:
+                            sub_n_meta = str(n_meta.get("subset") or preferred_subset or "Base")
+                            if not _sub_passes_scope(cand_s_name, sub_n_meta):
+                                continue
+                            fp_n = str(n_meta.get("path") or "")
+                            bp_n = fp_n[:-6] + "_B.jpg" if fp_n.upper().endswith("_F.JPG") and Path(fp_n[:-6] + "_B.jpg").exists() else ""
+                            stage1_hits.append((float(n_cos) + 0.08, {
+                                "set_key": cand_sk,
+                                "set_name": cand_s_name,
+                                "n_cnum": str(n_meta.get("n_cnum") or ""),
+                                "subset": sub_n_meta,
+                                "front_path": fp_n,
+                                "back_path": bp_n,
+                                "source": f"DINOv2_{n_meta.get('source', 'Index')}",
+                            }))
+        except Exception:
+            pass
+
+    # 4. Scan Reference_Library cards across allowed sets (bounded by ref cap & wall-clock deadline)
     ref_evaluated = 0
     for cand_s_name in candidate_sets:
+        if ref_evaluated >= t4_ref_cap or time.perf_counter() >= eff_deadline:
+            budget_capped = True
+            break
         cand_sk = canonical_set_key(cand_s_name)
         pref_sub_canon = canonical_subset_key(preferred_subset or "Base", cand_s_name)
         set_tmpls = template_catalog.get(cand_sk, {})
@@ -8965,7 +9040,13 @@ def _search_set_visually(
 
         seen_ref_cnums: set[str] = set()
         for t_sub, t_bkt in target_sub_buckets:
+            if ref_evaluated >= t4_ref_cap or time.perf_counter() >= eff_deadline:
+                budget_capped = True
+                break
             for n_cn, c_list in (t_bkt.get("cards") or {}).items():
+                if ref_evaluated >= t4_ref_cap or time.perf_counter() >= eff_deadline:
+                    budget_capped = True
+                    break
                 if not n_cn or n_cn == "_GENERIC" or n_cn in seen_ref_cnums or not c_list:
                     continue
                 c_rec = c_list[0]
@@ -8996,49 +9077,12 @@ def _search_set_visually(
                     "back_path": bp_s,
                     "source": "RefLibrary_Visual",
                 }))
-                if ref_evaluated >= 1200:
-                    break
-            if ref_evaluated >= 1200:
-                break
-        if ref_evaluated >= 1200:
-            break
 
-    # 4. Instant (<2ms) Full-Set DINOv2 Semantic Vector Search across allowed sets
-    q_t4_neural_desc = scan_front_desc
-    q_t4_neural_emb = q_t4_neural_desc.get("vec") if isinstance(q_t4_neural_desc, dict) else None
-    if is_neural_embeddings_enabled():
-        try:
-            eng_n = get_neural_embedding_engine(load_now=True)
-            if eng_n is not None and eng_n.is_ready:
-                if q_t4_neural_desc is None:
-                    q_t4_neural_desc = eng_n.extract_descriptor(scan_front_crop, include_color_foil=False)
-                    q_t4_neural_emb = q_t4_neural_desc.get("vec") if isinstance(q_t4_neural_desc, dict) else None
-                if q_t4_neural_emb is not None:
-                    for cand_s_name in candidate_sets:
-                        cand_sk = canonical_set_key(cand_s_name)
-                        try:
-                            n_hits = search_set_neural_embeddings(
-                                q_t4_neural_emb, set_name=cand_s_name, side="F", top_k=10, scope_filters=norm_scope or None
-                            )
-                        except TypeError:
-                            n_hits = search_set_neural_embeddings(q_t4_neural_emb, set_name=cand_s_name, side="F", top_k=10)
-                        for n_cos, n_meta in n_hits:
-                            sub_n_meta = str(n_meta.get("subset") or preferred_subset or "Base")
-                            if not _sub_passes_scope(cand_s_name, sub_n_meta):
-                                continue
-                            fp_n = str(n_meta.get("path") or "")
-                            bp_n = fp_n[:-6] + "_B.jpg" if fp_n.upper().endswith("_F.JPG") and Path(fp_n[:-6] + "_B.jpg").exists() else ""
-                            stage1_hits.append((float(n_cos) + 0.08, {
-                                "set_key": cand_sk,
-                                "set_name": cand_s_name,
-                                "n_cnum": str(n_meta.get("n_cnum") or ""),
-                                "subset": sub_n_meta,
-                                "front_path": fp_n,
-                                "back_path": bp_n,
-                                "source": f"DINOv2_{n_meta.get('source', 'Index')}",
-                            }))
-        except Exception:
-            pass
+    if budget_capped and log_cb:
+        log_cb(
+            f"    ⏱️ [Tier 4 Budget Cap] Stopped visual scan after {time.perf_counter() - t4_t0:.2f}s "
+            f"(col={col_evaluated}, ref={ref_evaluated})"
+        )
 
     if not stage1_hits:
         return None
@@ -9063,6 +9107,8 @@ def _search_set_visually(
 
     stage2_scored: list[tuple[float, dict]] = []
     for item in top_unique:
+        if stage2_scored and time.perf_counter() >= (eff_deadline + 2.0):
+            break
         try:
             tf_arr = item.get("front_rgb")
             if tf_arr is None and item.get("front_path") and Path(item["front_path"]).exists():
@@ -12202,6 +12248,7 @@ def identify_and_verify_card_pipeline(
         scope_rules_use: Optional[list[dict]],
         locked_set_use: str,
         locked_sub_use: str,
+        t4_deadline_mono: Optional[float] = None,
     ) -> dict:
         nonlocal enh_bundle_cached, tier3_ran
         s_n, cn_s, p_n, t_n, a_s, v_subs = _unpack_row_from(init_row, par_map_use, locked_set_use)
@@ -12470,7 +12517,11 @@ def identify_and_verify_card_pipeline(
                         else:
                             t4_year_tiers = [None]
 
+                        t4_budget_sec, _, _ = _get_tier4_budget_cfg()
+                        shared_t4_deadline = float(t4_deadline_mono) if t4_deadline_mono is not None else (t_4_0 + t4_budget_sec)
                         for yt_filter in t4_year_tiers:
+                            if time.perf_counter() >= shared_t4_deadline:
+                                break
                             t4_res = _search_set_visually(
                                 front_img=front_img,
                                 front_box=front_box,
@@ -12490,6 +12541,7 @@ def identify_and_verify_card_pipeline(
                                 detected_sport=detected_sport if detected_sport_conf >= 0.55 else "",
                                 allowed_recency_years=yt_filter,
                                 scope_filters=scope_rules_use,
+                                deadline_mono=shared_t4_deadline,
                             )
                             if t4_res is not None or not use_recency:
                                 break
@@ -12558,6 +12610,9 @@ def identify_and_verify_card_pipeline(
             "is_confident": is_confident,
         }
 
+    t4_card_budget_sec, _, _ = _get_tier4_budget_cfg()
+    card_t4_deadline = time.perf_counter() + t4_card_budget_sec
+
     pass1 = _run_tier1_to_tier4(
         init_row=matched_row,
         init_score=ocr_score,
@@ -12569,6 +12624,7 @@ def identify_and_verify_card_pipeline(
         scope_rules_use=explicit_scope_rules if has_explicit_scope else None,
         locked_set_use=clean_locked_set,
         locked_sub_use=clean_locked_subset,
+        t4_deadline_mono=card_t4_deadline,
     )
 
     outside_scope_filter = False
@@ -12610,6 +12666,7 @@ def identify_and_verify_card_pipeline(
                 scope_rules_use=None,
                 locked_set_use="",
                 locked_sub_use="",
+                t4_deadline_mono=card_t4_deadline,
             )
         gate_src = esc_pass if esc_pass is not None else pass1
         if _scope_escape_gate_fn(

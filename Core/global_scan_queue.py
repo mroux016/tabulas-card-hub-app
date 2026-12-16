@@ -6965,7 +6965,16 @@ def _write_batch_stage2_metadata(batch_name: str, out_dir: Path, db_path: Path) 
             pass
 
 
-def _complete_stage2_item(s2_id: int, *, ok: bool, result: dict, error_msg: str, db_path: Path) -> None:
+def _complete_stage2_item(
+    s2_id: int,
+    *,
+    ok: bool,
+    result: dict,
+    error_msg: str,
+    db_path: Path,
+    status: Optional[str] = None,
+) -> None:
+    eff_status = str(status or ("done" if ok else "failed"))
     conn = _open_queue_db(db_path, ensure_schema=False)
     try:
         _begin_immediate_with_retry(conn)
@@ -6973,7 +6982,7 @@ def _complete_stage2_item(s2_id: int, *, ok: bool, result: dict, error_msg: str,
             conn.execute(
                 "UPDATE stage2_polish_queue SET status=?, completed_at=?, result_json=?, error_msg=? WHERE rowid=?",
                 (
-                    "done" if ok else "failed",
+                    eff_status,
                     time.time(),
                     json.dumps(result or {}, ensure_ascii=False, default=str),
                     str(error_msg or ""),
@@ -7245,7 +7254,18 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
             }
 
     # Mark SQLite stage2_polish_queue row completed ONLY AFTER write-back succeeds!
-    _complete_stage2_item(item_pk, ok=ok, result=res, error_msg=err, db_path=eff_db_path)
+    is_perm_missing = (not ok) and (
+        bool(res.get("permanent"))
+        or str(res.get("reason") or "") in ("missing_committed_front_image", "missing_front_image")
+    )
+    _complete_stage2_item(
+        item_pk,
+        ok=ok,
+        result=res,
+        error_msg=err,
+        db_path=eff_db_path,
+        status="skipped_missing_image" if is_perm_missing else None,
+    )
     if not res.get("committed_inventory") and out_dir.is_dir():
         try:
             with interprocess_file_lock(out_dir / ".manifest_flush.lock", timeout=10.0):
@@ -7260,6 +7280,9 @@ def process_stage2_item(item: dict[str, Any], *, db_path: Optional[Path] = None,
 
     return {
         "ok": ok,
+        "permanent": bool(is_perm_missing),
+        "reason": str(res.get("reason") or ""),
+        "skipped": res.get("skipped"),
         "sku": sku_s,
         "batch_name": b_name,
         "error": err,
@@ -7323,6 +7346,8 @@ def run_stage2_polish_worker(
     lane_id = _canonical_stage2_lane_id(worker_id)
     log_fn = log_cb or (lambda _m: None)
     processed = 0
+    succeeded = 0
+    skipped_missing = 0
     failed = 0
     stopped_early = False
     dormant_yield = False
@@ -7368,7 +7393,15 @@ def run_stage2_polish_worker(
                 pass
         r = process_stage2_item(it, db_path=eff_db_path, log_cb=log_cb)
         processed += 1
-        failed += 0 if r.get("ok") else 1
+        if r.get("ok"):
+            if r.get("skipped"):
+                skipped_missing += 1
+            else:
+                succeeded += 1
+        elif str(r.get("reason") or "") in ("missing_committed_front_image", "missing_front_image") or r.get("permanent"):
+            skipped_missing += 1
+        else:
+            failed += 1
         if progress_cb is not None:
             try:
                 progress_cb(
@@ -7394,6 +7427,8 @@ def run_stage2_polish_worker(
         "ok": True,
         "worker_id": worker_id,
         "processed": processed,
+        "succeeded": succeeded,
+        "skipped": skipped_missing,
         "failed": failed,
         "stopped_early": stopped_early,
         "dormant": dormant_yield,
@@ -7502,42 +7537,96 @@ def ensure_stage2_polish_workers(
     }
 
 
+def _committed_row_has_front_image_on_disk(
+    row: Mapping[str, Any],
+    reviewed_root: Path,
+) -> bool:
+    """Checks whether a committed `Inventory.csv` row has an actual `_F` image on disk."""
+    try:
+        from Core.batch_processor import has_committed_front_image
+
+        return bool(has_committed_front_image(row, reviewed_root))
+    except Exception:
+        sku_s = str(row.get("SKU") or "").strip()
+        if not sku_s:
+            return False
+        set_name = _db.normalize_set_name(row.get("Set") or "")
+        set_dir = reviewed_root / sanitize_filename_part(set_name) if set_name else reviewed_root
+        search_dirs = [d for d in (set_dir, reviewed_root) if d.is_dir()]
+        f_hint = str(row.get("Front_File") or "").strip()
+        if f_hint:
+            fn = Path(f_hint).name
+            for d in search_dirs:
+                if (d / fn).is_file():
+                    return True
+        exts = (".png", ".jpg", ".jpeg", ".webp")
+        for d in search_dirs:
+            for pat in (f"{sku_s}_*_F.*", f"{sku_s}_F.*", f"*_[{sku_s}]_F.*", f"*{sku_s}*_F.*"):
+                for cand in d.glob(pat):
+                    if cand.is_file() and cand.suffix.lower() in exts:
+                        return True
+        return False
+
+
+def classify_committed_stage2_eligibility(
+    row: Mapping[str, Any],
+    reviewed_root: Optional[Path] = None,
+    *,
+    require_front_image: bool = True,
+) -> str:
+    """
+    Classifies a committed `Inventory.csv` row for Stage-2 pre-grading:
+      - `"graded_slab"`: `Is_Graded == True`
+      - `"already_done"`: `Est_PSA`, `Centering_LR/TB`, and `_C.jpg` are all present
+      - `"missing_front_image"`: needs pre-grade, but no `_F` image exists on disk
+      - `"eligible"`: needs pre-grade and has a gradable `_F` image on disk
+    """
+    if str(row.get("Is_Graded") or "False").strip().lower() == "true":
+        return "graded_slab"
+    needs_grade = False
+    est_psa = str(row.get("Est_PSA") or "").strip().upper()
+    if est_psa in ("", "-", "N/A", "NONE", "UNGRADED"):
+        needs_grade = True
+    if not needs_grade:
+        c_lr = str(row.get("Centering_LR") or "").strip().upper()
+        c_tb = str(row.get("Centering_TB") or "").strip().upper()
+        if c_lr in ("", "-", "N/A", "NONE") or c_tb in ("", "-", "N/A", "NONE"):
+            needs_grade = True
+    if not needs_grade:
+        c_file = str(row.get("Corners_File") or "").strip()
+        if not c_file:
+            needs_grade = True
+        elif reviewed_root is not None:
+            try:
+                set_name = _db.normalize_set_name(row.get("Set") or "")
+                c_exists = (
+                    (bool(set_name) and (reviewed_root / sanitize_filename_part(set_name) / c_file).is_file())
+                    or (reviewed_root / c_file).is_file()
+                )
+                if not c_exists:
+                    needs_grade = True
+            except Exception:
+                needs_grade = False
+    if not needs_grade:
+        return "already_done"
+    if require_front_image and reviewed_root is not None and not _committed_row_has_front_image_on_disk(row, reviewed_root):
+        return "missing_front_image"
+    return "eligible"
+
+
 def _committed_row_needs_stage2_pregrade(
     row: Mapping[str, Any],
     reviewed_root: Optional[Path] = None,
+    *,
+    require_front_image: bool = True,
 ) -> bool:
     """
-    Returns True if a committed `_My_Collection` / `Inventory.csv` raw card needs Stage-2 CPU pre-grading:
-      - Not a graded slab (`Is_Graded != 'True'`)
-      - Missing `Est_PSA` (`""`, `"-"`, `"N/A"`, `"NONE"`, `"UNGRADED"`)
-      - OR missing `Centering_LR` / `Centering_TB`
-      - OR missing `Corners_File` / `_C.jpg` on disk in `_My_Collection/<Set>/`.
+    Returns True if a committed `_My_Collection` / `Inventory.csv` raw card needs Stage-2 CPU pre-grading
+    AND has a gradable `_F` image on disk (when `reviewed_root` is provided and `require_front_image=True`).
     """
-    if str(row.get("Is_Graded") or "False").strip().lower() == "true":
-        return False
-    est_psa = str(row.get("Est_PSA") or "").strip().upper()
-    if est_psa in ("", "-", "N/A", "NONE", "UNGRADED"):
-        return True
-    c_lr = str(row.get("Centering_LR") or "").strip().upper()
-    c_tb = str(row.get("Centering_TB") or "").strip().upper()
-    if c_lr in ("", "-", "N/A", "NONE") or c_tb in ("", "-", "N/A", "NONE"):
-        return True
-    c_file = str(row.get("Corners_File") or "").strip()
-    if not c_file:
-        return True
-    if reviewed_root is not None:
-        try:
-            set_name = _db.normalize_set_name(row.get("Set") or "")
-            if set_name:
-                c_path = reviewed_root / sanitize_filename_part(set_name) / c_file
-                if c_path.is_file():
-                    return False
-            if (reviewed_root / c_file).is_file():
-                return False
-            return True
-        except Exception:
-            return False
-    return False
+    return classify_committed_stage2_eligibility(
+        row, reviewed_root, require_front_image=require_front_image
+    ) == "eligible"
 
 
 def enqueue_committed_skus_for_stage3(

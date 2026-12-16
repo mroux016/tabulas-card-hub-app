@@ -220,6 +220,108 @@ const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
 const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : '';
 const NODE_API_BASE = `${API_ORIGIN}/api`;
 
+function parseLaneTimestampMs(rawTs) {
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    return rawTs > 1e12 ? rawTs : rawTs * 1000;
+  }
+  const s = String(rawTs || '').trim();
+  if (!s) return 0;
+  const iso = s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function classifyCompletedJobDomains(finishedJobs) {
+  const jobs = (Array.isArray(finishedJobs) ? finishedJobs : []).filter(
+    (fj) => fj && !['system_startup', 'cache_prewarm'].includes(String(fj.jobType || ''))
+  );
+  const out = {
+    jobs,
+    needBatches: false,
+    hasNewIngest: false,
+    needInventory: false,
+    needMarket: false,
+    needChecklists: false,
+    needDirectory: false,
+    needMaintenance: false,
+    needCompute: false,
+    needFallbackAll: false,
+  };
+  if (jobs.length === 0) return out;
+
+  jobs.forEach((fj) => {
+    const jt = String(fj.jobType || '').trim();
+    if (jt === 'scan_ingest') {
+      out.needBatches = true;
+      out.hasNewIngest = true;
+    } else if (jt === 'stage2_polish') {
+      out.needInventory = true;
+      out.needBatches = true;
+    } else if (
+      [
+        'crawl_tcdb_directory',
+        'repair_tcdb_directory',
+        'repair_directory',
+        'backfill_directory',
+        'deduplicate_sets',
+      ].includes(jt)
+    ) {
+      out.needDirectory = true;
+    } else if (
+      jt.startsWith('maintenance_') ||
+      [
+        'refresh_pack_odds',
+        'housekeeping_hygiene',
+        'learned_set_priors_refresh',
+        'master_checklist_rollup',
+        'neural_index_sync',
+      ].includes(jt)
+    ) {
+      out.needMaintenance = true;
+      if (jt === 'master_checklist_rollup' || jt === 'maintenance_master_checklist_rollup') {
+        out.needChecklists = true;
+      }
+      if (jt === 'neural_index_sync' || jt === 'maintenance_neural_index_sync') {
+        out.needCompute = true;
+      }
+    } else if (
+      jt.startsWith('reidentify_') ||
+      ['reprocess_batch_cards', 'regrade_batch', 'redetect_parallels', 'price_cards', 'fix_card_rotations'].includes(jt)
+    ) {
+      out.needBatches = true;
+    } else if (['reprocess_inventory_skus', 'regrade_inventory', 'grading_valuation_sale_prep'].includes(jt)) {
+      out.needInventory = true;
+      out.needBatches = true;
+    } else if (['commit_batches', 'commit_batches_phase2'].includes(jt)) {
+      out.needBatches = true;
+      out.needInventory = true;
+      out.needMarket = true;
+    } else if (['refresh_market_valuations', 'sales_strategy', 'sync_ebay_listings', 'market_comps', 'sync_valuations'].includes(jt)) {
+      out.needMarket = true;
+      out.needInventory = true;
+    } else if (
+      jt.startsWith('tcdb_') ||
+      jt.startsWith('scrape_') ||
+      jt.startsWith('build_checklist') ||
+      jt.startsWith('download_images') ||
+      jt.startsWith('upgrade_images') ||
+      jt.startsWith('missing_backs') ||
+      [
+        'sync_set_library_status', 'repair_checklists', 'clean_reference_library',
+        'reconcile_downloads', 'rebuild_feature_cache', 'rebuild_prototypes',
+      ].includes(jt)
+    ) {
+      out.needChecklists = true;
+      out.needDirectory = true;
+    } else if (['build_neural_index', 'install_directml', 'download_dinov2_model'].includes(jt)) {
+      out.needCompute = true;
+    } else {
+      out.needFallbackAll = true;
+    }
+  });
+  return out;
+}
+
 const UI_TEXT_SIZE_STORAGE_KEY = 'tabulas_text_size_v1';
 const UI_DENSITY_STORAGE_KEY = 'tabulas_ui_density_v1';
 
@@ -12591,71 +12693,18 @@ function MultiSetScopeFilterBar({
   refreshAllHubDataRef.current = refreshAllHubData;
 
   const refreshForCompletedJobs = useCallback((finishedJobs) => {
-    const jobs = (Array.isArray(finishedJobs) ? finishedJobs : []).filter(
-      (fj) => fj && !['system_startup', 'cache_prewarm'].includes(String(fj.jobType || ''))
-    );
-    if (jobs.length === 0) return;
-
-    const types = jobs.map((fj) => String(fj.jobType || '').trim());
-    let needBatches = false;
-    let hasNewIngest = false;
-    let needInventory = false;
-    let needMarket = false;
-    let needChecklists = false;
-    let needCompute = false;
-    let needFallbackAll = false;
-
-    types.forEach((jt) => {
-      if (jt === 'scan_ingest') {
-        needBatches = true;
-        hasNewIngest = true;
-      } else if (
-        jt.startsWith('reidentify_') ||
-        ['reprocess_batch_cards', 'regrade_batch', 'redetect_parallels', 'price_cards', 'fix_card_rotations'].includes(jt)
-      ) {
-        needBatches = true;
-      } else if (['reprocess_inventory_skus', 'regrade_inventory', 'grading_valuation_sale_prep'].includes(jt)) {
-        needInventory = true;
-        needBatches = true;
-      } else if (['commit_batches', 'commit_batches_phase2'].includes(jt)) {
-        needBatches = true;
-        needInventory = true;
-        needMarket = true;
-      } else if (['refresh_market_valuations', 'sales_strategy', 'sync_ebay_listings', 'market_comps'].includes(jt)) {
-        needMarket = true;
-        needInventory = true;
-      } else if (
-        jt.startsWith('tcdb_') ||
-        jt.startsWith('scrape_') ||
-        jt.startsWith('build_checklist') ||
-        jt.startsWith('download_images') ||
-        jt.startsWith('upgrade_images') ||
-        jt.startsWith('missing_backs') ||
-        [
-          'repair_directory', 'backfill_directory', 'deduplicate_sets', 'sync_set_library_status',
-          'repair_checklists', 'clean_reference_library', 'reconcile_downloads', 'rebuild_feature_cache',
-          'rebuild_prototypes',
-        ].includes(jt)
-      ) {
-        needChecklists = true;
-      } else if (['build_neural_index', 'install_directml', 'download_dinov2_model'].includes(jt)) {
-        needCompute = true;
-      } else {
-        needFallbackAll = true;
-      }
-    });
-
-    if (needFallbackAll) {
+    const plan = classifyCompletedJobDomains(finishedJobs);
+    if (plan.jobs.length === 0) return;
+    if (plan.needFallbackAll) {
       refreshAllHubDataRef.current(activeBatchNameRef.current, { preserveChecklist: true });
       return;
     }
-
-    if (needBatches) {
-      loadBatchesFromDisk(hasNewIngest ? '' : activeBatchNameRef.current, { backgroundPoll: true });
+    if (plan.needBatches) {
+      loadBatchesFromDisk(plan.hasNewIngest ? '' : activeBatchNameRef.current, { backgroundPoll: true });
       refreshIncomingScans();
       refreshPendingSplitterReviews();
     }
-    if (needInventory) {
+    if (plan.needInventory) {
       fetch(`${NODE_API_BASE}/inventory`).then((r) => r.json()).then((rows) => {
         if (Array.isArray(rows)) {
           setInventory(rows);
@@ -12669,7 +12718,7 @@ function MultiSetScopeFilterBar({
         }
       }).catch(() => {});
     }
-    if (needMarket) {
+    if (plan.needMarket) {
       fetch(`${NODE_API_BASE}/market-data`).then((r) => (r.ok ? r.json() : null)).then((m) => {
         if (m && m.ok !== false && m.success !== false) {
           setMarketData(m);
@@ -12686,12 +12735,8 @@ function MultiSetScopeFilterBar({
         if (ds && typeof ds === 'object' && ds.ok !== false && ds.success !== false) setDashboardSummary(ds);
       }).catch(() => {});
     }
-    if (needChecklists) {
+    if (plan.needChecklists) {
       fetchFilteredChecklists();
-      fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
-        if (Array.isArray(d) && !trackedSetsDirtyRef.current) setTrackedSets(d);
-      }).catch(() => {});
-      fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
       fetch(`${NODE_API_BASE}/config/set-cart`).then((r) => r.json()).then((c) => {
         if (Array.isArray(c)) {
           setSetCart(c);
@@ -12702,7 +12747,13 @@ function MultiSetScopeFilterBar({
         if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
       }).catch(() => {});
     }
-    if (needCompute) {
+    if (plan.needDirectory || plan.needChecklists) {
+      fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
+        if (Array.isArray(d) && !trackedSetsDirtyRef.current) setTrackedSets(d);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
+    }
+    if (plan.needCompute) {
       refreshComputeStatus(true);
     }
     fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => {
@@ -27768,6 +27819,8 @@ function App() {
   const [activeBatchName, setActiveBatchName] = useState('');
   const activeBatchNameRef = useRef('');
   const prevLaneStatesRef = useRef({});
+  const lanesBaselineSeededRef = useRef(false);
+  const notifiedCompletionKeysRef = useRef(new Set());
   const notifiedPauseRef = useRef({});
   const [batchSelectedSkus, setBatchSelectedSkus] = useState([]);
   const [batchDraftEdits, setBatchDraftEdits] = useState({});
@@ -30374,71 +30427,18 @@ function App() {
   refreshAllHubDataRef.current = refreshAllHubData;
 
   const refreshForCompletedJobs = useCallback((finishedJobs) => {
-    const jobs = (Array.isArray(finishedJobs) ? finishedJobs : []).filter(
-      (fj) => fj && !['system_startup', 'cache_prewarm'].includes(String(fj.jobType || ''))
-    );
-    if (jobs.length === 0) return;
-
-    const types = jobs.map((fj) => String(fj.jobType || '').trim());
-    let needBatches = false;
-    let hasNewIngest = false;
-    let needInventory = false;
-    let needMarket = false;
-    let needChecklists = false;
-    let needCompute = false;
-    let needFallbackAll = false;
-
-    types.forEach((jt) => {
-      if (jt === 'scan_ingest') {
-        needBatches = true;
-        hasNewIngest = true;
-      } else if (
-        jt.startsWith('reidentify_') ||
-        ['reprocess_batch_cards', 'regrade_batch', 'redetect_parallels', 'price_cards', 'fix_card_rotations'].includes(jt)
-      ) {
-        needBatches = true;
-      } else if (['reprocess_inventory_skus', 'regrade_inventory', 'grading_valuation_sale_prep'].includes(jt)) {
-        needInventory = true;
-        needBatches = true;
-      } else if (['commit_batches', 'commit_batches_phase2'].includes(jt)) {
-        needBatches = true;
-        needInventory = true;
-        needMarket = true;
-      } else if (['refresh_market_valuations', 'sales_strategy', 'sync_ebay_listings', 'market_comps'].includes(jt)) {
-        needMarket = true;
-        needInventory = true;
-      } else if (
-        jt.startsWith('tcdb_') ||
-        jt.startsWith('scrape_') ||
-        jt.startsWith('build_checklist') ||
-        jt.startsWith('download_images') ||
-        jt.startsWith('upgrade_images') ||
-        jt.startsWith('missing_backs') ||
-        [
-          'repair_directory', 'backfill_directory', 'deduplicate_sets', 'sync_set_library_status',
-          'repair_checklists', 'clean_reference_library', 'reconcile_downloads', 'rebuild_feature_cache',
-          'rebuild_prototypes',
-        ].includes(jt)
-      ) {
-        needChecklists = true;
-      } else if (['build_neural_index', 'install_directml', 'download_dinov2_model'].includes(jt)) {
-        needCompute = true;
-      } else {
-        needFallbackAll = true;
-      }
-    });
-
-    if (needFallbackAll) {
+    const plan = classifyCompletedJobDomains(finishedJobs);
+    if (plan.jobs.length === 0) return;
+    if (plan.needFallbackAll) {
       refreshAllHubDataRef.current(activeBatchNameRef.current, { preserveChecklist: true });
       return;
     }
-
-    if (needBatches) {
-      loadBatchesFromDisk(hasNewIngest ? '' : activeBatchNameRef.current, { backgroundPoll: true });
+    if (plan.needBatches) {
+      loadBatchesFromDisk(plan.hasNewIngest ? '' : activeBatchNameRef.current, { backgroundPoll: true });
       refreshIncomingScans();
       refreshPendingSplitterReviews();
     }
-    if (needInventory) {
+    if (plan.needInventory) {
       fetch(`${NODE_API_BASE}/inventory`).then((r) => r.json()).then((rows) => {
         if (Array.isArray(rows)) {
           setInventory(rows);
@@ -30452,7 +30452,7 @@ function App() {
         }
       }).catch(() => {});
     }
-    if (needMarket) {
+    if (plan.needMarket) {
       fetch(`${NODE_API_BASE}/market-data`).then((r) => (r.ok ? r.json() : null)).then((m) => {
         if (m && m.ok !== false && m.success !== false) {
           setMarketData(m);
@@ -30469,12 +30469,8 @@ function App() {
         if (ds && typeof ds === 'object' && ds.ok !== false && ds.success !== false) setDashboardSummary(ds);
       }).catch(() => {});
     }
-    if (needChecklists) {
+    if (plan.needChecklists) {
       fetchFilteredChecklists();
-      fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
-        if (Array.isArray(d) && !trackedSetsDirtyRef.current) setTrackedSets(d);
-      }).catch(() => {});
-      fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
       fetch(`${NODE_API_BASE}/config/set-cart`).then((r) => r.json()).then((c) => {
         if (Array.isArray(c)) {
           setSetCart(c);
@@ -30485,7 +30481,18 @@ function App() {
         if (rl && rl.ok !== false && rl.success !== false) setRateLearnerStats(rl);
       }).catch(() => {});
     }
-    if (needCompute) {
+    if (plan.needDirectory || plan.needChecklists) {
+      fetch(`${NODE_API_BASE}/config/tracked-sets`).then((r) => r.json()).then((d) => {
+        if (Array.isArray(d) && !trackedSetsDirtyRef.current) setTrackedSets(d);
+      }).catch(() => {});
+      fetch(`${NODE_API_BASE}/directory`).then((r) => r.json()).then((d) => Array.isArray(d) && setDirectoryRows(d)).catch(() => {});
+    }
+    if (plan.needMaintenance) {
+      fetch(`${NODE_API_BASE}/maintenance/schedule`).then((r) => (r.ok ? r.json() : null)).then((ms) => {
+        if (ms && ms.schedule) setMaintenanceSchedule(ms.schedule);
+      }).catch(() => {});
+    }
+    if (plan.needCompute) {
       refreshComputeStatus(true);
     }
     fetch(`${NODE_API_BASE}/notifications`).then((r) => r.json()).then((nt) => {
@@ -30612,15 +30619,29 @@ function App() {
           const finishedJobs = [];
           const pausedJobs = [];
           const isTerminalStatus = (s) => ['COMPLETED', 'FAILED', 'STOPPED', 'INTERRUPTED'].includes(s);
-          Object.entries(d.lanes).forEach(([lk, st]) => {
+          const laneEntries = Object.entries(d.lanes);
+          const bootEpochMs = Number(d.server_boot_epoch || 0) * 1000;
+          const isBaselineSeed = !lanesBaselineSeededRef.current && laneEntries.length > 0;
+          laneEntries.forEach(([lk, st]) => {
             const prevSt = prevMap[lk];
             const curStatus = st?.status || 'IDLE';
             const curUpd = st?.updated_at || '';
-            if (prevSt) {
+            const curPid = st?.pid || '';
+            const completionKey = `${lk}|${st?.job_type || ''}|${curPid}|${curUpd}`;
+            const updMs = parseLaneTimestampMs(st?.finished_epoch || st?.end_epoch || curUpd);
+            const isPriorSession = Boolean(st?.prior_session) || (
+              bootEpochMs > 0 && updMs > 0 && updMs < (bootEpochMs - 1000)
+            );
+            if (isBaselineSeed) {
+              if (isTerminalStatus(curStatus)) {
+                notifiedCompletionKeysRef.current.add(completionKey);
+              }
+            } else if (prevSt && !isPriorSession && !notifiedCompletionKeysRef.current.has(completionKey)) {
               const wasActive = prevSt.status === 'RUNNING' || prevSt.status === 'PAUSED';
               const transitionedToTerminal = wasActive && isTerminalStatus(curStatus);
               const completedQuickly = !wasActive && curStatus === 'COMPLETED' && curUpd && curUpd !== prevSt.updated_at;
               if (transitionedToTerminal || completedQuickly) {
+                notifiedCompletionKeysRef.current.add(completionKey);
                 finishedJobs.push({
                   lane: lk,
                   status: curStatus,
@@ -30643,8 +30664,11 @@ function App() {
             } else {
               delete notifiedPauseRef.current[lk];
             }
-            prevMap[lk] = { status: curStatus, updated_at: curUpd, job_type: st?.job_type || '' };
+            prevMap[lk] = { status: curStatus, updated_at: curUpd, job_type: st?.job_type || '', pid: curPid };
           });
+          if (isBaselineSeed) {
+            lanesBaselineSeededRef.current = true;
+          }
           prevLaneStatesRef.current = prevMap;
 
           setLiveLanes(d.lanes);

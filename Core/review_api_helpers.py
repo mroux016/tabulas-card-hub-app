@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import copy
 from collections import OrderedDict
@@ -712,7 +713,7 @@ def fast_confirm_batch_cards(
             pass
 
     if target_skus_set:
-        _record_confirmed_parallel_memory_for_skus(b_dir, rows, items_meta, target_skus_set)
+        _submit_parallel_memory_recording(b_dir, rows, items_meta, target_skus_set)
         try:
             from Core.global_scan_queue import sync_user_card_edits_to_queue
 
@@ -764,6 +765,19 @@ def fast_deferred_batch_update(
     physical disk files or running heavy multi-grader ROI unless price/grade changed.
     """
     man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    prewarm_chk_cache: dict[str, Any] = {}
+    for u_pre in (updates_list or []):
+        if not isinstance(u_pre, dict):
+            continue
+        raw_s_pre = u_pre.get("Set")
+        if raw_s_pre:
+            s_norm_pre = normalize_set_name(raw_s_pre)
+            if s_norm_pre and s_norm_pre not in prewarm_chk_cache:
+                try:
+                    prewarm_chk_cache[s_norm_pre] = get_checklist_df_fn(s_norm_pre)
+                except Exception:
+                    pass
+
     _def_lock_stack = contextlib.ExitStack()
     _def_lock_stack.enter_context(_batch_manifest_atomic_lock(b_dir))
     try:
@@ -776,6 +790,7 @@ def fast_deferred_batch_update(
             recalc_roi_fn,
             apply_to_stack=apply_to_stack,
             lock_stack=_def_lock_stack,
+            prewarm_chk_cache=prewarm_chk_cache,
         )
     finally:
         _def_lock_stack.close()
@@ -791,6 +806,7 @@ def _fast_deferred_batch_update_inner(
     *,
     apply_to_stack: Optional[bool] = None,
     lock_stack: contextlib.ExitStack,
+    prewarm_chk_cache: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     fieldnames, rows = read_manifest_csv_rows(man_p)
     items_meta = load_batch_items_metadata(b_dir)
@@ -828,7 +844,7 @@ def _fast_deferred_batch_update_inner(
         fieldnames.append("Manual_Override")
         override_cols.append("Manual_Override")
 
-    set_chk_cache: dict[str, Any] = {}
+    set_chk_cache: dict[str, Any] = dict(prewarm_chk_cache or {})
 
     for u_raw in updates_list:
         if not isinstance(u_raw, dict):
@@ -1213,7 +1229,7 @@ def _fast_deferred_batch_update_inner(
 
     restack_info: Optional[dict[str, Any]] = None
     if target_skus_set:
-        _record_confirmed_parallel_memory_for_skus(b_dir, rows, items_meta, target_skus_set)
+        _submit_parallel_memory_recording(b_dir, rows, items_meta, target_skus_set)
         try:
             from Core.global_scan_queue import sync_user_card_edits_to_queue
 
@@ -1251,6 +1267,36 @@ def _fast_deferred_batch_update_inner(
         **({"restack": restack_info} if isinstance(restack_info, dict) else {}),
         "cards": out_cards,
     }
+
+
+_PARALLEL_MEM_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tabulas-par-mem")
+
+
+def _submit_parallel_memory_recording(
+    b_dir: Path,
+    rows: list[dict[str, Any]],
+    items_meta: dict[str, dict[str, Any]],
+    target_skus_set: set[str],
+) -> None:
+    """Offloads `_record_confirmed_parallel_memory_for_skus` off the HTTP request thread unless sync mode is forced."""
+    if not target_skus_set:
+        return
+    skus_snap = set(target_skus_set)
+    rows_snap = [dict(r) for r in rows if str(r.get("SKU") or "").strip() in skus_snap]
+    meta_snap = {sku_k: dict(items_meta[sku_k]) for sku_k in skus_snap if isinstance(items_meta.get(sku_k), dict)}
+    if os.environ.get("TABULAS_SYNC_PARALLEL_MEMORY", "").strip() == "1":
+        _record_confirmed_parallel_memory_for_skus(b_dir, rows_snap, meta_snap, skus_snap)
+        return
+    try:
+        _PARALLEL_MEM_EXECUTOR.submit(
+            _record_confirmed_parallel_memory_for_skus,
+            b_dir,
+            rows_snap,
+            meta_snap,
+            skus_snap,
+        )
+    except Exception:
+        pass
 
 
 def _record_confirmed_parallel_memory_for_skus(

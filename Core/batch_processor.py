@@ -5387,6 +5387,58 @@ def _find_committed_card_image(
     return None
 
 
+_COMMITTED_INV_LOOKUP_LOCK = threading.Lock()
+_COMMITTED_INV_LOOKUP_CACHE: dict[str, Any] = {"path": "", "mtime_ns": -1, "rows_by_sku": {}}
+
+
+def _lookup_committed_inventory_row_cached(inv_path: Path, sku_s: str) -> Optional[dict[str, str]]:
+    """mtime-keyed Inventory.csv SKU lookup so committed Stage-2 polish avoids O(N) CSV scans per card."""
+    try:
+        mt_ns = int(inv_path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    inv_key = str(inv_path)
+    with _COMMITTED_INV_LOOKUP_LOCK:
+        if _COMMITTED_INV_LOOKUP_CACHE["path"] == inv_key and _COMMITTED_INV_LOOKUP_CACHE["mtime_ns"] == mt_ns:
+            row = _COMMITTED_INV_LOOKUP_CACHE["rows_by_sku"].get(sku_s)
+            return dict(row) if row is not None else None
+
+    rows_map: dict[str, dict[str, str]] = {}
+    try:
+        with inv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            for dr in csv.DictReader(fh):
+                sk = str(dr.get("SKU") or "").strip()
+                if sk:
+                    rows_map[sk] = {str(k): str(v or "") for k, v in dr.items()}
+    except Exception:
+        return None
+
+    with _COMMITTED_INV_LOOKUP_LOCK:
+        _COMMITTED_INV_LOOKUP_CACHE["path"] = inv_key
+        _COMMITTED_INV_LOOKUP_CACHE["mtime_ns"] = mt_ns
+        _COMMITTED_INV_LOOKUP_CACHE["rows_by_sku"] = rows_map
+    row = rows_map.get(sku_s)
+    return dict(row) if row is not None else None
+
+
+def has_committed_front_image(row: Mapping[str, Any], reviewed_root: Optional[Path]) -> bool:
+    """Returns True if a committed `Inventory.csv` row has a resolvable `_F` image on disk."""
+    if reviewed_root is None:
+        return False
+    sku_s = str(row.get("SKU") or "").strip()
+    if not sku_s:
+        return False
+    import Core.database as _db
+
+    root_p = Path(reviewed_root)
+    set_name = _db.normalize_set_name(row.get("Set", ""))
+    set_folder = root_p / sanitize_filename_part(set_name) if set_name else root_p
+    if not set_folder.is_dir():
+        set_folder = root_p
+    front_hint = str(row.get("Front_File") or "").strip()
+    return _find_committed_card_image(set_folder, root_p, sku_s, "F", front_hint) is not None
+
+
 def _run_committed_inventory_stage2_polish(
     sku_s: str,
     *,
@@ -5408,16 +5460,7 @@ def _run_committed_inventory_stage2_polish(
     if not inv_path.is_file():
         return None
 
-    inv_row: Optional[dict[str, str]] = None
-    try:
-        with inv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-            for dr in csv.DictReader(fh):
-                if str(dr.get("SKU") or "").strip() == sku_s:
-                    inv_row = {str(k): str(v or "") for k, v in dr.items()}
-                    break
-    except Exception:
-        inv_row = None
-
+    inv_row = _lookup_committed_inventory_row_cached(inv_path, sku_s)
     if not inv_row:
         return None
 
@@ -5436,7 +5479,16 @@ def _run_committed_inventory_stage2_polish(
 
     f_path = _find_committed_card_image(set_folder, reviewed_root, sku_s, "F", inv_row.get("Front_File", ""))
     if f_path is None:
-        return {"ok": False, "sku": sku_s, "committed_inventory": True, "error": f"committed front image not found for {sku_s}", "grade_fields": {}, "corners_file": ""}
+        return {
+            "ok": False,
+            "permanent": True,
+            "reason": "missing_committed_front_image",
+            "sku": sku_s,
+            "committed_inventory": True,
+            "error": f"committed front image not found for {sku_s}",
+            "grade_fields": {},
+            "corners_file": "",
+        }
     b_path = _find_committed_card_image(set_folder, reviewed_root, sku_s, "B", inv_row.get("Back_File", ""))
 
     with vg.stage2_cpu_only_context():
