@@ -235,6 +235,9 @@ JOB_TYPE_ICON_MAP = {
     "crawl_tcdb_directory": "🌐",
     "refresh_market_valuations": "💰",
     "price_cards": "💵",
+    "slab_squatch_etl": "📊",
+    "thesaurus_refresh": "🧬",
+    "ai_disambiguate_batch": "🧠",
     "batch_generate_listings": "✍️",
     "system_startup": "🛠️",
     "system_maintenance": "🛠️",
@@ -3532,6 +3535,23 @@ VALUATION_EXTENDED_META_KEYS: tuple[str, ...] = (
     "Projected_PSA9",
     "Projected_PSA10",
     "Last_Priced_At",
+    "Schema_Version",
+    "IVal_USD",
+    "Sold_Low_USD",
+    "Sold_Median_USD",
+    "Sold_High_USD",
+    "Sold_Stale_Warning",
+    "Active_Floor_USD",
+    "Active_Median_USD",
+    "Active_High_USD",
+    "Tier_A_USD",
+    "Tier_B_USD",
+    "Tier_C_USD",
+    "Liquidity_Tier",
+    "STR_Pct",
+    "Pop_Dilution_Risk",
+    "GYR_Ratio",
+    "Fallback_Tier",
 )
 
 
@@ -3774,6 +3794,11 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
         elif psa10_val is not None:
             est_graded_psa = psa10_val
 
+    est_graded_bgs = _safe_pos_float(
+        _pick_first_present(pr, ("Est_Graded_BGS", "est_graded_bgs"))
+        or _pick_first_present(grading_sub, ("Est_Graded_BGS", "est_graded_bgs"))
+    )
+
     csv_cols: dict[str, str] = {}
     if mkt_val is not None:
         csv_cols["Raw_Price"] = f"{mkt_val:.2f}"
@@ -3791,6 +3816,8 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
         csv_cols["BGS_9_5_Price"] = f"{bgs95_val:.2f}"
     if est_graded_psa is not None:
         csv_cols["Est_Graded_PSA"] = f"{est_graded_psa:.2f}"
+    if est_graded_bgs is not None:
+        csv_cols["Est_Graded_BGS"] = f"{est_graded_bgs:.2f}"
     if ev_psa is not None:
         csv_cols["EV_PSA"] = f"{ev_psa:.2f}"
     if ev_bgs is not None:
@@ -3840,6 +3867,11 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
     ).strip()
     now_iso = datetime.now().isoformat(timespec="seconds")
 
+    v2_sub = pr.get("v2_valuation") if isinstance(pr.get("v2_valuation"), dict) else {}
+    v2_cs = v2_sub.get("completed_sales_range") if isinstance(v2_sub.get("completed_sales_range"), dict) else {}
+    v2_cl = v2_sub.get("current_listings_range") if isinstance(v2_sub.get("current_listings_range"), dict) else {}
+    v2_rec = v2_sub.get("recommended_list_prices") if isinstance(v2_sub.get("recommended_list_prices"), dict) else {}
+
     ext_meta: dict[str, object] = {
         "Rip_Status": rip_status,
         "Is_Rip_Card": is_rip,
@@ -3855,6 +3887,23 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
         "Projected_PSA9": psa9_val,
         "Projected_PSA10": psa10_val,
         "Last_Priced_At": str(_pick_first_present(pr, ("Last_Priced_At", "priced_at", "cached_at", "updated_at")) or now_iso),
+        "Schema_Version": int(pr.get("schema_version") or v2_sub.get("schema_version") or 2),
+        "IVal_USD": _safe_pos_float(_pick_first_present(pr, ("ival_usd", "IVal_USD")) or v2_sub.get("ival_usd")),
+        "Sold_Low_USD": _safe_pos_float(_pick_first_present(pr, ("sold_low_usd", "Sold_Low_USD")) or v2_cs.get("low_usd")),
+        "Sold_Median_USD": _safe_pos_float(_pick_first_present(pr, ("sold_median_usd", "Sold_Median_USD")) or v2_cs.get("median_usd")),
+        "Sold_High_USD": _safe_pos_float(_pick_first_present(pr, ("sold_high_usd", "Sold_High_USD")) or v2_cs.get("high_usd")),
+        "Sold_Stale_Warning": bool(pr.get("sold_stale_warning") if pr.get("sold_stale_warning") is not None else v2_cs.get("stale_warning", False)),
+        "Active_Floor_USD": _safe_pos_float(_pick_first_present(pr, ("active_floor_usd", "Active_Floor_USD")) or v2_cl.get("lowest_bin_usd")),
+        "Active_Median_USD": _safe_pos_float(_pick_first_present(pr, ("active_median_usd", "Active_Median_USD")) or v2_cl.get("active_median_usd")),
+        "Active_High_USD": _safe_pos_float(_pick_first_present(pr, ("active_high_usd", "Active_High_USD")) or v2_cl.get("active_high_usd")),
+        "Tier_A_USD": _safe_pos_float(_pick_first_present(pr, ("tier_a_usd", "Tier_A_USD")) or v2_rec.get("quick_liquidation_usd")),
+        "Tier_B_USD": _safe_pos_float(_pick_first_present(pr, ("tier_b_usd", "Tier_B_USD")) or v2_rec.get("market_clearing_bin_obo_usd")),
+        "Tier_C_USD": _safe_pos_float(_pick_first_present(pr, ("tier_c_usd", "Tier_C_USD")) or v2_rec.get("patient_breakout_ask_usd")),
+        "Liquidity_Tier": str(_pick_first_present(pr, ("liquidity_tier", "Liquidity_Tier")) or v2_sub.get("liquidity_tier") or "").strip(),
+        "STR_Pct": _safe_pos_float(_pick_first_present(pr, ("str_pct", "STR_Pct")) if _pick_first_present(pr, ("str_pct", "STR_Pct")) is not None else v2_sub.get("str_pct"), allow_zero=True),
+        "Pop_Dilution_Risk": str(_pick_first_present(pr, ("pop_dilution_risk", "Pop_Dilution_Risk")) or v2_sub.get("pop_dilution_risk") or "").strip(),
+        "GYR_Ratio": _safe_pos_float(_pick_first_present(pr, ("gyr_ratio", "GYR_Ratio")) if _pick_first_present(pr, ("gyr_ratio", "GYR_Ratio")) is not None else v2_sub.get("gyr_ratio"), allow_zero=True),
+        "Fallback_Tier": str(_pick_first_present(pr, ("fallback_tier", "Fallback_Tier")) or v2_sub.get("fallback_tier") or "").strip(),
     }
     if rip_status:
         patched_c = apply_rip_status_to_card_dict(card_row, rip_status)
@@ -6210,6 +6259,57 @@ def run_background_job_from_file(payload_path: Path):
                 f"via {wf_res.get('deduped_queries', 0):,} stack-deduplicated comp query/queries | "
                 f"Updated SKUs: {len(wf_res.get('updated_skus') or []):,}"
             )
+        elif job_type == "slab_squatch_etl":
+            from Core.pack_odds_engine import DEFAULT_PENDING_REMINDER_HOURS, scan_and_ingest_slabsquatch_folder
+
+            _worker_log_cb("📊 Scanning local & Google Drive SlabSquatch folders for spreadsheets & pending stubs...")
+            etl_res = scan_and_ingest_slabsquatch_folder(
+                imports_dir=payload.get("imports_dir"),
+                gdrive_dir=payload.get("gdrive_dir"),
+                include_gdrive=bool(payload.get("include_gdrive", True)),
+                force=bool(payload.get("force", False)),
+                pending_reminder_hours=float(payload.get("pending_reminder_hours") or DEFAULT_PENDING_REMINDER_HOURS),
+            )
+            _worker_log_cb(
+                f"✅ SlabSquatch ETL complete: scanned {etl_res.get('files_scanned', 0)} file(s), "
+                f"ingested {etl_res.get('files_ingested', 0)}, resolved {len(etl_res.get('pending_resolved') or [])} stub(s), "
+                f"emitted {len(etl_res.get('pending_reminders') or [])} reminder(s)."
+            )
+        elif job_type == "thesaurus_refresh":
+            from Core.player_thesaurus import refresh_player_benchmark_medians, refresh_player_thesaurus_from_records
+
+            _worker_log_cb("🧬 Refreshing Position-Locked Player Comps Thesaurus & Benchmark Medians...")
+            inv_df = load_inventory_df()
+            recs = [r.to_dict() for _, r in inv_df.iterrows()] if (inv_df is not None and not inv_df.empty) else []
+            th_res = refresh_player_thesaurus_from_records(recs)
+            bm_res = refresh_player_benchmark_medians(recs)
+            _worker_log_cb(
+                f"✅ Thesaurus refresh complete: {th_res.get('clusters_written', 0)} player cluster(s), "
+                f"{bm_res.get('benchmarks_written', 0)} benchmark median(s)."
+            )
+        elif job_type == "ai_disambiguate_batch":
+            from Core.valuation_ai_pipeline import run_valuation_ai_pipeline
+
+            inv_df = load_inventory_df()
+            req_skus = {str(s).strip() for s in (payload.get("skus") or []) if str(s or "").strip()}
+            rows_ai = inv_df[inv_df["SKU"].astype(str).str.strip().isin(req_skus)] if (req_skus and inv_df is not None and not inv_df.empty) else (inv_df.head(int(payload.get("limit") or 25)) if (inv_df is not None and not inv_df.empty) else pd.DataFrame())
+            model_ai = str(payload.get("model_id") or "gemini-4-hydrogen").strip()
+            tot_ai = max(1, len(rows_ai))
+            done_ai = 0
+            for idx_ai, (_, r_ai) in enumerate(rows_ai.iterrows(), 1):
+                c_ai = r_ai.to_dict()
+                res_ai = run_valuation_ai_pipeline(
+                    c_ai,
+                    model_id=model_ai,
+                    manual_trigger=bool(payload.get("manual_trigger", False)),
+                )
+                if res_ai.get("status") == "completed":
+                    done_ai += 1
+                cp_tracker["done"] = idx_ai
+                cp_tracker["total"] = tot_ai
+                cp_tracker["current_item"] = f"[{idx_ai}/{tot_ai}] AI {model_ai}: {c_ai.get('Player', '')}"
+                _wait_if_paused_or_raise_stop()
+            _worker_log_cb(f"✅ AI Disambiguation Batch complete ({done_ai}/{tot_ai} completed via {model_ai}).")
         elif job_type == "batch_generate_listings":
             inv_df = load_inventory_df()
             curr_drafts = load_listing_drafts_df()

@@ -20,7 +20,7 @@ Supports:
 
 from collections import OrderedDict
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import hashlib
 import io
@@ -50,6 +50,8 @@ __version__ = "0.29.0-beta.11"
 
 SCHEMA_VERSION = 1
 TOPPS_ODDS_INDEX_URL = "https://www.topps.com/pages/odds"
+DEFAULT_GDRIVE_SLABSQUATCH_DIR = Path(r"G:\My Drive\Tabulas Card Hub\SlabSquatch_Imports")
+DEFAULT_PENDING_REMINDER_HOURS = 48.0
 
 _ORIG_CHECKLIST_DIR = Path(getattr(_cfg, "CHECKLIST_DIR", Path(_cfg._INITIAL_BASE_DIR) / "Data" / "Checklists_and_Resources"))
 
@@ -178,6 +180,39 @@ def get_slabsquatch_imports_dir(imports_dir: Optional[Path | str] = None) -> Pat
     return _cfg.resolve_sandbox_write_path(
         _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "SlabSquatch_Imports"
     )
+
+
+def get_slabsquatch_gdrive_dir(gdrive_dir: Optional[Path | str] = None) -> Optional[Path]:
+    """
+    Resolves the optional Google Drive SlabSquatch mirror folder
+    (default `G:\\My Drive\\Tabulas Card Hub\\SlabSquatch_Imports`).
+    Returns `None` when absent or when running in isolated test/sandbox mode
+    without an explicit `gdrive_dir`.
+    """
+    if gdrive_dir is not None and str(gdrive_dir).strip():
+        cand = Path(gdrive_dir)
+        return cand if cand.is_dir() else None
+
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return None
+    if str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox":
+        return None
+
+    env_dir = str(os.environ.get("TABULAS_SLABSQUATCH_GDRIVE_DIR") or "").strip()
+    if env_dir:
+        cand = Path(env_dir)
+        return cand if cand.is_dir() else None
+
+    try:
+        settings = _cfg.load_scraper_settings()
+        cfg_gd = str(settings.get("slabsquatch_gdrive_dir") or "").strip()
+        if cfg_gd:
+            cand = Path(cfg_gd)
+            return cand if cand.is_dir() else None
+    except Exception:
+        pass
+
+    return DEFAULT_GDRIVE_SLABSQUATCH_DIR if DEFAULT_GDRIVE_SLABSQUATCH_DIR.is_dir() else None
 
 
 def _empty_store() -> dict[str, Any]:
@@ -1774,39 +1809,374 @@ def ingest_pack_odds_file(
     }
 
 
+def _normalize_slabsquatch_slug(text: str) -> str:
+    raw = str(text or "").strip().lower()
+    if raw.startswith("pending_"):
+        raw = raw[len("pending_"):]
+    return re.sub(r"[^a-z0-9]+", "", raw)
+
+
+def _parse_pending_timestamp(raw_ts: Any, fallback_path: Optional[Path] = None) -> Optional[datetime]:
+    txt = str(raw_ts or "").strip()
+    if txt:
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(txt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(txt[:19].strip(), fmt).replace(tzinfo=timezone.utc)
+                except Exception:
+                    continue
+    if fallback_path is not None and fallback_path.exists():
+        try:
+            return datetime.fromtimestamp(fallback_path.stat().st_mtime, tz=timezone.utc)
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_notifications_csv_path(notifications_csv: Optional[Path | str] = None) -> Path:
+    if notifications_csv is not None:
+        return Path(notifications_csv)
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Logs" / "Notifications_History.csv")
+
+
+def _emit_slabsquatch_hub_notification(
+    title: str,
+    message: str,
+    *,
+    notification_id: str,
+    severity: str = "info",
+    notifications_csv: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """
+    Appends a deduplicated Hub inbox notification row to `Notifications_History.csv`.
+    Returns True if a new row was written, False if already present.
+    """
+    csv_path = _resolve_notifications_csv_path(notifications_csv)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    cols = list(getattr(_cfg, "NOTIFICATIONS_CSV_COLUMNS", ["Notification_ID", "Timestamp", "Category", "Title", "Message", "Severity", "Cleared"]))
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    ts_str = ref_now.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    nid = str(notification_id).strip()
+
+    lock_path = csv_path.with_suffix(csv_path.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        rows: list[dict[str, str]] = []
+        if csv_path.is_file():
+            try:
+                with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    for r in reader:
+                        if isinstance(r, dict):
+                            rows.append({k: str(r.get(k) or "") for k in cols})
+            except Exception:
+                rows = []
+
+        for existing in rows:
+            if existing.get("Notification_ID") == nid:
+                return False
+
+        rows.append(
+            {
+                "Notification_ID": nid,
+                "Timestamp": ts_str,
+                "Category": "Valuation",
+                "Title": str(title),
+                "Message": str(message),
+                "Severity": str(severity),
+                "Cleared": "False",
+            }
+        )
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(rows)
+        _cfg.atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8-sig")
+    return True
+
+
+def _stub_matches_ingested(
+    stub_path: Path,
+    stub_data: Mapping[str, Any],
+    ingested_slugs: set[str],
+    ingested_labels: Sequence[str],
+) -> Optional[str]:
+    stub_slug = _normalize_slabsquatch_slug(stub_path.stem)
+    set_slug = _normalize_slabsquatch_slug(str(stub_data.get("set_name") or ""))
+    title_slug = _normalize_slabsquatch_slug(str(stub_data.get("post_title") or ""))
+
+    for cand_slug in (set_slug, stub_slug, title_slug):
+        if cand_slug and cand_slug in ingested_slugs:
+            return cand_slug
+
+    set_raw = str(stub_data.get("set_name") or "").strip().lower()
+    if set_raw:
+        for lbl in ingested_labels:
+            lbl_low = str(lbl or "").strip().lower()
+            if not lbl_low:
+                continue
+            if set_raw == lbl_low or set_raw in lbl_low or lbl_low in set_raw:
+                return lbl
+            if SequenceMatcher(None, set_raw, lbl_low).ratio() >= 0.88:
+                return lbl
+    return None
+
+
+def resolve_matching_pending_stubs(
+    scan_dirs: Sequence[Path],
+    ingested_sets: Iterable[str],
+    ingested_files: Iterable[str] = (),
+    *,
+    now: Optional[datetime] = None,
+) -> list[dict[str, Any]]:
+    """
+    Marks and archives `pending_<slug>.json` stubs into `<dir>/resolved/` whenever
+    a matching `.xlsx`/`.csv`/spreadsheet for that set/slug has been ingested.
+    """
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    resolved_ts = ref_now.isoformat(timespec="seconds")
+
+    ingested_labels = [str(s).strip() for s in ingested_sets if str(s or "").strip()]
+    ingested_slugs = {_normalize_slabsquatch_slug(s) for s in ingested_labels}
+    for fn in ingested_files:
+        stem = Path(str(fn)).stem
+        if stem:
+            ingested_slugs.add(_normalize_slabsquatch_slug(stem))
+            ingested_labels.append(stem)
+    ingested_slugs.discard("")
+
+    resolved_items: list[dict[str, Any]] = []
+    if not ingested_slugs and not ingested_labels:
+        return resolved_items
+
+    for sdir in scan_dirs:
+        if not sdir.is_dir():
+            continue
+        for stub_path in sorted(sdir.glob("pending_*.json")):
+            if not stub_path.is_file():
+                continue
+            try:
+                stub_data = json.loads(stub_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(stub_data, dict):
+                    continue
+            except Exception:
+                continue
+
+            matched = _stub_matches_ingested(stub_path, stub_data, ingested_slugs, ingested_labels)
+            if not matched:
+                continue
+
+            updated = dict(stub_data)
+            updated["has_spreadsheet"] = True
+            updated["resolved"] = True
+            updated["resolved_at"] = resolved_ts
+            updated["resolved_by"] = str(matched)
+
+            archive_dir = sdir / "resolved"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            archive_path = archive_dir / stub_path.name
+            _cfg.atomic_write_text(archive_path, json.dumps(updated, indent=2), encoding="utf-8")
+            try:
+                stub_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            resolved_items.append(
+                {
+                    "stub_file": stub_path.name,
+                    "archive_path": str(archive_path),
+                    "set_name": str(updated.get("set_name") or ""),
+                    "matched": str(matched),
+                    "resolved_at": resolved_ts,
+                }
+            )
+    return resolved_items
+
+
+def check_pending_slabsquatch_reminders(
+    scan_dirs: Sequence[Path],
+    *,
+    reminder_hours: float = DEFAULT_PENDING_REMINDER_HOURS,
+    now: Optional[datetime] = None,
+    notifications_csv: Optional[Path | str] = None,
+    emit_notifications: bool = True,
+) -> dict[str, Any]:
+    """
+    Checks unresolved `pending_*.json` stubs across `scan_dirs` and emits at most one
+    deduplicated Hub inbox reminder per stub once older than `reminder_hours` (default 48h).
+    """
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    threshold_h = max(float(reminder_hours or DEFAULT_PENDING_REMINDER_HOURS), 0.0)
+
+    pending_stubs: list[dict[str, Any]] = []
+    reminders_emitted: list[dict[str, Any]] = []
+    already_reminded = 0
+    stale_count = 0
+
+    for sdir in scan_dirs:
+        if not sdir.is_dir():
+            continue
+        for stub_path in sorted(sdir.glob("pending_*.json")):
+            if not stub_path.is_file():
+                continue
+            try:
+                stub_data = json.loads(stub_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(stub_data, dict):
+                    continue
+            except Exception:
+                continue
+
+            if bool(stub_data.get("resolved")) or bool(stub_data.get("has_spreadsheet")):
+                continue
+
+            rec_dt = _parse_pending_timestamp(stub_data.get("received_at"), fallback_path=stub_path)
+            age_hours = round(max((ref_now - rec_dt).total_seconds() / 3600.0, 0.0), 2) if rec_dt else 0.0
+            set_name = str(stub_data.get("set_name") or stub_path.stem.replace("pending_", "")).strip()
+            post_title = str(stub_data.get("post_title") or set_name).strip()
+            post_url = str(stub_data.get("post_url") or "").strip()
+
+            entry_info = {
+                "stub_file": stub_path.name,
+                "path": str(stub_path),
+                "set_name": set_name,
+                "post_title": post_title,
+                "post_url": post_url,
+                "age_hours": age_hours,
+                "reminder_sent_at": str(stub_data.get("reminder_sent_at") or ""),
+            }
+            pending_stubs.append(entry_info)
+
+            if age_hours < threshold_h:
+                continue
+            stale_count += 1
+
+            if str(stub_data.get("reminder_sent_at") or "").strip():
+                already_reminded += 1
+                continue
+
+            slug_key = _normalize_slabsquatch_slug(stub_path.stem or set_name) or hashlib.sha1(stub_path.name.encode("utf-8")).hexdigest()[:12]
+            nid = f"slabsquatch_pending_{slug_key}"
+            url_note = f" — Post URL: {post_url}" if post_url else ""
+            msg = (
+                f"SlabSquatch spreadsheet pending >{int(threshold_h)}h for '{set_name}' "
+                f"({post_title}, age {age_hours:.1f}h){url_note}"
+            )
+            emitted = True
+            if emit_notifications:
+                emitted = _emit_slabsquatch_hub_notification(
+                    "SlabSquatch Pending Spreadsheet (>48h)",
+                    msg,
+                    notification_id=nid,
+                    severity="warning",
+                    notifications_csv=notifications_csv,
+                    now=ref_now,
+                )
+
+            rem_ts = ref_now.isoformat(timespec="seconds")
+            updated_stub = dict(stub_data)
+            updated_stub["reminder_sent_at"] = rem_ts
+            updated_stub["reminder_notification_id"] = nid
+            _cfg.atomic_write_text(stub_path, json.dumps(updated_stub, indent=2), encoding="utf-8")
+
+            if emitted:
+                reminders_emitted.append(
+                    {
+                        "notification_id": nid,
+                        "set_name": set_name,
+                        "post_url": post_url,
+                        "age_hours": age_hours,
+                        "message": msg,
+                    }
+                )
+            else:
+                already_reminded += 1
+
+    return {
+        "stale_count": stale_count,
+        "reminders_emitted": reminders_emitted,
+        "already_reminded": already_reminded,
+        "pending_stubs": pending_stubs,
+    }
+
+
 def scan_and_ingest_slabsquatch_folder(
     *,
     imports_dir: Optional[Path | str] = None,
+    gdrive_dir: Optional[Path | str] = None,
+    include_gdrive: bool = True,
     store_path: Optional[Path | str] = None,
     db_path: Optional[Path | str] = None,
     force: bool = False,
+    pending_reminder_hours: float = DEFAULT_PENDING_REMINDER_HOURS,
+    now: Optional[datetime] = None,
+    notifications_csv: Optional[Path | str] = None,
+    check_pending_reminders: bool = True,
 ) -> dict[str, Any]:
     """
-    Scans `Data/Checklists_and_Resources/SlabSquatch_Imports/` for `.xlsx`, `.csv`,
-    `.pdf`, `.txt`, and `.md` files and ingests new ones (SHA-256 deduplicated).
+    Scans BOTH `Data/Checklists_and_Resources/SlabSquatch_Imports/` AND the optional
+    Google Drive mirror (`G:\\My Drive\\Tabulas Card Hub\\SlabSquatch_Imports`) for `.xlsx`,
+    `.csv`, `.pdf`, `.txt`, and `.md` files, ingests new ones (SHA-256 deduplicated),
+    auto-resolves matching `pending_<slug>.json` stubs, and emits a single deduplicated
+    Hub reminder for any pending stub older than `pending_reminder_hours` (default 48h).
     """
-    target_dir = get_slabsquatch_imports_dir(imports_dir)
-    if not target_dir.is_dir():
+    local_dir = get_slabsquatch_imports_dir(imports_dir)
+    gd_dir = get_slabsquatch_gdrive_dir(gdrive_dir) if include_gdrive else None
+
+    scan_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+    for d in (local_dir, gd_dir):
+        if d is None or not d.is_dir():
+            continue
+        norm_d = os.path.normcase(str(d.resolve()))
+        if norm_d not in seen_dirs:
+            seen_dirs.add(norm_d)
+            scan_dirs.append(d)
+
+    if not scan_dirs:
         return {
             "success": True,
-            "imports_dir": str(target_dir),
+            "imports_dir": str(local_dir),
+            "gdrive_dir": str(gd_dir) if gd_dir else "",
+            "gdrive_scanned": False,
+            "scanned_dirs": [],
             "files_scanned": 0,
             "files_ingested": 0,
             "files_skipped_duplicate": 0,
+            "pending_resolved": [],
+            "pending_reminders": [],
+            "unresolved_pending_count": 0,
             "errors": [],
             "results": [],
         }
 
     allowed_exts = {".xlsx", ".csv", ".pdf", ".txt", ".md"}
-    files = sorted(
-        p for p in target_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in allowed_exts and not p.name.startswith("~$")
-    )
+    files: list[Path] = []
+    for sdir in scan_dirs:
+        files.extend(
+            sorted(
+                p for p in sdir.iterdir()
+                if p.is_file() and p.suffix.lower() in allowed_exts and not p.name.startswith("~$")
+            )
+        )
 
     ingested = 0
     skipped = 0
     errors: list[str] = []
     results: list[dict[str, Any]] = []
+    ingested_sets: list[str] = []
+    ingested_files: list[str] = []
 
     for fpath in files:
         try:
@@ -1818,6 +2188,9 @@ def scan_and_ingest_slabsquatch_folder(
                 force=force,
             )
             results.append(res)
+            if res.get("set_name"):
+                ingested_sets.append(str(res["set_name"]))
+            ingested_files.append(fpath.name)
             if res.get("skipped_duplicate"):
                 skipped += 1
             else:
@@ -1825,12 +2198,41 @@ def scan_and_ingest_slabsquatch_folder(
         except Exception as exc:
             errors.append(f"{fpath.name}: {exc}")
 
+    try:
+        existing_store = load_pack_odds_store(store_path)
+        for s_name in (existing_store.get("sets") or {}).keys():
+            if str(s_name or "").strip():
+                ingested_sets.append(str(s_name).strip())
+    except Exception:
+        pass
+
+    pending_resolved = resolve_matching_pending_stubs(
+        scan_dirs,
+        ingested_sets,
+        ingested_files=ingested_files,
+        now=now,
+    )
+    rem_res: dict[str, Any] = {"reminders_emitted": [], "pending_stubs": []}
+    if check_pending_reminders:
+        rem_res = check_pending_slabsquatch_reminders(
+            scan_dirs,
+            reminder_hours=pending_reminder_hours,
+            now=now,
+            notifications_csv=notifications_csv,
+        )
+
     return {
         "success": len(errors) == 0,
-        "imports_dir": str(target_dir),
+        "imports_dir": str(local_dir),
+        "gdrive_dir": str(gd_dir) if gd_dir else "",
+        "gdrive_scanned": bool(gd_dir is not None and gd_dir in scan_dirs),
+        "scanned_dirs": [str(d) for d in scan_dirs],
         "files_scanned": len(files),
         "files_ingested": ingested,
         "files_skipped_duplicate": skipped,
+        "pending_resolved": pending_resolved,
+        "pending_reminders": rem_res.get("reminders_emitted") or [],
+        "unresolved_pending_count": len(rem_res.get("pending_stubs") or []),
         "errors": errors,
         "results": results,
     }
@@ -1930,9 +2332,12 @@ def check_slabsquatch_rss_feed(
 
 
 __all__ = [
+    "DEFAULT_GDRIVE_SLABSQUATCH_DIR",
     "DEFAULT_PACK_CONFIGS",
+    "DEFAULT_PENDING_REMINDER_HOURS",
     "SCHEMA_VERSION",
     "assign_rarity_ranks",
+    "check_pending_slabsquatch_reminders",
     "check_slabsquatch_rss_feed",
     "clear_pack_odds_cache",
     "compute_derived_print_runs",
@@ -1941,6 +2346,7 @@ __all__ = [
     "fetch_topps_odds_index",
     "get_pack_odds_csv_path",
     "get_pack_odds_json_path",
+    "get_slabsquatch_gdrive_dir",
     "get_slabsquatch_imports_dir",
     "get_set_pack_odds",
     "get_subset_rarity_info",
@@ -1956,6 +2362,7 @@ __all__ = [
     "parse_topps_odds_pdf",
     "rank_subsets_for_set",
     "refresh_all_pack_odds",
+    "resolve_matching_pending_stubs",
     "save_pack_odds_store",
     "scan_and_ingest_slabsquatch_folder",
 ]

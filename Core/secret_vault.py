@@ -38,6 +38,8 @@ OPTIONAL_SECRET_KEYS: tuple[str, ...] = (
     "EBAY_USER_TOKEN",
     "EBAY_USER_REFRESH_TOKEN",
     "GITHUB_TOKEN",
+    "COMPSNIPER_API_KEY",
+    "COMPSAPI_API_KEY",
 )
 
 SECRET_PROVIDER_LABELS: dict[str, str] = {
@@ -47,6 +49,8 @@ SECRET_PROVIDER_LABELS: dict[str, str] = {
     "EBAY_CLIENT_SECRET": "eBay Client Secret",
     "CARDHEDGE_API_KEY": "CardHedge",
     "GITHUB_TOKEN": "GitHub Updater Token",
+    "COMPSNIPER_API_KEY": "CompSniper (3yr Sold History)",
+    "COMPSAPI_API_KEY": "CompsAPI (Pop/Gem Fallback)",
 }
 
 _SECRET_KEY_ALIASES: dict[str, str] = {
@@ -79,6 +83,12 @@ _SECRET_KEY_ALIASES: dict[str, str] = {
     "TABULAS_GITHUB_TOKEN": "GITHUB_TOKEN",
     "GITHUB_UPDATER_TOKEN": "GITHUB_TOKEN",
     "GH_TOKEN": "GITHUB_TOKEN",
+    "COMPSNIPER_API_KEY": "COMPSNIPER_API_KEY",
+    "COMPSNIPER": "COMPSNIPER_API_KEY",
+    "COMPSNIPER_KEY": "COMPSNIPER_API_KEY",
+    "COMPSAPI_API_KEY": "COMPSAPI_API_KEY",
+    "COMPSAPI": "COMPSAPI_API_KEY",
+    "COMPSAPI_KEY": "COMPSAPI_API_KEY",
 }
 
 _LEGACY_JSON_KEY_MAP: dict[str, str] = {
