@@ -1538,6 +1538,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/multifeeds/restore", {"ids": []})
     hit("POST", "/api/multifeeds/delete", {"ids": []})
     hit("POST", "/api/batches/park-cards", {"batchName": b_name, "skus": []})
+    hit("POST", "/api/batches/unpark", {"batch_name": "_Parked_Unknowns", "skus": []})
     hit("POST", "/api/batches/delete-cards", {"batchName": b_name, "skus": []})
     hit("POST", "/api/batches/commit", {"batchNames": ["NonExistentBatch"]})
     hit("POST", "/api/batches/clear", {"batchName": "NonExistentBatch"})
@@ -1577,6 +1578,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/valuation/ai-deep-comp", {"sku": "1000002", "model_id": "gemini-4-hydrogen", "thinking_level": "high", "persist_csv": False})
     hit("POST", "/api/valuation/ai-reset-circuit", {"provider": "gemini"})
     hit("POST", "/api/valuation/v2/apply-tier", {"sku": "1000001", "tier": "market_clearing_bin_obo_usd", "price": 4.99})
+    hit("POST", "/api/valuation/listing-exclusion", {"sku": "1000001", "bucket": "active", "listing": {"title": "Test", "item_price": 5.0, "url": "https://www.ebay.com/itm/123456789012"}, "excluded": True})
     hit("POST", "/api/valuation/thesaurus/overrides", {"players": {"Aaron Judge": {"sport": "MLB", "position_group": "HITTER", "career_stage": "VETERAN", "liquid_anchor_usd": 10.0}}})
     hit("POST", "/api/valuation/thesaurus/refresh", {})
     _mock_comc_xml_post = (

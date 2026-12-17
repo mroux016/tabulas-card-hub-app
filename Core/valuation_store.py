@@ -4,13 +4,15 @@ from __future__ import annotations
 # Core/valuation_store.py - VALUATION HISTORY, OVERRIDES & VALUES/COMPS STORE
 # ==============================================================================
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 import Core.config as _cfg
 from Core.graded_cards import (
@@ -1276,6 +1278,26 @@ def ensure_v2_valuation_schema(conn: sqlite3.Connection) -> None:
         "ON comc_checklist_floors(set_norm, card_family, condition_bucket)"
     )
 
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS valuation_listing_exclusions (
+            exclusion_key TEXT PRIMARY KEY,
+            stack_key TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            listing_fingerprint TEXT NOT NULL,
+            url TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT '',
+            price_usd REAL,
+            excluded INTEGER NOT NULL DEFAULT 1,
+            reason TEXT NOT NULL DEFAULT 'user_excluded',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_val_excl_stack
+            ON valuation_listing_exclusions(stack_key, bucket);
+        """
+    )
+
 
 @contextmanager
 def _connect_valuation_cache(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Connection]:
@@ -1671,3 +1693,451 @@ def get_v2_audit_summaries_by_skus(
                     "audit_updated_at": str(r["updated_at"] or ""),
                 }
     return out
+
+
+# ==============================================================================
+# PERSISTENT LISTING EXCLUSIONS & V2 SOURCE / HISTORY HELPERS (v0.30.0-beta.7)
+# ==============================================================================
+_EBAY_ITM_RE = re.compile(r"ebay\.[^/]+/itm/(?:[^/?#]+/)?(\d{8,15})", re.IGNORECASE)
+_EBAY_ITM_PATH_RE = re.compile(r"/itm/(\d{8,15})", re.IGNORECASE)
+
+
+def make_listing_fingerprint(listing: Mapping[str, Any]) -> str:
+    """
+    Produces a deterministic fingerprint for a sold comp or active listing:
+      1. Existing `listing_fingerprint` if present
+      2. Normalized eBay item ID (`ebay_itm:<id>`)
+      3. Normalized COMC card URL (`comc:<path>` or `comc:<path>|<sha>` for multi-ask `comc_card_page`)
+      4. `fp:<sha256(source|title|price)[:24]>` fallback
+    """
+    if not isinstance(listing, Mapping):
+        return "fp:" + hashlib.sha256(b"").hexdigest()[:24]
+    existing_fp = _clean_str(listing.get("listing_fingerprint"))
+    if existing_fp:
+        return existing_fp
+
+    url = _clean_str(listing.get("url") or listing.get("link") or listing.get("itemWebUrl"))
+    source = _clean_str(listing.get("source") or listing.get("venue")).lower()
+    title = _clean_str(listing.get("title") or listing.get("name"))
+    title_norm = re.sub(r"\s+", " ", title.lower()).strip()
+
+    raw_price = listing.get("total_price")
+    if raw_price is None:
+        raw_price = listing.get("item_price") if listing.get("item_price") is not None else listing.get("price")
+    price_val = _to_float_or_none(raw_price)
+    price_str = f"{price_val:.2f}" if price_val is not None else ""
+
+    if url:
+        m_eb = _EBAY_ITM_RE.search(url) or _EBAY_ITM_PATH_RE.search(url)
+        if m_eb:
+            return f"ebay_itm:{m_eb.group(1)}"
+        if "comc.com" in url.lower():
+            clean_u = re.sub(r"^https?://(?:www\.)?", "", url, flags=re.IGNORECASE)
+            clean_u = clean_u.split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+            if source == "comc_card_page":
+                ask_sig = hashlib.sha256(f"{price_str}|{title_norm}".encode("utf-8")).hexdigest()[:12]
+                return f"comc:{clean_u}|{ask_sig}"
+            return f"comc:{clean_u}"
+
+    digest = hashlib.sha256(f"{source}|{title_norm}|{price_str}".encode("utf-8")).hexdigest()[:24]
+    return f"fp:{digest}"
+
+
+def _normalize_exclusion_bucket(bucket: str) -> str:
+    b = _clean_str(bucket).lower() or "active"
+    if b not in ("active", "sold"):
+        raise ValueError(f"Unsupported exclusion bucket {bucket!r}; expected 'active' or 'sold'.")
+    return b
+
+
+def list_listing_exclusions(
+    stack_key: str,
+    *,
+    bucket: Optional[str] = None,
+    only_excluded: bool = True,
+    db_path: Optional[Path | str] = None,
+) -> list[dict[str, Any]]:
+    sk = _clean_str(stack_key)
+    if not sk:
+        return []
+    target_db = get_valuation_cache_db_path(db_path)
+    if not target_db.is_file():
+        return []
+    clauses = ["stack_key = ?"]
+    params: list[Any] = [sk]
+    if bucket is not None:
+        clauses.append("bucket = ?")
+        params.append(_normalize_exclusion_bucket(bucket))
+    if only_excluded:
+        clauses.append("excluded = 1")
+    where_sql = " AND ".join(clauses)
+    with _connect_valuation_cache(target_db) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM valuation_listing_exclusions WHERE {where_sql} ORDER BY updated_at DESC",
+            tuple(params),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_excluded_listing_fingerprints(
+    stack_key: str,
+    *,
+    bucket: Optional[str] = None,
+    db_path: Optional[Path | str] = None,
+) -> set[str]:
+    rows = list_listing_exclusions(stack_key, bucket=bucket, only_excluded=True, db_path=db_path)
+    return {str(r["listing_fingerprint"]) for r in rows if r.get("listing_fingerprint")}
+
+
+def set_listing_exclusion(
+    stack_key: str,
+    listing: Mapping[str, Any],
+    *,
+    bucket: str = "active",
+    excluded: bool = True,
+    reason: str = "user_excluded",
+    db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    sk = _clean_str(stack_key)
+    if not sk:
+        raise ValueError("stack_key must be non-empty")
+    b_norm = _normalize_exclusion_bucket(bucket)
+    fp = make_listing_fingerprint(listing)
+    excl_key = f"{sk}|{b_norm}|{fp}"
+    url = _clean_str(listing.get("url") or listing.get("link") or listing.get("itemWebUrl"))
+    title = _clean_str(listing.get("title") or listing.get("name"))
+    source = _clean_str(listing.get("source") or listing.get("venue"))
+    raw_p = listing.get("total_price")
+    if raw_p is None:
+        raw_p = listing.get("item_price") if listing.get("item_price") is not None else listing.get("price")
+    price_usd = _to_float_or_none(raw_p)
+    excl_int = 1 if bool(excluded) else 0
+    reason_s = _clean_str(reason) or ("user_excluded" if excl_int else "user_included")
+    now_s = _now_iso()
+
+    with _connect_valuation_cache(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO valuation_listing_exclusions (
+                exclusion_key, stack_key, bucket, listing_fingerprint,
+                url, title, source, price_usd, excluded, reason, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(exclusion_key) DO UPDATE SET
+                url = CASE WHEN excluded.url != '' THEN excluded.url ELSE valuation_listing_exclusions.url END,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE valuation_listing_exclusions.title END,
+                source = CASE WHEN excluded.source != '' THEN excluded.source ELSE valuation_listing_exclusions.source END,
+                price_usd = COALESCE(excluded.price_usd, valuation_listing_exclusions.price_usd),
+                excluded = excluded.excluded,
+                reason = excluded.reason,
+                updated_at = excluded.updated_at
+            """,
+            (excl_key, sk, b_norm, fp, url, title, source, price_usd, excl_int, reason_s, now_s),
+        )
+        row = conn.execute(
+            "SELECT * FROM valuation_listing_exclusions WHERE exclusion_key = ?",
+            (excl_key,),
+        ).fetchone()
+        return dict(row) if row else {
+            "exclusion_key": excl_key,
+            "stack_key": sk,
+            "bucket": b_norm,
+            "listing_fingerprint": fp,
+            "url": url,
+            "title": title,
+            "source": source,
+            "price_usd": price_usd,
+            "excluded": excl_int,
+            "reason": reason_s,
+            "updated_at": now_s,
+        }
+
+
+def build_v2_valuation_source_rows(
+    card: Optional[Mapping[str, Any]],
+    audit: Optional[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Builds structured per-source valuation rows for all active Valuation Engine v2 sources
+    (`130point / eBay Sold`, `eBay Browse Active`, `COMC RSS Floor`, `COMC Ask Ladder`,
+    `COMC Cross-Ratio`, `Player Thesaurus`, `Gemini 4 AI Deep-Comp`, and `IVal v2`).
+    """
+    if not isinstance(audit, Mapping):
+        return []
+    v2 = audit.get("v2_valuation") if isinstance(audit.get("v2_valuation"), Mapping) else {}
+    cs_rng = (audit.get("completed_sales_range") or v2.get("completed_sales_range") or {})
+    cl_rng = (audit.get("current_listings_range") or v2.get("current_listings_range") or {})
+    accepted_all = [c for c in (audit.get("accepted_comps") or []) if isinstance(c, Mapping)]
+    included_sold = [c for c in accepted_all if not bool(c.get("user_excluded"))]
+    active_all = [a for a in (audit.get("active_listings") or []) if isinstance(a, Mapping)]
+    included_active = [a for a in active_all if not bool(a.get("user_excluded"))]
+    fetched_at = _clean_str(audit.get("cached_at") or audit.get("audit_updated_at") or audit.get("Last_Priced_At"))
+
+    rows: list[dict[str, Any]] = []
+
+    # 1. 130point / eBay Sold (Range 1)
+    if included_sold:
+        sold_med = _to_float_or_none(cs_rng.get("median_usd") or audit.get("sold_median_usd") or audit.get("Raw_Price"))
+        sold_low = _to_float_or_none(cs_rng.get("low_usd") or audit.get("sold_low_usd"))
+        sold_high = _to_float_or_none(cs_rng.get("high_usd") or audit.get("sold_high_usd"))
+        first_url = next((_clean_str(c.get("url") or c.get("link")) for c in included_sold if _clean_str(c.get("url") or c.get("link"))), "")
+        range_note = f"${sold_low:.2f}–${sold_high:.2f}" if (sold_low is not None and sold_high is not None) else ""
+        rows.append({
+            "id": "v2_sold_comps",
+            "name": "130point / eBay Sold",
+            "source_type": "comp",
+            "is_v2_source": True,
+            "has_direct_quote": True,
+            "raw_value": sold_med,
+            "psa_value": _to_float_or_none(audit.get("Projected_PSA10") or audit.get("PSA_10_Price")),
+            "bgs_value": _to_float_or_none(audit.get("BGS_9_5_Price")),
+            "direct_url": first_url,
+            "effective_url": first_url,
+            "url": first_url,
+            "comp_count": len(included_sold),
+            "match_kind": "v2 Sold",
+            "fetched_at": fetched_at,
+            "note": range_note,
+            "enabled": True,
+        })
+
+    # 2. eBay Browse Active (Range 2)
+    ebay_active = [a for a in included_active if _clean_str(a.get("source") or "ebay_browse").lower() in ("ebay_browse", "ebay", "")]
+    if ebay_active:
+        totals = [
+            _to_float_or_none(a.get("total_price") if a.get("total_price") is not None else a.get("item_price"))
+            for a in ebay_active
+        ]
+        totals_clean = sorted(t for t in totals if t is not None and t > 0)
+        if totals_clean:
+            first_eb_url = next((_clean_str(a.get("url")) for a in ebay_active if _clean_str(a.get("url"))), "")
+            med_eb = _to_float_or_none(cl_rng.get("active_median_usd"))
+            rows.append({
+                "id": "v2_ebay_browse",
+                "name": "eBay Browse Active",
+                "source_type": "comp",
+                "is_v2_source": True,
+                "has_direct_quote": True,
+                "raw_value": totals_clean[0],
+                "psa_value": None,
+                "bgs_value": None,
+                "direct_url": first_eb_url,
+                "effective_url": first_eb_url,
+                "url": first_eb_url,
+                "comp_count": len(ebay_active),
+                "match_kind": "v2 Active BIN",
+                "fetched_at": fetched_at,
+                "note": f"Floor ${totals_clean[0]:.2f}" + (f" • Med ${med_eb:.2f}" if med_eb is not None else ""),
+                "enabled": True,
+            })
+
+    # 3. COMC RSS Floor
+    comc_fl = audit.get("comc_floor") if isinstance(audit.get("comc_floor"), Mapping) else None
+    if comc_fl and _to_float_or_none(comc_fl.get("net_floor_usd")) is not None:
+        c_url = _clean_str(comc_fl.get("comc_url"))
+        c_net = _to_float_or_none(comc_fl.get("net_floor_usd"))
+        c_qty = int(comc_fl.get("qty") or 1)
+        rows.append({
+            "id": "v2_comc_rss",
+            "name": "COMC RSS Floor",
+            "source_type": "comp",
+            "is_v2_source": True,
+            "has_direct_quote": True,
+            "raw_value": c_net,
+            "psa_value": None,
+            "bgs_value": None,
+            "direct_url": c_url,
+            "effective_url": c_url,
+            "url": c_url,
+            "comp_count": c_qty,
+            "match_kind": "COMC Level-1",
+            "fetched_at": fetched_at,
+            "note": f"Qty {c_qty} • Net of S&H",
+            "enabled": True,
+        })
+
+    # 4. COMC Ask Ladder
+    comc_asks = [a for a in included_active if _clean_str(a.get("source")).lower() == "comc_card_page"]
+    if comc_asks:
+        ask_prices = sorted(
+            p for p in (_to_float_or_none(a.get("total_price") or a.get("item_price")) for a in comc_asks)
+            if p is not None and p > 0
+        )
+        if ask_prices:
+            ask_url = next((_clean_str(a.get("url")) for a in comc_asks if _clean_str(a.get("url"))), "") or _clean_str((comc_fl or {}).get("comc_url"))
+            rows.append({
+                "id": "v2_comc_ask_ladder",
+                "name": "COMC Ask Ladder",
+                "source_type": "comp",
+                "is_v2_source": True,
+                "has_direct_quote": True,
+                "raw_value": ask_prices[0],
+                "psa_value": None,
+                "bgs_value": None,
+                "direct_url": ask_url,
+                "effective_url": ask_url,
+                "url": ask_url,
+                "comp_count": len(ask_prices),
+                "match_kind": "COMC Page",
+                "fetched_at": fetched_at,
+                "note": f"${ask_prices[0]:.2f}–${ask_prices[-1]:.2f}",
+                "enabled": True,
+            })
+
+    # 5. COMC Cross-Ratio
+    comc_cr = audit.get("comc_cross_ratio") if isinstance(audit.get("comc_cross_ratio"), Mapping) else None
+    if comc_cr and _to_float_or_none(comc_cr.get("estimated_usd")) is not None:
+        rows.append({
+            "id": "v2_comc_cross_ratio",
+            "name": "COMC Cross-Ratio",
+            "source_type": "value",
+            "is_v2_source": True,
+            "has_direct_quote": True,
+            "raw_value": _to_float_or_none(comc_cr.get("estimated_usd")),
+            "psa_value": None,
+            "bgs_value": None,
+            "direct_url": "",
+            "effective_url": "",
+            "url": "",
+            "comp_count": int(comc_cr.get("peer_count") or 0),
+            "match_kind": "2D Matrix",
+            "fetched_at": fetched_at,
+            "note": _clean_str(comc_cr.get("method") or "comc_cross_ratio"),
+            "enabled": True,
+        })
+
+    # 6. Player Thesaurus
+    fb_anc = (audit.get("fallback_anchor") or audit.get("thesaurus_trace") or {})
+    if isinstance(fb_anc, Mapping) and "thesaurus" in _clean_str(fb_anc.get("fallback_tier")).lower():
+        th_val = _to_float_or_none(fb_anc.get("anchor_usd"))
+        if th_val is not None:
+            rows.append({
+                "id": "v2_player_thesaurus",
+                "name": "Player Thesaurus",
+                "source_type": "value",
+                "is_v2_source": True,
+                "has_direct_quote": True,
+                "raw_value": th_val,
+                "psa_value": None,
+                "bgs_value": None,
+                "direct_url": "",
+                "effective_url": "",
+                "url": "",
+                "comp_count": len(fb_anc.get("synthesized_comps") or []),
+                "match_kind": _clean_str(fb_anc.get("fallback_tier")),
+                "fetched_at": fetched_at,
+                "note": "Position-locked peer anchor",
+                "enabled": True,
+            })
+
+    # 7. Gemini 4 AI Deep-Comp
+    ai_d = audit.get("ai_deep_comp") if isinstance(audit.get("ai_deep_comp"), Mapping) else (
+        audit.get("ai_escalation") if isinstance(audit.get("ai_escalation"), Mapping) else None
+    )
+    if ai_d:
+        ai_val = _to_float_or_none(ai_d.get("Market_Value") or ai_d.get("market_value") or ai_d.get("raw_market_usd"))
+        if ai_val is not None:
+            rows.append({
+                "id": "v2_gemini_ai",
+                "name": "Gemini 4 AI Deep-Comp",
+                "source_type": "value",
+                "is_v2_source": True,
+                "has_direct_quote": True,
+                "raw_value": ai_val,
+                "psa_value": _to_float_or_none(ai_d.get("Projected_PSA10")),
+                "bgs_value": None,
+                "direct_url": "",
+                "effective_url": "",
+                "url": "",
+                "comp_count": len(ai_d.get("lateral_comps") or []),
+                "match_kind": _clean_str(ai_d.get("model_id") or "gemini-4"),
+                "fetched_at": fetched_at,
+                "note": _clean_str(ai_d.get("rationale"))[:90],
+                "enabled": True,
+            })
+
+    # 8. IVal v2
+    ival_val = _to_float_or_none(audit.get("ival_usd") or v2.get("ival_usd"))
+    if ival_val is not None and ival_val > 0:
+        ival_sub = v2.get("internal_valuation") if isinstance(v2.get("internal_valuation"), Mapping) else {}
+        rows.append({
+            "id": "v2_ival",
+            "name": "IVal v2 (5-Factor)",
+            "source_type": "value",
+            "is_v2_source": True,
+            "has_direct_quote": True,
+            "raw_value": ival_val,
+            "psa_value": None,
+            "bgs_value": None,
+            "direct_url": "",
+            "effective_url": "",
+            "url": "",
+            "comp_count": 0,
+            "match_kind": "Intrinsic Model",
+            "fetched_at": fetched_at,
+            "note": _clean_str(ival_sub.get("brand_tier") or "5-factor calibrated"),
+            "enabled": True,
+        })
+
+    return rows
+
+
+def record_v2_valuation_history_snapshot(
+    sku: str,
+    card: Optional[Mapping[str, Any]],
+    payload: Mapping[str, Any],
+    *,
+    source_override: str = "",
+    note: str = "",
+    force: bool = False,
+    history_path: Optional[Path | str] = None,
+) -> Optional[dict[str, Any]]:
+    """Records a deduplicated UTC valuation snapshot in `valuation_history.json` for v2 refreshes/recalcs."""
+    sku_clean = _clean_str(sku)
+    if not sku_clean or not isinstance(payload, Mapping):
+        return None
+    v2 = payload.get("v2_valuation") if isinstance(payload.get("v2_valuation"), Mapping) else {}
+    rec_tiers = v2.get("recommended_list_prices") if isinstance(v2.get("recommended_list_prices"), Mapping) else {}
+    raw_val = _to_float_or_none(
+        payload.get("Raw_Price") or payload.get("Market_Value") or payload.get("market_value") or v2.get("fmv_usd")
+    )
+    active_val = _to_float_or_none(
+        payload.get("Rec_Sale_Price")
+        or payload.get("Suggested_List_Price")
+        or payload.get("suggested_list_price")
+        or payload.get("tier_b_usd")
+        or rec_tiers.get("market_clearing_bin_obo_usd")
+        or raw_val
+    )
+    psa_val = _to_float_or_none(
+        payload.get("PSA_10_Price") or payload.get("Est_Graded_PSA") or payload.get("Projected_PSA10")
+    )
+    bgs_val = _to_float_or_none(
+        payload.get("BGS_9_5_Price") or payload.get("Est_Graded_BGS")
+    )
+    source_s = (
+        _clean_str(source_override)
+        or _clean_str(payload.get("Valuation_Source") or payload.get("Comp_Source"))
+        or "Valuation Engine v2"
+    )
+    card_key = build_values_card_key(card) if isinstance(card, Mapping) else ""
+    try:
+        return record_valuation_snapshot(
+            sku_clean,
+            {
+                "timestamp": _now_iso(),
+                "raw_value": raw_val,
+                "psa_value": psa_val,
+                "bgs_value": bgs_val,
+                "active_value": active_val if active_val is not None else raw_val,
+                "value_kind": "value",
+                "source": source_s,
+                "grade_label": _clean_str((card or {}).get("Est_Grade") if isinstance(card, Mapping) else ""),
+                "note": _clean_str(note) or _clean_str(payload.get("fallback_tier") or "v2"),
+                "card_key": card_key,
+            },
+            force=force,
+            path=history_path,
+        )
+    except Exception:
+        return None

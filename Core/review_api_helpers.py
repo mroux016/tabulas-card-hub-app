@@ -536,6 +536,88 @@ def is_unconfirmed_holdout_card_row(
     return _parse_bool_flag(row.get("Needs_Review"))
 
 
+def has_valid_card_identity(row: Mapping[str, Any]) -> bool:
+    """Returns True when `Set`, `Card_Number`, and `Player` are all valid non-unknown values."""
+    if not isinstance(row, Mapping):
+        return False
+    norm_set = str(normalize_set_name(row.get("Set")) or "").strip()
+    if not norm_set or norm_set.lower() in ("unknown", "unknown set"):
+        return False
+    cnum = str(row.get("Card_Number") or row.get("Card Number") or "").strip().lstrip("#")
+    if not cnum or cnum.lower() in ("unknown", "n/a", "none"):
+        return False
+    plr = str(row.get("Player") or "").strip()
+    if not plr or plr.lower() in ("unknown", "unknown card", "unknown player"):
+        return False
+    return True
+
+
+def get_card_commit_blockers(
+    row: Mapping[str, Any],
+    m_entry: Optional[Mapping[str, Any]] = None,
+    *,
+    require_card_number: bool = False,
+) -> list[str]:
+    """Returns ordered commit blocker labels for a manifest row (`[]` means Ready to Commit)."""
+    blockers: list[str] = []
+    if not isinstance(row, Mapping):
+        return ["Invalid_Row"]
+    if _parse_bool_flag(row.get("Unknown_Card")) or (
+        isinstance(m_entry, Mapping) and _parse_bool_flag(m_entry.get("unknown_card"))
+    ):
+        blockers.append("Unknown_Card")
+    norm_set = str(normalize_set_name(row.get("Set")) or "").strip()
+    if not norm_set or norm_set.lower() in ("unknown", "unknown set"):
+        blockers.append("Missing_Set")
+    if require_card_number:
+        cnum = str(row.get("Card_Number") or row.get("Card Number") or "").strip().lstrip("#")
+        if not cnum or cnum.lower() in ("unknown", "n/a", "none"):
+            blockers.append("Missing_Card_Number")
+    plr = str(row.get("Player") or "").strip()
+    if not plr or plr.lower() in ("unknown", "unknown card", "unknown player"):
+        blockers.append("Missing_Player")
+    if _parse_bool_flag(row.get("Needs_Review")):
+        blockers.append("Needs_Review")
+    return blockers
+
+
+def maybe_autoclear_unknown_and_parked_flags(
+    row: dict[str, Any],
+    m_entry: Optional[dict[str, Any]] = None,
+    fieldnames: Optional[list[str]] = None,
+    *,
+    explicit_unknown: Optional[bool] = None,
+) -> bool:
+    """
+    Auto-clears `Unknown_Card`, `unknown_card`, `Parked_At`, and `Parked_Note`
+    (preserving `Original_Batch`) whenever a card has a valid non-unknown
+    `Set + Card_Number + Player` and is confirmed (`Needs_Review == False` or `Manual_Override == True`).
+    """
+    if explicit_unknown is True or not isinstance(row, dict):
+        return False
+    if not has_valid_card_identity(row):
+        return False
+    confirmed_or_manual = (
+        not _parse_bool_flag(row.get("Needs_Review"))
+        or _parse_bool_flag(row.get("Manual_Override"))
+        or (isinstance(m_entry, dict) and bool(m_entry.get("manual_override")))
+    )
+    if not confirmed_or_manual:
+        return False
+
+    if fieldnames is not None and "Unknown_Card" not in fieldnames:
+        fieldnames.append("Unknown_Card")
+    row["Unknown_Card"] = "False"
+    for p_col in ("Parked_At", "Parked_Note"):
+        if p_col in row or (fieldnames is not None and p_col in fieldnames):
+            row[p_col] = ""
+    if isinstance(m_entry, dict):
+        m_entry["unknown_card"] = False
+        m_entry["parked_at"] = ""
+        m_entry["parked_note"] = ""
+    return True
+
+
 def hydrate_card_dict(row: dict[str, Any], b_name: str, m_entry: Optional[dict[str, Any]]) -> dict[str, Any]:
     """Attach `_BatchName` and hydrated `batch_items_metadata.json` keys onto a manifest card dict."""
     out = {**row, "_BatchName": b_name}
@@ -705,6 +787,7 @@ def fast_confirm_batch_cards(
             if not m_e.get("deferred_back_file"):
                 m_e["deferred_back_file"] = str(row.get("Back_File") or "").strip()
             m_e["pending_rename"] = True
+            maybe_autoclear_unknown_and_parked_flags(row, m_e, fieldnames)
 
         write_manifest_csv_rows(man_p, fieldnames, rows)
         try:
@@ -1072,13 +1155,8 @@ def _fast_deferred_batch_update_inner(
         m_entry["deferred_front_file"] = str(row.get("Front_File") or "").strip()
         m_entry["deferred_back_file"] = str(row.get("Back_File") or "").strip()
         m_entry["pending_rename"] = True
-        if has_identity_update and "Unknown_Card" not in normalized_u:
-            if str(row.get("Set") or "").strip() not in ("", "Unknown Set"):
-                if "Unknown_Card" in fieldnames or _parse_bool_flag(row.get("Unknown_Card")):
-                    if "Unknown_Card" not in fieldnames:
-                        fieldnames.append("Unknown_Card")
-                    row["Unknown_Card"] = "False"
-                m_entry["unknown_card"] = False
+        explicit_unk_val = _parse_optional_bool_flag(u_raw.get("Unknown_Card")) if "Unknown_Card" in normalized_u else None
+        maybe_autoclear_unknown_and_parked_flags(row, m_entry, fieldnames, explicit_unknown=explicit_unk_val)
 
         new_set_after = normalize_set_name(row.get("Set", ""))
         new_sub_after = str(row.get("Subset_Parallel", row.get("Subset", "Base")) or "Base").strip() or "Base"
@@ -1169,6 +1247,7 @@ def _fast_deferred_batch_update_inner(
                     mr["Manual_Override"] = str(row.get("Manual_Override") or "True")
                     mm["manual_override"] = bool(m_entry.get("manual_override", True))
                 mm["explicit_print_run_cleared"] = bool(m_entry.get("explicit_print_run_cleared", False))
+                maybe_autoclear_unknown_and_parked_flags(mr, mm, fieldnames)
                 mm["unknown_card"] = _parse_bool_flag(mr.get("Unknown_Card"))
 
                 if str(mr.get("Needs_Review") or "").strip().lower() == "false":
@@ -6232,6 +6311,107 @@ def park_batch_cards(
     }
 
 
+def unpark_batch_cards(
+    batches_dir: Path,
+    b_name: str = PARKED_UNKNOWNS_BATCH_NAME,
+    skus: Optional[Sequence[str]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Explicitly unparks/marks ready selected SKUs in `_Parked_Unknowns` (or `b_name`):
+      - Validates each card has a non-unknown `Set`, `Card_Number`, and `Player`.
+      - Clears `Unknown_Card = False`, `Needs_Review = False`, `Parked_At = ""`, `Parked_Note = ""`
+        (preserving `Original_Batch`), sets `Manual_Override = True`, and appends `+UserConfirmed`.
+      - Skips invalid cards and returns their exact blockers.
+    """
+    eff_bname = str(b_name or PARKED_UNKNOWNS_BATCH_NAME).strip() or PARKED_UNKNOWNS_BATCH_NAME
+    b_dir = Path(batches_dir) / eff_bname
+    man_p = b_dir / "Batch_Inventory_Manifest.csv"
+    if not man_p.is_file():
+        return 404, {"ok": False, "success": False, "error": f"Batch manifest not found: {eff_bname}"}
+
+    target_skus = {str(s or "").strip() for s in (skus or ()) if str(s or "").strip()}
+    unparked_skus: list[str] = []
+    skipped: list[dict[str, Any]] = []
+
+    with _batch_manifest_atomic_lock(b_dir):
+        fieldnames, rows = read_manifest_csv_rows(man_p)
+        items_meta = load_batch_items_metadata(b_dir)
+
+        for col_req in ("Unknown_Card", "Needs_Review", "Manual_Override", "OCR_Signals"):
+            if col_req not in fieldnames:
+                fieldnames.append(col_req)
+
+        for row in rows:
+            sku = str(row.get("SKU") or "").strip()
+            if not sku or (target_skus and sku not in target_skus):
+                continue
+            m_e = items_meta.setdefault(sku, {"sku": sku, "batch_name": eff_bname})
+            if not has_valid_card_identity(row):
+                reasons = get_card_commit_blockers(row, m_e, require_card_number=True)
+                skipped.append({"sku": sku, "reasons": reasons})
+                continue
+
+            row["Unknown_Card"] = "False"
+            row["Needs_Review"] = "False"
+            row["Manual_Override"] = "True"
+            for p_col in ("Parked_At", "Parked_Note"):
+                if p_col in row or p_col in fieldnames:
+                    row[p_col] = ""
+            sig_now = str(row.get("OCR_Signals") or "").strip()
+            if "UserConfirmed" not in sig_now:
+                row["OCR_Signals"] = f"{sig_now}+UserConfirmed".strip("+")
+
+            m_e["unknown_card"] = False
+            m_e["manual_override"] = True
+            m_e["parked_at"] = ""
+            m_e["parked_note"] = ""
+            unparked_skus.append(sku)
+
+        if unparked_skus:
+            write_manifest_csv_rows(man_p, fieldnames, rows)
+            try:
+                save_batch_items_metadata(b_dir, items_meta)
+            except Exception:
+                pass
+
+        unknown_cnt = 0
+        needs_rev_cnt = 0
+        holdout_cnt = 0
+        blockers_by_sku: dict[str, list[str]] = {}
+        req_cnum = (eff_bname == PARKED_UNKNOWNS_BATCH_NAME)
+        for r in rows:
+            sk_r = str(r.get("SKU") or "").strip()
+            m_r = items_meta.get(sk_r)
+            if is_unknown_or_unmatched_card_row(r, m_r):
+                unknown_cnt += 1
+            if _parse_bool_flag(r.get("Needs_Review")):
+                needs_rev_cnt += 1
+            bl = get_card_commit_blockers(r, m_r, require_card_number=req_cnum)
+            if bl:
+                holdout_cnt += 1
+                if sk_r:
+                    blockers_by_sku[sk_r] = bl
+
+        ready_cnt = max(0, len(rows) - holdout_cnt)
+        out_cards = [hydrate_card_dict(r, eff_bname, items_meta.get(str(r.get("SKU") or "").strip())) for r in rows]
+
+    return 200, {
+        "ok": True,
+        "success": True,
+        "batch_name": eff_bname,
+        "unparked_skus": unparked_skus,
+        "unparked_count": len(unparked_skus),
+        "skipped": skipped,
+        "skipped_count": len(skipped),
+        "readyCount": ready_cnt,
+        "holdoutCount": holdout_cnt,
+        "unknownCount": unknown_cnt,
+        "needsReviewCount": needs_rev_cnt,
+        "blockers_by_sku": blockers_by_sku,
+        "cards": out_cards,
+    }
+
+
 def cardsight_identify_batch_skus(
     batches_dir: Path,
     b_name: str,
@@ -9729,6 +9909,7 @@ def fast_deep_dive_save(
         row_d["Manual_Override"] = "True"
         if target_type == "batch":
             m_entry["manual_override"] = True
+            maybe_autoclear_unknown_and_parked_flags(row_d, m_entry, fieldnames)
             if identity_edited and b_dir is not None:
                 _sync_member_filenames_preserving_own_assets(
                     b_dir,
@@ -11290,6 +11471,8 @@ def bulk_update_batch_cards(
             if has_set or has_sub or has_pr or has_attr:
                 row["Manual_Override"] = "True"
                 m_e["manual_override"] = True
+
+            maybe_autoclear_unknown_and_parked_flags(row, m_e, fieldnames)
 
             pr_cur = str(row.get("Print_Run") or "").strip()
             cn_cur = str(row.get("Card_Number") or row.get("Card Number") or "").strip().lstrip("#")

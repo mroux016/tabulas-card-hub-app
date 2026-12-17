@@ -184,6 +184,84 @@ _HANDOFF_ENV_STRIP_KEYS = frozenset({
 })
 
 
+def _signal_background_shutdown() -> None:
+    """Signals all background daemon loops and schedulers to stop promptly."""
+    g = globals()
+    for ev_name in ("_SHUTDOWN_EVENT", "_LANES_REFRESH_STOP", "_LANES_REFRESH_WAKE"):
+        ev = g.get(ev_name)
+        if ev is not None and hasattr(ev, "set"):
+            try:
+                ev.set()
+            except Exception:
+                pass
+    try:
+        from Core.maintenance_scheduler import stop_maintenance_scheduler_daemon
+
+        stop_maintenance_scheduler_daemon()
+    except Exception:
+        pass
+
+
+def _close_http_server_bounded(srv, timeout_s: float = 1.2) -> None:
+    """Stops `srv.shutdown()` with a strict timeout and always closes the listening socket."""
+    if srv is None:
+        return
+
+    def _do_srv_shutdown() -> None:
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+
+    t_sd = threading.Thread(target=_do_srv_shutdown, daemon=True, name="tabulas-http-shutdown")
+    t_sd.start()
+    if threading.current_thread().name != "tabulas-http-shutdown":
+        t_sd.join(timeout=max(0.1, float(timeout_s)))
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+
+
+def _destroy_webview_window_bounded(win, timeout_s: float = 0.8) -> None:
+    """Destroys a `pywebview` window on a daemon thread with a bounded join."""
+    if win is None:
+        return
+
+    def _do_win_destroy() -> None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    t_win = threading.Thread(target=_do_win_destroy, daemon=True, name="tabulas-win-destroy")
+    t_win.start()
+    t_win.join(timeout=max(0.1, float(timeout_s)))
+
+
+def _terminate_owned_child_workers_fast(timeout_s: float = 0.6) -> list[int]:
+    """Terminates only Hub-owned worker child processes quickly before hard exit."""
+    killed: list[int] = []
+    try:
+        from Core.memory_manager import (
+            _discover_hub_workers,
+            _resolve_runtime_paths,
+            _terminate_pid_tree_safely,
+        )
+
+        rt = _resolve_runtime_paths()
+        workers = _discover_hub_workers(os.getpid(), rt)
+        for w in workers:
+            w_pid = int(w.get("pid") or 0)
+            if w_pid > 0:
+                tree = _terminate_pid_tree_safely(w_pid, timeout_sec=max(0.1, float(timeout_s)))
+                if tree:
+                    killed.extend(tree)
+    except Exception:
+        pass
+    return killed
+
+
 def build_environment_handoff_env(
     norm_target: str,
     target_dir: Path | str,
@@ -324,26 +402,20 @@ def request_environment_handoff(
     do_exit = exit_fn or (lambda: os._exit(0))
 
     def _handoff_worker():
+        global _ACTIVE_HTTP_SERVER, _ACTIVE_WEBVIEW_WINDOW
         try:
             if delay_seconds > 0:
                 time.sleep(delay_seconds)
+            _signal_background_shutdown()
             srv = _ACTIVE_HTTP_SERVER
-            if srv is not None:
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-                try:
-                    srv.server_close()
-                except Exception:
-                    pass
+            _ACTIVE_HTTP_SERVER = None
+            _close_http_server_bounded(srv, timeout_s=1.0)
             do_spawn()
             win = _ACTIVE_WEBVIEW_WINDOW
-            if win is not None:
-                try:
-                    win.destroy()
-                except Exception:
-                    pass
+            _ACTIVE_WEBVIEW_WINDOW = None
+            _destroy_webview_window_bounded(win, timeout_s=0.8)
+            if exit_fn is None:
+                _terminate_owned_child_workers_fast(timeout_s=0.6)
         finally:
             do_exit()
 
@@ -450,26 +522,20 @@ def request_clean_server_restart(
     do_exit = exit_fn or (lambda: os._exit(0))
 
     def _restart_worker():
+        global _ACTIVE_HTTP_SERVER, _ACTIVE_WEBVIEW_WINDOW
         try:
             if delay_seconds > 0:
                 time.sleep(delay_seconds)
+            _signal_background_shutdown()
             srv = _ACTIVE_HTTP_SERVER
-            if srv is not None:
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-                try:
-                    srv.server_close()
-                except Exception:
-                    pass
+            _ACTIVE_HTTP_SERVER = None
+            _close_http_server_bounded(srv, timeout_s=1.0)
             do_spawn()
             win = _ACTIVE_WEBVIEW_WINDOW
-            if win is not None:
-                try:
-                    win.destroy()
-                except Exception:
-                    pass
+            _ACTIVE_WEBVIEW_WINDOW = None
+            _destroy_webview_window_bounded(win, timeout_s=0.8)
+            if exit_fn is None:
+                _terminate_owned_child_workers_fast(timeout_s=0.6)
         finally:
             do_exit()
 
@@ -493,6 +559,11 @@ if "--dev-sandbox" in sys.argv[1:]:
     os.environ["TABULAS_APP_DIR"] = str(_SCRIPT_DIR)
 elif "--sandbox" in sys.argv[1:]:
     os.environ["APP_MODE"] = "sandbox"
+elif __name__ == "__main__" and _SCRIPT_DIR.name.lower() == "app_sandbox" and not str(os.environ.get("APP_MODE") or "").strip():
+    os.environ["APP_MODE"] = "sandbox"
+    os.environ["TABULAS_CODE_ENV"] = "dev"
+    os.environ["TABULAS_DEV_SANDBOX"] = "1"
+    os.environ["TABULAS_APP_DIR"] = str(_SCRIPT_DIR)
 
 for _sp in (HUB_DIR, _SCRIPT_DIR):
     if _sp.exists() and str(_sp) not in sys.path:
@@ -1745,44 +1816,13 @@ def _build_undo_memory_server_context() -> dict:
 
     def _stop_http_server() -> None:
         global _ACTIVE_HTTP_SERVER, _ACTIVE_WEBVIEW_WINDOW
-        _SHUTDOWN_EVENT.set()
-        _LANES_REFRESH_STOP.set()
-        _LANES_REFRESH_WAKE.set()
-        try:
-            from Core.maintenance_scheduler import stop_maintenance_scheduler_daemon
-
-            stop_maintenance_scheduler_daemon()
-        except Exception:
-            pass
+        _signal_background_shutdown()
         win = _ACTIVE_WEBVIEW_WINDOW
         _ACTIVE_WEBVIEW_WINDOW = None
-        if win is not None:
-            def _do_win_destroy():
-                try:
-                    win.destroy()
-                except Exception:
-                    pass
-
-            t_win = threading.Thread(target=_do_win_destroy, daemon=True, name="tabulas-win-destroy")
-            t_win.start()
-            t_win.join(timeout=1.0)
+        _destroy_webview_window_bounded(win, timeout_s=0.8)
         srv = _ACTIVE_HTTP_SERVER
         _ACTIVE_HTTP_SERVER = None
-        if srv is not None:
-            def _do_srv_stop():
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-                try:
-                    srv.server_close()
-                except Exception:
-                    pass
-
-            t_stop = threading.Thread(target=_do_srv_stop, daemon=True, name="tabulas-http-stop")
-            t_stop.start()
-            if threading.current_thread().name != "tabulas-http-stop":
-                t_stop.join(timeout=1.5)
+        _close_http_server_bounded(srv, timeout_s=1.2)
 
     return {
         "get_hub_cache_stats": _get_hub_cache_stats,
@@ -2323,15 +2363,105 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
 
     # Fast read-only v2 SQLite audit attachment (never runs synchronous scraping or AI)
     v2_audit_summary = None
+    v2_audit_full = None
     if top_sku:
         try:
-            from Core.valuation_store import get_v2_audit_summaries_by_skus
+            from Core.valuation_engine import _annotate_listings_with_exclusions, build_stack_cache_key, get_card_valuation_audit
+            from Core.valuation_store import (
+                build_v2_valuation_source_rows,
+                get_excluded_listing_fingerprints,
+                get_v2_audit_summaries_by_skus,
+            )
 
             v2_map = get_v2_audit_summaries_by_skus([top_sku], db_path=_DEFAULT_VALUATION_DB_PATH)
             v2_audit_summary = v2_map.get(top_sku)
+            v2_raw = get_card_valuation_audit(top_sku, db_path=_DEFAULT_VALUATION_DB_PATH)
+            if isinstance(v2_raw, dict) and v2_raw.get("found", True) and not v2_raw.get("error"):
+                v2_audit_full = dict(v2_raw)
         except Exception:
             v2_audit_summary = None
+            v2_audit_full = None
     detail["v2_audit"] = v2_audit_summary
+
+    if v2_audit_full is not None:
+        try:
+            from Core.valuation_engine import _annotate_listings_with_exclusions, build_stack_cache_key
+            from Core.valuation_store import build_v2_valuation_source_rows, get_excluded_listing_fingerprints
+
+            eff_sk = str(v2_audit_full.get("stack_key") or "").strip() or (
+                build_stack_cache_key(rep_rec) if isinstance(rep_rec, dict) else ""
+            )
+            excl_act_fps = get_excluded_listing_fingerprints(eff_sk, bucket="active", db_path=_DEFAULT_VALUATION_DB_PATH) if eff_sk else set()
+            excl_sold_fps = get_excluded_listing_fingerprints(eff_sk, bucket="sold", db_path=_DEFAULT_VALUATION_DB_PATH) if eff_sk else set()
+            ann_act, _, excl_act_cnt = _annotate_listings_with_exclusions(
+                v2_audit_full.get("active_listings") or (), excl_act_fps, default_source="ebay_browse"
+            )
+            ann_sold, _, excl_sold_cnt = _annotate_listings_with_exclusions(
+                v2_audit_full.get("accepted_comps") or (), excl_sold_fps
+            )
+            v2_audit_full["active_listings"] = ann_act
+            v2_audit_full["accepted_comps"] = ann_sold
+            v2_math_sub = v2_audit_full.get("v2_valuation") if isinstance(v2_audit_full.get("v2_valuation"), dict) else {}
+            detail["stack_key"] = eff_sk
+            detail["active_listings"] = ann_act
+            detail["accepted_comps"] = ann_sold
+            detail["user_excluded_active_count"] = excl_act_cnt
+            detail["user_excluded_sold_count"] = excl_sold_cnt
+            detail["v2_valuation"] = v2_math_sub
+            detail["completed_sales_range"] = v2_audit_full.get("completed_sales_range") or v2_math_sub.get("completed_sales_range") or {}
+            detail["current_listings_range"] = v2_audit_full.get("current_listings_range") or v2_math_sub.get("current_listings_range") or {}
+            detail["recommended_list_prices"] = v2_audit_full.get("recommended_list_prices") or v2_math_sub.get("recommended_list_prices") or {}
+            detail["str_pct"] = v2_audit_full.get("str_pct") if v2_audit_full.get("str_pct") is not None else v2_math_sub.get("str_pct")
+            detail["liquidity_tier"] = v2_audit_full.get("liquidity_tier") or v2_math_sub.get("liquidity_tier") or ""
+            detail["ival_usd"] = v2_audit_full.get("ival_usd") if v2_audit_full.get("ival_usd") is not None else v2_math_sub.get("ival_usd")
+            detail["comc_floor"] = v2_audit_full.get("comc_floor")
+            detail["comc_ask_ladder"] = v2_audit_full.get("comc_ask_ladder") or []
+            if ann_sold:
+                merged_comps: list[dict] = []
+                seen_fps: set[str] = set()
+                for sc in ann_sold:
+                    fp = str(sc.get("listing_fingerprint") or "")
+                    if fp:
+                        seen_fps.add(fp)
+                    merged_comps.append({
+                        "title": sc.get("title") or "",
+                        "price": sc.get("item_price") if sc.get("item_price") is not None else sc.get("price"),
+                        "item_price": sc.get("item_price"),
+                        "shipping_price": sc.get("shipping_price", 0.0),
+                        "total_price": sc.get("total_price"),
+                        "date": sc.get("sale_date") or sc.get("date") or "",
+                        "sale_date": sc.get("sale_date") or sc.get("date") or "",
+                        "grade_bucket": sc.get("grade_bucket") or "Raw",
+                        "url": sc.get("url") or "",
+                        "source": sc.get("source") or sc.get("venue") or "130point / eBay Sold",
+                        "listing_fingerprint": fp,
+                        "user_excluded": bool(sc.get("user_excluded")),
+                    })
+                for lc in detail.get("comps_used") or []:
+                    if isinstance(lc, dict) and str(lc.get("listing_fingerprint") or "") not in seen_fps:
+                        merged_comps.append(lc)
+                detail["comps_used"] = merged_comps
+
+            v2_src_rows = build_v2_valuation_source_rows(rep_rec or summary_d, v2_audit_full)
+            detail["v2_source_rows"] = v2_src_rows
+            if v2_src_rows:
+                existing_ids = {str(s.get("id") or "").strip().lower() for s in enriched_links if isinstance(s, dict)}
+                merged_links = list(v2_src_rows) + [
+                    s for s in enriched_links
+                    if isinstance(s, dict) and str(s.get("id") or "").strip().lower() not in existing_ids
+                ]
+                detail["source_links"] = merged_links
+                detail["comp_sources"] = merged_links
+        except Exception:
+            detail.setdefault("active_listings", [])
+            detail.setdefault("accepted_comps", [])
+            detail.setdefault("v2_source_rows", [])
+    else:
+        detail["active_listings"] = []
+        detail["accepted_comps"] = []
+        detail["user_excluded_active_count"] = 0
+        detail["user_excluded_sold_count"] = 0
+        detail["v2_source_rows"] = []
     return detail
 
 
@@ -3398,6 +3528,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
         PARKED_UNKNOWNS_BATCH_NAME,
         enrich_batch_cards_for_guided_review,
         extract_batch_sort_metadata,
+        get_card_commit_blockers,
         is_unknown_or_unmatched_card_row,
     )
 
@@ -3491,14 +3622,19 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
             needs_rev = sum(1 for r in rows if str(r.get("Needs_Review", "")).lower() == "true")
             unknown_cnt = 0
             holdout_cnt = 0
+            blockers_by_sku: dict[str, list[str]] = {}
+            req_cnum = (d.name == PARKED_UNKNOWNS_BATCH_NAME)
             for r in rows:
                 sk_c = str(r.get("SKU") or "").strip()
                 m_c = items_meta.get(sk_c)
                 is_unk = is_unknown_or_unmatched_card_row(r, m_c)
                 if is_unk:
                     unknown_cnt += 1
-                if is_unk or str(r.get("Needs_Review", "")).lower() == "true":
+                bl = get_card_commit_blockers(r, m_c, require_card_number=req_cnum)
+                if bl:
                     holdout_cnt += 1
+                    if sk_c:
+                        blockers_by_sku[sk_c] = bl
             ready_cnt = max(0, len(rows) - holdout_cnt)
             below_185 = 0
             for r in rows:
@@ -3509,7 +3645,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                     below_185 += 1
             valid_entries.append((
                 d, rows, needs_rev, unknown_cnt, holdout_cnt, ready_cnt, below_185, q_order, created_at,
-                ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
+                ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta, blockers_by_sku,
             ))
         except Exception:
             continue
@@ -3531,7 +3667,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
     out = []
     for (
         d, rows, needs_rev, unknown_cnt, holdout_cnt, ready_cnt, below_190, q_order, created_at,
-        ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta,
+        ingest_report, holder_badges, holder_counts, orphans_list, orphan_count, items_meta, blockers_by_sku,
     ) in valid_entries:
         should_load = include_all or (d.name == active_target)
         tagged_rows = []
@@ -3587,6 +3723,7 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
             "unknownCount": unknown_cnt,
             "holdoutCount": holdout_cnt,
             "readyCount": ready_cnt,
+            "blockersBySku": blockers_by_sku,
             "below190Count": below_190,
             "created_at": created_at,
             "queue_order": q_order,
@@ -7989,18 +8126,44 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 or "HIGH"
             )
 
+            from Core.valuation_engine import _annotate_listings_with_exclusions, build_stack_cache_key
+            from Core.valuation_store import (
+                build_v2_valuation_source_rows,
+                build_values_card_key,
+                get_excluded_listing_fingerprints,
+                get_valuation_history,
+            )
+
+            eff_stack_key = str(audit_d.get("stack_key") or "").strip() or build_stack_cache_key(eff_card)
+            excl_act_fps = get_excluded_listing_fingerprints(eff_stack_key, bucket="active", db_path=_DEFAULT_VALUATION_DB_PATH)
+            excl_sold_fps = get_excluded_listing_fingerprints(eff_stack_key, bucket="sold", db_path=_DEFAULT_VALUATION_DB_PATH)
+            accepted, _, excl_sold_cnt = _annotate_listings_with_exclusions(accepted, excl_sold_fps)
+            raw_act_list = audit_d.get("active_listings") if isinstance(audit_d.get("active_listings"), list) else []
+            active_listings_ann, _, excl_act_cnt = _annotate_listings_with_exclusions(
+                raw_act_list, excl_act_fps, default_source="ebay_browse"
+            )
+            audit_for_src = {**audit_d, "accepted_comps": accepted, "active_listings": active_listings_ann, "v2_valuation": v2_math}
+            v2_source_rows = build_v2_valuation_source_rows(eff_card, audit_for_src)
+            val_history = get_valuation_history(sku_param, card_key=build_values_card_key(eff_card))
+
             self._send_json(
                 {
                     "ok": True,
                     "success": True,
                     "schema_version": 2,
                     "sku": sku_param,
+                    "stack_key": eff_stack_key,
                     "source_kind": source_kind,
                     "batch_name": resolved_batch or batch_q,
                     "card": eff_card,
                     **audit_d,
                     "accepted_comps": accepted,
                     "vetoed_comps": vetoed,
+                    "active_listings": active_listings_ann,
+                    "user_excluded_active_count": excl_act_cnt,
+                    "user_excluded_sold_count": excl_sold_cnt,
+                    "v2_source_rows": v2_source_rows,
+                    "valuation_history": val_history,
                     "is_rip_card": bool(audit_d.get("is_rip_card") or audit_d.get("Is_Rip_Card") or is_rip_c),
                     "rip_status": rip_status,
                     "market_value": round(mkt_val, 2),
@@ -9734,7 +9897,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         )
 
             if (swapped_skus or manual_override_skus or explicit_pr_clear_skus or meta_path.is_file()) and not res_df.empty:
-                for _, r_m in res_df.iterrows():
+                from Core.review_api_helpers import maybe_autoclear_unknown_and_parked_flags
+
+                dirty_autoclear = False
+                for i_m, r_m in res_df.iterrows():
                     r_sku = str(r_m.get("SKU") or "").strip()
                     if not r_sku or (target_skus_set and r_sku not in target_skus_set):
                         continue
@@ -9743,6 +9909,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     m_e["batch_name"] = b_name
                     m_e["deferred_front_file"] = str(r_m.get("Front_File") or "").strip()
                     m_e["deferred_back_file"] = str(r_m.get("Back_File") or "").strip()
+                    row_d_ac = r_m.to_dict()
+                    if maybe_autoclear_unknown_and_parked_flags(row_d_ac, m_e):
+                        for ac_col in ("Unknown_Card", "Parked_At", "Parked_Note"):
+                            if ac_col in row_d_ac:
+                                if ac_col not in res_df.columns:
+                                    res_df[ac_col] = ""
+                                if str(res_df.at[i_m, ac_col] or "") != str(row_d_ac[ac_col] or ""):
+                                    res_df.at[i_m, ac_col] = str(row_d_ac[ac_col] or "")
+                                    dirty_autoclear = True
+                if dirty_autoclear:
+                    with interprocess_file_lock(man_p.with_suffix(".csv.lock")):
+                        atomic_write_bytes(
+                            man_p,
+                            lambda tmp_p: res_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                        )
                 try:
                     atomic_write_bytes(
                         meta_path,
@@ -11321,6 +11502,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     self._send_json(res_park, status=st_park, no_cache=True)
             except Exception as e:
                 self._send_json({"ok": False, "success": False, "error": f"Park cards failed: {e}"}, status=500)
+            return
+
+        if route == "/api/batches/unpark" and isinstance(payload, dict):
+            from Core.review_api_helpers import PARKED_UNKNOWNS_BATCH_NAME, unpark_batch_cards
+
+            try:
+                bn_u = str(payload.get("batch_name") or payload.get("batchName") or PARKED_UNKNOWNS_BATCH_NAME).strip() or PARKED_UNKNOWNS_BATCH_NAME
+                raw_skus = payload.get("skus")
+                if not isinstance(raw_skus, list):
+                    single_sku = str(payload.get("sku") or "").strip()
+                    raw_skus = [single_sku] if single_sku else []
+                skus_u = [str(s).strip() for s in raw_skus if str(s or "").strip()]
+
+                st_unp, res_unp = unpark_batch_cards(BATCHES_DIR, bn_u, skus_u)
+                if st_unp == 200 and res_unp.get("success"):
+                    _bump_revision("batches")
+                    _log_ui_action_to_file(
+                        "Batch",
+                        f"Unparked {res_unp.get('unparked_count', 0)} card(s) in {bn_u}",
+                        f"SKUs: {', '.join(res_unp.get('unparked_skus') or [])[:200]}",
+                    )
+                    out_unp = {
+                        **res_unp,
+                        "batches": _discover_uncommitted_batches(include_cards_for=bn_u),
+                    }
+                    self._send_json(out_unp, status=200, no_cache=True)
+                else:
+                    self._send_json(res_unp, status=st_unp, no_cache=True)
+            except Exception as e:
+                self._send_json({"ok": False, "success": False, "error": f"Unpark cards failed: {e}"}, status=500)
             return
 
         if route == "/api/batches/delete-cards" and isinstance(payload, dict):
@@ -14413,6 +14624,103 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/api/valuation/listing-exclusion" and isinstance(payload, dict):
+            from Core.valuation_engine import (
+                build_stack_cache_key,
+                get_card_valuation_audit,
+                recalculate_card_valuation_from_audit,
+            )
+            from Core.valuation_store import (
+                build_v2_valuation_source_rows,
+                build_values_card_key,
+                get_valuation_history,
+                set_listing_exclusion,
+            )
+            import cli as _cli_mod
+
+            sku_s = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            if not sku_s:
+                self._send_json({"ok": False, "success": False, "error": "SKU is required."}, status=400, no_cache=True)
+                return
+            bucket_s = str(payload.get("bucket") or "active").strip().lower()
+            if bucket_s not in ("active", "sold"):
+                self._send_json({"ok": False, "success": False, "error": f"Invalid bucket {bucket_s!r}; expected 'active' or 'sold'."}, status=400, no_cache=True)
+                return
+
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            listing_in = payload.get("listing") if isinstance(payload.get("listing"), dict) else {}
+            if not listing_in:
+                listing_in = {
+                    "listing_fingerprint": payload.get("listing_fingerprint") or "",
+                    "url": payload.get("url") or "",
+                    "title": payload.get("title") or "",
+                    "source": payload.get("source") or "",
+                    "total_price": payload.get("total_price") if payload.get("total_price") is not None else payload.get("price_usd"),
+                    "item_price": payload.get("item_price") if payload.get("item_price") is not None else payload.get("price_usd"),
+                }
+            excluded_flag = bool(payload.get("excluded", True))
+            reason_s = str(payload.get("reason") or ("user_excluded" if excluded_flag else "user_included")).strip()
+
+            card_row, source_kind, resolved_batch = _resolve_card_by_sku_across_hub(sku_s, batch_name=b_name)
+            eff_batch = resolved_batch or b_name
+            stack_key_s = str(payload.get("stack_key") or "").strip()
+            if not stack_key_s:
+                existing_aud = get_card_valuation_audit(sku_s, card_fallback=card_row, db_path=_DEFAULT_VALUATION_DB_PATH) or {}
+                stack_key_s = str(existing_aud.get("stack_key") or "").strip()
+                if not stack_key_s and card_row:
+                    stack_key_s = build_stack_cache_key(card_row)
+            if not stack_key_s:
+                self._send_json({"ok": False, "success": False, "error": f"Could not resolve stack_key for SKU {sku_s}"}, status=404, no_cache=True)
+                return
+
+            excl_rec = set_listing_exclusion(
+                stack_key_s,
+                listing_in,
+                bucket=bucket_s,
+                excluded=excluded_flag,
+                reason=reason_s,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+            )
+            recalc = recalculate_card_valuation_from_audit(
+                sku_s,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+                inventory_file=INVENTORY_FILE if INVENTORY_FILE.exists() else None,
+                meta_sidecar_path=_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                batch_name=eff_batch if source_kind == "batch" else "",
+                batches_dir=BATCHES_DIR,
+            )
+            if not recalc.get("ok"):
+                self._send_json(recalc, status=404, no_cache=True)
+                return
+
+            with _MEM_CACHE_LOCK:
+                _INV_MEM_CACHE["mtime"] = -1.0
+            _bump_revision("inventory")
+            if eff_batch:
+                _bump_revision("batches")
+
+            aud_out = dict(recalc.get("audit") or {})
+            eff_c = card_row or recalc.get("updated_card") or {"SKU": sku_s}
+            aud_out["v2_source_rows"] = build_v2_valuation_source_rows(eff_c, aud_out)
+            aud_out["valuation_history"] = get_valuation_history(sku_s, card_key=build_values_card_key(eff_c))
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "sku": sku_s,
+                    "stack_key": stack_key_s,
+                    "bucket": bucket_s,
+                    "exclusion": excl_rec,
+                    "excluded_count": int(recalc.get("excluded_count") or 0),
+                    "user_excluded_active_count": int(recalc.get("user_excluded_active_count") or 0),
+                    "user_excluded_sold_count": int(recalc.get("user_excluded_sold_count") or 0),
+                    "audit": aud_out,
+                    "updated_card": recalc.get("updated_card"),
+                },
+                no_cache=True,
+            )
+            return
+
         if route == "/api/valuation/ai-reset-circuit":
             from Core.vision_grader import reset_billing_circuit
 
@@ -14728,6 +15036,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
                     try:
                         record_card_valuation_audit(sku_s, {**card_in, **ai_d, **csv_u, **ext_u}, db_path=_DEFAULT_VALUATION_DB_PATH)
+                    except Exception:
+                        pass
+                    try:
+                        from Core.valuation_store import record_v2_valuation_history_snapshot
+
+                        record_v2_valuation_history_snapshot(
+                            sku_s,
+                            card_in,
+                            {**ai_d, **csv_u, **ext_u},
+                            source_override=f"Gemini 4 ({model_id})",
+                            note=f"AI Deep-Comp ({thinking_level})",
+                            force=True,
+                        )
                     except Exception:
                         pass
 
@@ -15686,16 +16007,40 @@ def launch_zero_node_python_react_server(
                 background_color="#020617",
             )
             _ACTIVE_WEBVIEW_WINDOW = win
+
+            def _on_window_closing():
+                _signal_background_shutdown()
+
+            def _on_window_closed():
+                _signal_background_shutdown()
+
+                def _force_exit_if_not_restarting():
+                    if not _RESTART_IN_PROGRESS:
+                        os._exit(0)
+
+                t_wd = threading.Timer(2.0, _force_exit_if_not_restarting)
+                t_wd.daemon = True
+                t_wd.name = "tabulas-winclose-watchdog"
+                t_wd.start()
+
+            try:
+                win_events = getattr(win, "events", None)
+                if win_events is not None:
+                    win_events.closing += _on_window_closing
+                    win_events.closed += _on_window_closed
+            except Exception:
+                pass
+
             try:
                 webview.start(func=lambda: _apply_pywebview_windows_icon(win))
             finally:
                 _ACTIVE_WEBVIEW_WINDOW = None
-            try:
-                server.shutdown()
-            except Exception:
-                pass
-            server.server_close()
-            _teardown_resources()
+            _signal_background_shutdown()
+            _ACTIVE_HTTP_SERVER = None
+            _close_http_server_bounded(server, timeout_s=1.2)
+            _teardown_resources(reason="window_closed")
+            if not _RESTART_IN_PROGRESS:
+                os._exit(0)
             return
         except Exception as e:
             print(f"  [Window] pywebview unavailable ({e}); trying standalone Edge Desktop App window...")

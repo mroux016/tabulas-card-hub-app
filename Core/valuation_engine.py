@@ -652,6 +652,12 @@ def evaluate_comp_candidate(
     shipping_price = max(_to_float(raw_sp, 0.0), 0.0)
     sale_date = _clean_str(listing.get("sale_date") or listing.get("sold_date") or listing.get("date"))
     url = _clean_str(listing.get("url") or listing.get("link"))
+    source_val = _clean_str(listing.get("source") or listing.get("venue"))
+    venue_val = _clean_str(listing.get("venue") or source_val)
+    try:
+        qty_val = max(1, int(float(listing.get("qty") or 1)))
+    except Exception:
+        qty_val = 1
 
     days_ago = _parse_sale_days_ago(sale_date, reference_now=reference_now)
     recency_weight = 2.0 if (days_ago is not None and days_ago <= 30) else 1.0
@@ -663,10 +669,14 @@ def evaluate_comp_candidate(
             "title": title,
             "item_price": round(max(item_price, 0.0), 2),
             "shipping_price": round(shipping_price, 2),
+            "total_price": round(max(item_price, 0.0) + shipping_price, 2),
             "sale_date": sale_date,
             "days_ago": days_ago,
             "recency_weight": recency_weight,
             "url": url,
+            "source": source_val,
+            "venue": venue_val,
+            "qty": qty_val,
         }
 
     if not title:
@@ -843,10 +853,14 @@ def evaluate_comp_candidate(
         "title": title,
         "item_price": round(item_price, 2),
         "shipping_price": round(shipping_price, 2),
+        "total_price": round(item_price + shipping_price, 2),
         "sale_date": sale_date,
         "days_ago": days_ago,
         "recency_weight": recency_weight,
         "url": url,
+        "source": source_val,
+        "venue": venue_val,
+        "qty": qty_val,
     }
 
 
@@ -1388,16 +1402,22 @@ def fetch_tier1_sold_listings(
     relaxed_130 = build_relaxed_comp_search_queries(norm_card, include_negatives=False) if allow_relaxation else []
     relaxed_ebay = build_relaxed_comp_search_queries(norm_card, include_negatives=True) if allow_relaxation else []
 
-    def _parse_transport_resp(resp: Any) -> list[dict[str, Any]]:
+    def _parse_transport_resp(resp: Any, default_src: str = "130point") -> list[dict[str, Any]]:
+        raw_items: list[dict[str, Any]] = []
         if isinstance(resp, list):
-            return [dict(x) for x in resp if isinstance(x, Mapping)]
-        if isinstance(resp, Mapping):
+            raw_items = [dict(x) for x in resp if isinstance(x, Mapping)]
+        elif isinstance(resp, Mapping):
             for k in ("listings", "sales", "items", "results"):
                 if isinstance(resp.get(k), list):
-                    return [dict(x) for x in resp[k] if isinstance(x, Mapping)]
-            if isinstance(resp.get("html"), str):
-                return _parse_sold_html_snippets(resp["html"])
-        return []
+                    raw_items = [dict(x) for x in resp[k] if isinstance(x, Mapping)]
+                    break
+            else:
+                if isinstance(resp.get("html"), str):
+                    raw_items = _parse_sold_html_snippets(resp["html"])
+        for it in raw_items:
+            if not _clean_str(it.get("source")):
+                it["source"] = default_src
+        return raw_items
 
     if transport is not None:
         for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
@@ -1430,6 +1450,8 @@ def fetch_tier1_sold_listings(
                 timeout=10.0,
             )
             parsed = _parse_sold_html_snippets(r.text) if (r.status_code == 200 and r.text) else []
+            for it in parsed:
+                it.setdefault("source", "130point")
             _log_valuation_event(
                 f"Tier1 130point POST status={r.status_code} raw_candidates={len(parsed)} relax_stage={stage_idx} query={q_try!r}",
                 level="INFO" if r.status_code == 200 else "WARN",
@@ -1450,6 +1472,8 @@ def fetch_tier1_sold_listings(
             ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(q_try)}&LH_Sold=1&LH_Complete=1&_ipg=60"
             r2 = requests.get(ebay_url, headers=headers, proxies=proxies, timeout=10.0)
             parsed_ebay = _parse_sold_html_snippets(r2.text) if (r2.status_code == 200 and r2.text) else []
+            for it in parsed_ebay:
+                it.setdefault("source", "ebay_sold")
             _log_valuation_event(
                 f"Tier1 eBay Sold GET status={r2.status_code} raw_candidates={len(parsed_ebay)} relax_stage={stage_idx} query={q_try!r}",
                 level="INFO" if r2.status_code == 200 else "WARN",
@@ -1537,6 +1561,8 @@ def fetch_tier2_ebay_browse_floor(
                         "item_price": p_val,
                         "shipping_price": ship_val,
                         "url": it.get("itemWebUrl") or it.get("url") or "",
+                        "source": _clean_str(it.get("source")) or "ebay_browse",
+                        "qty": int(it.get("qty") or 1),
                     }
                 )
             candidates = stage_cands
@@ -1557,6 +1583,8 @@ def fetch_tier2_ebay_browse_floor(
                     "item_price": it.get("item_price"),
                     "shipping_price": it.get("shipping_price", 0.0),
                     "url": it.get("url", ""),
+                    "source": _clean_str(it.get("source")) or "ebay_browse",
+                    "qty": int(it.get("qty") or 1),
                 }
                 for it in (br.get("items") or [])
             ]
@@ -1573,6 +1601,7 @@ def fetch_tier2_ebay_browse_floor(
     active_listings = [
         {
             **c,
+            "source": _clean_str(c.get("source")) or "ebay_browse",
             "total_price": round(float(c["item_price"]) + float(c.get("shipping_price") or 0.0), 2),
         }
         for c in accepted
@@ -2181,6 +2210,54 @@ def estimate_scarcity_model_value(
     }
 
 
+def _annotate_listings_with_exclusions(
+    listings: Sequence[Mapping[str, Any]],
+    excluded_fps: set[str],
+    *,
+    default_source: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """
+    Normalizes clickable `url`, `source`, `item_price`, `shipping_price`, `total_price`, `qty`,
+    `listing_fingerprint`, and `user_excluded` on every Range 1/2 listing row.
+    Returns `(all_annotated, included_only, excluded_count)`.
+    """
+    all_rows: list[dict[str, Any]] = []
+    included: list[dict[str, Any]] = []
+    excluded_cnt = 0
+    for raw in listings or ():
+        if not isinstance(raw, Mapping):
+            continue
+        item = dict(raw)
+        url = _clean_str(item.get("url") or item.get("link") or item.get("itemWebUrl"))
+        src = _clean_str(item.get("source") or item.get("venue") or default_source)
+        ip = _to_float(item.get("item_price") if item.get("item_price") is not None else item.get("price"), 0.0)
+        sp = max(_to_float(item.get("shipping_price"), 0.0), 0.0)
+        tp = _to_float(item.get("total_price"), 0.0)
+        if tp <= 0.0 and ip > 0.0:
+            tp = round(ip + sp, 2)
+        try:
+            qty = max(1, int(float(item.get("qty") or 1)))
+        except Exception:
+            qty = 1
+        item["url"] = url
+        if src:
+            item["source"] = src
+        item["item_price"] = round(ip, 2)
+        item["shipping_price"] = round(sp, 2)
+        item["total_price"] = round(tp, 2)
+        item["qty"] = qty
+        fp = _valuation_store.make_listing_fingerprint(item)
+        item["listing_fingerprint"] = fp
+        is_excl = fp in excluded_fps
+        item["user_excluded"] = bool(is_excl)
+        all_rows.append(item)
+        if is_excl:
+            excluded_cnt += 1
+        else:
+            included.append(item)
+    return all_rows, included, excluded_cnt
+
+
 # ==============================================================================
 # Core Single-Card & Stack-Deduplicated Batch Pricing Engine
 # ==============================================================================
@@ -2209,22 +2286,27 @@ def build_full_valuation_payload(
     pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
     norm_card = normalize_card_input(card)
 
-    comp_prices = [float(c["item_price"]) for c in accepted_comps if _to_float(c.get("item_price"), 0.0) > 0]
-    comp_weights = [float(c.get("recency_weight", 1.0)) for c in accepted_comps if _to_float(c.get("item_price"), 0.0) > 0]
+    effective_sold = [c for c in (accepted_comps or ()) if isinstance(c, Mapping) and not bool(c.get("user_excluded"))]
+    comp_prices = [float(c["item_price"]) for c in effective_sold if _to_float(c.get("item_price"), 0.0) > 0]
+    comp_weights = [float(c.get("recency_weight", 1.0)) for c in effective_sold if _to_float(c.get("item_price"), 0.0) > 0]
 
     v2_math: Optional[dict[str, Any]] = None
     if isinstance(extra_fields, Mapping) and isinstance(extra_fields.get("v2_valuation"), Mapping):
         v2_math = dict(extra_fields["v2_valuation"])
     else:
         fb_anchor_arg = extra_fields.get("fallback_anchor") if isinstance(extra_fields, Mapping) else None
-        if fb_anchor_arg is None and fallback_market_value is not None and not accepted_comps:
+        if fb_anchor_arg is None and fallback_market_value is not None and not effective_sold:
             fb_anchor_arg = {"anchor_usd": float(fallback_market_value), "fallback_tier": "Explicit_Fallback"}
-        act_list_arg = extra_fields.get("active_listings") if isinstance(extra_fields, Mapping) else ()
+        act_list_raw = extra_fields.get("active_listings") if isinstance(extra_fields, Mapping) else ()
+        act_list_arg = [
+            a for a in (act_list_raw or ())
+            if not (isinstance(a, Mapping) and bool(a.get("user_excluded")))
+        ]
         if not act_list_arg and active_bin_floor is not None and active_bin_floor > 0:
             act_list_arg = [{"total_price": float(active_bin_floor)}]
         v2_math = compute_valuation_math(
             norm_card,
-            sold_comps=accepted_comps,
+            sold_comps=effective_sold,
             active_listings=act_list_arg or (),
             fallback_anchor=fb_anchor_arg,
             pop_stats={"psa10_pop": psa10_pop, "total_pop": total_pop, "gem_rate": gem_rate},
@@ -2320,7 +2402,7 @@ def build_full_valuation_payload(
         "Grading_Net_Gain": grading["Grading_Net_Gain"],
         "Grading_ROI_Pct": grading["Grading_ROI_Pct"],
         "Cache_TTL_Tier": ttl_tier,
-        "Comp_Count": len(accepted_comps),
+        "Comp_Count": len(effective_sold),
         "Comp_Confidence": comp_confidence,
         # v0.30 v2 Valuation Metrics
         "ival_usd": v2_math.get("ival_usd"),
@@ -2357,6 +2439,11 @@ def build_full_valuation_payload(
         "active_bin_count": active_bin_count,
         "accepted_comps": [dict(c) for c in accepted_comps],
         "vetoed_comps": [dict(c) for c in vetoed_comps],
+        "user_excluded_sold_count": sum(1 for c in accepted_comps if isinstance(c, Mapping) and c.get("user_excluded")),
+        "user_excluded_active_count": sum(
+            1 for a in ((extra_fields or {}).get("active_listings") or ())
+            if isinstance(a, Mapping) and a.get("user_excluded")
+        ),
         "cache_ttl_days": ttl_days,
         "cache_ttl_seconds": ttl_days * 86400,
         "cache_hit": cache_hit,
@@ -2604,6 +2691,22 @@ def price_single_card(
         cached = _read_fresh_stack_cache(stack_key, db_path=db_path, now=reference_now)
         if cached is not None:
             adapted = _adapt_cached_payload_for_card(cached, norm_card, policy=pol)
+            excl_act = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="active", db_path=db_path)
+            excl_sold = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="sold", db_path=db_path)
+            if excl_act or excl_sold:
+                adapted = _recalculate_payload_with_exclusions(
+                    norm_card,
+                    adapted,
+                    db_path=db_path,
+                    policy=pol,
+                    reference_now=reference_now,
+                )
+            else:
+                ann_sold, _, _ = _annotate_listings_with_exclusions(adapted.get("accepted_comps") or (), set())
+                ann_act, _, _ = _annotate_listings_with_exclusions(adapted.get("active_listings") or (), set(), default_source="ebay_browse")
+                adapted["accepted_comps"] = ann_sold
+                adapted["active_listings"] = ann_act
+                adapted["v2_source_rows"] = _valuation_store.build_v2_valuation_source_rows(norm_card, adapted)
             if norm_card["SKU"]:
                 record_card_valuation_audit(norm_card["SKU"], adapted, db_path=db_path)
             return adapted
@@ -2968,16 +3071,48 @@ def price_single_card(
         except Exception:
             pass
 
+    # Apply persistent per-listing user exclusions (Range 1 sold & Range 2 active)
+    excl_sold_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="sold", db_path=db_path)
+    excl_active_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="active", db_path=db_path)
+    accepted_comps, included_sold_comps, excl_sold_cnt = _annotate_listings_with_exclusions(
+        accepted_comps, excl_sold_fps
+    )
+    active_listings, included_active_listings, excl_active_cnt = _annotate_listings_with_exclusions(
+        active_listings, excl_active_fps, default_source="ebay_browse"
+    )
+    inc_act_totals = [
+        _to_float(it.get("total_price"), 0.0)
+        for it in included_active_listings
+        if _to_float(it.get("total_price"), 0.0) > 0.0
+    ]
+    if inc_act_totals:
+        active_bin_floor = round(min(inc_act_totals), 2)
+        active_bin_count = len(inc_act_totals)
+    else:
+        active_bin_floor = None
+        active_bin_count = 0
+
+    if not included_sold_comps and accepted_comps:
+        # All sold comps were excluded by user: fall back cleanly to COMC/Thesaurus/IVal v2
+        if fallback_val is None and comc_floor is not None:
+            fallback_val = float(comc_floor["net_floor_usd"])
+            fallback_anchor_info = {"anchor_usd": fallback_val, "fallback_tier": "COMC_RSS_Floor"}
+            source_label = f"🏷️ COMC Floor (Qty {int(comc_floor.get('qty') or 1)})"
+            confidence = "comc_level1_floor"
+        elif fallback_val is None:
+            source_label = "≈ Est. (IVal v2)"
+            confidence = "ival_model"
+
     # Tier 4: Calibrated 5-factor IVal v2 when exact comps == 0 and no CardSightAI/Thesaurus/COMC anchor
     # (Do NOT overwrite calibrated IVal with legacy static intrinsic floor $0.75)
-    if not accepted_comps and fallback_val is None:
+    if not included_sold_comps and fallback_val is None:
         source_label = "≈ Est. (IVal v2)"
         confidence = "ival_model"
 
     v2_math = compute_valuation_math(
         norm_card,
-        sold_comps=accepted_comps,
-        active_listings=active_listings if active_listings else ([{"total_price": active_bin_floor}] if active_bin_floor else ()),
+        sold_comps=included_sold_comps,
+        active_listings=included_active_listings,
         fallback_anchor=fallback_anchor_info,
         print_run_info=pack_odds_info,
         pop_stats={"psa10_pop": psa10_pop, "total_pop": total_pop, "gem_rate": gem_rate},
@@ -3047,6 +3182,9 @@ def price_single_card(
         policy=pol,
         extra_fields=extra_v2,
     )
+    payload["user_excluded_active_count"] = excl_active_cnt
+    payload["user_excluded_sold_count"] = excl_sold_cnt
+    payload["v2_source_rows"] = _valuation_store.build_v2_valuation_source_rows(norm_card, payload)
 
     # Optional Gemini 4 Neon/Hydrogen Escalation
     if enable_ai_escalation and not offline_only:
@@ -3086,6 +3224,323 @@ def price_single_card(
         record_card_valuation_audit(norm_card["SKU"], payload, db_path=db_path)
 
     return payload
+
+
+def _recalculate_payload_with_exclusions(
+    norm_card: Mapping[str, Any],
+    base_payload: Mapping[str, Any],
+    *,
+    db_path: Optional[Path | str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    reference_now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """
+    Zero-network local recalculation of `base_payload` against current
+    `valuation_listing_exclusions` for `stack_key`.
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    stack_key = _clean_str(base_payload.get("stack_key")) or build_stack_cache_key(norm_card)
+    excl_sold_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="sold", db_path=db_path)
+    excl_active_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="active", db_path=db_path)
+
+    ann_sold, inc_sold, excl_sold_cnt = _annotate_listings_with_exclusions(
+        base_payload.get("accepted_comps") or (),
+        excl_sold_fps,
+    )
+    ann_act, inc_act, excl_act_cnt = _annotate_listings_with_exclusions(
+        base_payload.get("active_listings") or (),
+        excl_active_fps,
+        default_source="ebay_browse",
+    )
+
+    inc_act_totals = [
+        _to_float(it.get("total_price"), 0.0)
+        for it in inc_act
+        if _to_float(it.get("total_price"), 0.0) > 0.0
+    ]
+    active_bin_floor = round(min(inc_act_totals), 2) if inc_act_totals else None
+    active_bin_count = len(inc_act_totals)
+
+    comc_floor = base_payload.get("comc_floor") if isinstance(base_payload.get("comc_floor"), Mapping) else None
+    comc_cal = base_payload.get("comc_calibration") if isinstance(base_payload.get("comc_calibration"), Mapping) else {}
+    comc_base_tier = _to_float(comc_cal.get("set_median_net_usd"), 0.0) if comc_cal.get("active") else None
+    if comc_base_tier is not None and comc_base_tier <= 0.0:
+        comc_base_tier = None
+    player_idx = _to_float(comc_cal.get("player_index"), 1.0) or 1.0
+    comc_calibrated = bool(comc_cal.get("calibrated", False))
+
+    fallback_anchor_info = dict(base_payload["fallback_anchor"]) if isinstance(base_payload.get("fallback_anchor"), Mapping) else None
+    fallback_val = _to_float(fallback_anchor_info.get("anchor_usd"), 0.0) if fallback_anchor_info else None
+    if fallback_val is not None and fallback_val <= 0.0:
+        fallback_val = None
+
+    if inc_sold:
+        n_c = len(inc_sold)
+        source_label = f"✓ Verified Sold ({n_c})"
+        confidence = "high" if n_c >= 4 else ("medium" if n_c >= 2 else "low_sample")
+    elif fallback_anchor_info is not None and fallback_val is not None:
+        fb_tier = _clean_str(fallback_anchor_info.get("fallback_tier"))
+        if fb_tier == "COMC_RSS_Floor":
+            source_label = f"🏷️ COMC Floor (Qty {int((comc_floor or {}).get('qty') or 1)})"
+            confidence = "comc_level1_floor"
+        elif fb_tier == "COMC_Cross_Ratio":
+            source_label = f"🧮 COMC Cross-Ratio ({int(fallback_anchor_info.get('peer_count') or 0)} peers)"
+            confidence = str(fallback_anchor_info.get("confidence") or "comc_matrix_low")
+        elif "thesaurus" in fb_tier.lower():
+            source_label = f"🧬 {fb_tier}"
+            confidence = str(fallback_anchor_info.get("confidence") or "thesaurus_low")
+        else:
+            source_label = _clean_str(base_payload.get("Comp_Source") or base_payload.get("Valuation_Source")) or fb_tier or "≈ Est. (Model)"
+            confidence = _clean_str(base_payload.get("Comp_Confidence")) or "model_estimate"
+    elif comc_floor is not None and _to_float(comc_floor.get("net_floor_usd"), 0.0) > 0.0:
+        fallback_val = float(comc_floor["net_floor_usd"])
+        fallback_anchor_info = {"anchor_usd": fallback_val, "fallback_tier": "COMC_RSS_Floor"}
+        source_label = f"🏷️ COMC Floor (Qty {int(comc_floor.get('qty') or 1)})"
+        confidence = "comc_level1_floor"
+    else:
+        source_label = "≈ Est. (IVal v2)"
+        confidence = "ival_model"
+
+    psa9_comps = [_to_float(base_payload.get("Projected_PSA9"), 0.0)] if _to_float(base_payload.get("Projected_PSA9"), 0.0) > 0 else ()
+    psa10_comps = [_to_float(base_payload.get("Projected_PSA10"), 0.0)] if _to_float(base_payload.get("Projected_PSA10"), 0.0) > 0 else ()
+    psa10_pop = base_payload.get("psa10_pop")
+    total_pop = base_payload.get("total_pop")
+    gem_rate = base_payload.get("gem_rate")
+
+    v2_math = compute_valuation_math(
+        norm_card,
+        sold_comps=inc_sold,
+        active_listings=inc_act,
+        fallback_anchor=fallback_anchor_info,
+        pop_stats={"psa10_pop": psa10_pop, "total_pop": total_pop, "gem_rate": gem_rate},
+        psa9_comps=psa9_comps,
+        psa10_comps=psa10_comps,
+        player_index=player_idx,
+        base_tier_override_usd=comc_base_tier,
+        comc_calibrated=comc_calibrated,
+        policy=pol,
+        reference_now=reference_now,
+    )
+
+    extra_fields: dict[str, Any] = {
+        "v2_valuation": v2_math,
+        "active_listings": ann_act,
+        "user_excluded_active_count": excl_act_cnt,
+        "user_excluded_sold_count": excl_sold_cnt,
+    }
+    for carry_key in (
+        "comc_floor",
+        "comc_calibration",
+        "comc_fast_path_used",
+        "comc_ask_ladder",
+        "comc_cross_ratio",
+        "audit_flags",
+        "audit_notes",
+        "ai_deep_comp",
+        "ai_escalation",
+        "lateral_comps",
+        "rationale",
+        "disambiguation_confidence",
+    ):
+        if carry_key in base_payload and base_payload.get(carry_key) is not None:
+            extra_fields[carry_key] = base_payload[carry_key]
+    if fallback_anchor_info is not None:
+        extra_fields["fallback_anchor"] = fallback_anchor_info
+
+    rebuilt = build_full_valuation_payload(
+        norm_card,
+        accepted_comps=ann_sold,
+        vetoed_comps=base_payload.get("vetoed_comps") or (),
+        fallback_market_value=fallback_val,
+        comp_source_label=source_label,
+        comp_confidence=confidence,
+        active_bin_floor=active_bin_floor,
+        active_bin_count=active_bin_count,
+        psa9_comps=psa9_comps,
+        psa10_comps=psa10_comps,
+        psa10_pop=psa10_pop,
+        total_pop=total_pop,
+        gem_rate=gem_rate,
+        cache_hit=bool(base_payload.get("cache_hit", False)),
+        cached_at=_clean_str(base_payload.get("cached_at")) or None,
+        expires_at=_clean_str(base_payload.get("expires_at")) or None,
+        policy=pol,
+        extra_fields=extra_fields,
+    )
+    rebuilt["user_excluded_active_count"] = excl_act_cnt
+    rebuilt["user_excluded_sold_count"] = excl_sold_cnt
+    rebuilt["v2_source_rows"] = _valuation_store.build_v2_valuation_source_rows(norm_card, rebuilt)
+    return rebuilt
+
+
+def recalculate_card_valuation_from_audit(
+    sku: str,
+    *,
+    db_path: Optional[Path | str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    inventory_file: Optional[Path | str] = None,
+    meta_sidecar_path: Optional[Path | str] = None,
+    batch_name: str = "",
+    batches_dir: Optional[Path | str] = None,
+    history_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Re-applies `valuation_listing_exclusions` to stored `accepted_comps` and `active_listings`
+    for `sku` and re-runs deterministic `compute_valuation_math()` with ZERO network calls.
+    Updates `card_valuation_audit`, `valuation_stack_cache`, `inventory_valuation_meta.json`,
+    and `Inventory.csv` (preserving `manual_tier_override`, `Shipping_Tier`, `Cache_TTL_Tier`,
+    and UTC `+00:00` `Last_Priced_At`).
+    """
+    sku_clean = _clean_str(sku)
+    if not sku_clean:
+        return {"ok": False, "error": "missing_sku", "message": "SKU is required."}
+
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    inv_rec, audit_dict = _find_card_record_for_sku(sku_clean, db_path=db_path)
+
+    # Also check batch manifest if batch_name was passed or inv_rec wasn't found
+    batch_rec: Optional[dict[str, Any]] = None
+    eff_batch = _clean_str(batch_name)
+    eff_batches_dir = Path(batches_dir) if batches_dir is not None else _cfg.get_live_batches_dir()
+    if eff_batch and eff_batches_dir.is_dir():
+        man_p = eff_batches_dir / eff_batch / "Batch_Inventory_Manifest.csv"
+        if man_p.is_file():
+            try:
+                import pandas as pd
+
+                df_b = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                for _, r_b in df_b.iterrows():
+                    if _clean_str(r_b.get("SKU")).upper() == sku_clean.upper():
+                        batch_rec = r_b.to_dict()
+                        break
+            except Exception:
+                pass
+
+    card_src = batch_rec or inv_rec
+    if card_src is None and audit_dict is None:
+        return {"ok": False, "error": "not_found", "message": f"No card or audit found for SKU {sku_clean}"}
+
+    norm_card = normalize_card_input(card_src or {"SKU": sku_clean})
+    if audit_dict is None:
+        audit_dict = price_single_card(norm_card, offline_only=True, db_path=db_path, policy=pol)
+
+    rebuilt = _recalculate_payload_with_exclusions(
+        norm_card,
+        audit_dict,
+        db_path=db_path,
+        policy=pol,
+    )
+
+    # Preserve existing manual_tier_override / Shipping_Tier / Cache_TTL_Tier
+    import cli as _cli_mod
+    from Core.database import sanitize_inventory_csv_columns
+
+    eff_meta_path = Path(meta_sidecar_path) if meta_sidecar_path is not None else _cli_mod.get_inventory_valuation_meta_path()
+    existing_meta_map = _cli_mod.load_inventory_valuation_meta(eff_meta_path) if eff_meta_path.is_file() else {}
+    existing_sku_meta = dict(existing_meta_map.get(sku_clean) or {})
+
+    csv_u, ext_u = _cli_mod.normalize_priced_card_fields(norm_card, rebuilt)
+    if existing_sku_meta.get("manual_tier_override") and _to_float(existing_sku_meta.get("applied_tier_price"), 0.0) > 0.0:
+        kept_price = round(float(existing_sku_meta["applied_tier_price"]), 2)
+        csv_u["Rec_Sale_Price"] = f"{kept_price:.2f}"
+        ext_u["Suggested_List_Price"] = kept_price
+        ext_u["applied_tier"] = existing_sku_meta.get("applied_tier", "")
+        ext_u["applied_tier_price"] = kept_price
+        ext_u["manual_tier_override"] = True
+        rebuilt["Rec_Sale_Price"] = kept_price
+        rebuilt["Suggested_List_Price"] = kept_price
+        rebuilt["manual_tier_override"] = True
+    for keep_k in ("Shipping_Tier", "Cache_TTL_Tier"):
+        if _clean_str(existing_sku_meta.get(keep_k)):
+            ext_u[keep_k] = existing_sku_meta[keep_k]
+            if keep_k in csv_u:
+                csv_u[keep_k] = str(existing_sku_meta[keep_k])
+            rebuilt[keep_k] = existing_sku_meta[keep_k]
+
+    _write_stack_cache(norm_card, rebuilt, db_path=db_path)
+    record_card_valuation_audit(sku_clean, rebuilt, db_path=db_path)
+
+    # Persist scalar columns cleanly to Inventory.csv (never nested dicts/arrays)
+    eff_inv_path = Path(inventory_file) if inventory_file is not None else _cfg.get_live_inventory_file()
+    updated_card = {**norm_card, **csv_u, **ext_u}
+    if not eff_batch and eff_inv_path.is_file():
+        import pandas as pd
+
+        inv_lock = eff_inv_path.with_suffix(".csv.lock")
+        with _cfg.interprocess_file_lock(inv_lock):
+            df_i = pd.read_csv(eff_inv_path, dtype=str, keep_default_na=False)
+            df_i = sanitize_inventory_csv_columns(df_i)
+            changed_inv = False
+            for i_r, r_i in df_i.iterrows():
+                if _clean_str(r_i.get("SKU")).upper() == sku_clean.upper():
+                    for ck, cv in csv_u.items():
+                        if isinstance(cv, (dict, list)):
+                            continue
+                        if ck not in df_i.columns:
+                            df_i[ck] = ""
+                        df_i.at[i_r, ck] = str(cv)
+                    changed_inv = True
+                    updated_card = {**r_i.to_dict(), **csv_u, **ext_u}
+            if changed_inv:
+                _cfg.atomic_write_text(eff_inv_path, df_i.to_csv(index=False), encoding="utf-8-sig")
+        _cli_mod.upsert_inventory_valuation_meta({sku_clean: ext_u}, eff_meta_path)
+    elif eff_batch and eff_batches_dir.is_dir():
+        b_dir = eff_batches_dir / eff_batch
+        man_p = b_dir / "Batch_Inventory_Manifest.csv"
+        if man_p.is_file():
+            import pandas as pd
+
+            with _cfg.interprocess_file_lock(b_dir / ".manifest_flush.lock"):
+                df_b = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                changed_b = False
+                for i_r, r_b in df_b.iterrows():
+                    if _clean_str(r_b.get("SKU")).upper() == sku_clean.upper():
+                        for ck, cv in csv_u.items():
+                            if isinstance(cv, (dict, list)):
+                                continue
+                            if ck not in df_b.columns:
+                                df_b[ck] = ""
+                            df_b.at[i_r, ck] = str(cv)
+                        changed_b = True
+                        updated_card = {**r_b.to_dict(), **csv_u, **ext_u}
+                if changed_b:
+                    _cfg.atomic_write_text(man_p, df_b.to_csv(index=False), encoding="utf-8-sig")
+                meta_p = b_dir / "batch_items_metadata.json"
+                cur_bm: dict[str, dict[str, Any]] = {}
+                if meta_p.is_file():
+                    try:
+                        rm = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                        if isinstance(rm, dict):
+                            cur_bm = {str(k).strip(): dict(v) for k, v in rm.items() if isinstance(v, dict)}
+                    except Exception:
+                        cur_bm = {}
+                m_entry = dict(cur_bm.get(sku_clean) or {})
+                m_entry.update(ext_u)
+                cur_bm[sku_clean] = m_entry
+                _cfg.atomic_write_text(meta_p, json.dumps(cur_bm, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    excl_act_cnt = int(rebuilt.get("user_excluded_active_count") or 0)
+    excl_sold_cnt = int(rebuilt.get("user_excluded_sold_count") or 0)
+    _valuation_store.record_v2_valuation_history_snapshot(
+        sku_clean,
+        norm_card,
+        rebuilt,
+        note=f"Recalculated ({excl_act_cnt} active, {excl_sold_cnt} sold excluded)",
+        force=True,
+        history_path=history_path,
+    )
+
+    return {
+        "ok": True,
+        "success": True,
+        "sku": sku_clean,
+        "stack_key": rebuilt.get("stack_key") or build_stack_cache_key(norm_card),
+        "excluded_count": excl_act_cnt + excl_sold_cnt,
+        "user_excluded_active_count": excl_act_cnt,
+        "user_excluded_sold_count": excl_sold_cnt,
+        "audit": rebuilt,
+        "updated_card": updated_card,
+    }
 
 
 def price_card_batch(

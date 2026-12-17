@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.30.0-beta.6"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.7"
 DEFAULT_FALLBACK_DATE = "2026-12-17"
 DEFAULT_FALLBACK_TITLE = (
-    "Tier-1 Proxy Unwrap, COMC Sandbox Read-Through, #/150 Print-Run Parsing, Progressive Query Relaxation, AI Grounding & CSV Hygiene"
+    "Prod/Sandbox Boot & Shutdown Hardening, Clickable Active Listing Exclusions, v2 Valuations Sources/History Integration & _Parked_Unknowns Unparking"
 )
 
 _PRE_STAGE_RANKS = {

@@ -2,6 +2,18 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.7] — 2026-12-17 — Prod/Sandbox Boot & Shutdown Hardening, Clickable Active Listing Exclusions, v2 Valuations Sources/History Integration & `_Parked_Unknowns` Unparking
+
+### Bug Fixes
+- **Prod/Sandbox Boot Guard & Clean Shutdown/Handoff (`Core/config.py`, `Core/undo_memory_routes.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Prevented Prod (`App/`) from inheriting a stale `app_mode.json` `"sandbox"` flag without explicit `--sandbox`/`--dev-sandbox` or `APP_MODE=sandbox`, fixed `persist_app_mode("prod")` `.tmp` write-guard handling in Sandbox mode, hardened the `App.jsx` environment banner condition, and added bounded `srv.shutdown()` + `srv.server_close()`, `pywebview` `closing`/`closed` hooks, and `2.0s` exit watchdogs so Quit, Window Close, and Switch Environment release port `5000` cleanly.
+- **`_Parked_Unknowns` Unparking, Readiness & Blocker Tooltips (`Core/review_api_helpers.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Auto-cleared `Unknown_Card`/`Parked_At`/`Parked_Note` across all save paths when valid `Set` + `Card_Number` + `Player` are confirmed, added `POST /api/batches/unpark` + `✅ Unpark / Mark Ready (N)` toolbar button, computed `_Parked_Unknowns` readiness from actual per-SKU blockers (`blockersBySku`), and surfaced blocker tooltips on the Commit pill.
+
+### Features & Improvements
+- **Clickable Listing Links & Persistent Include/Exclude Controls (`Core/valuation_store.py`, `Core/pricing_policy.py`, `Core/valuation_engine.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added `valuation_listing_exclusions` SQLite table, `make_listing_fingerprint()`, `POST /api/valuation/listing-exclusion`, and `recalculate_card_valuation_from_audit()` for instant 0-network local recalculation of Range 1 sold comps and Range 2 active listings (`eBay BIN`, `COMC Floor`, `COMC Ask`), with clickable external links and `Include`/`Exclude` toggles in `CompAuditDrawer` and `ValuesCompsView`.
+- **v2 Valuations / Sources & History Integration (`Core/valuation_store.py`, `cli.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Populated `v2_source_rows` (`130point / eBay Sold`, `eBay Browse Active`, `COMC RSS Floor`, `COMC Ask Ladder`, `COMC Cross-Ratio`, `Player Thesaurus`, `Gemini 4 AI Deep-Comp`, `IVal v2`) and deduplicated `valuation_history.json` snapshots in the bottom Valuations / Sources list across `Values & Comps` and `CompAuditDrawer`.
+
+---
+
 ## [v0.30.0-beta.6] — 2026-12-17 — Tier-1 Proxy Unwrap, COMC Sandbox Read-Through, #/150 Print-Run Parsing, Progressive Query Relaxation, AI Grounding & CSV Hygiene
 
 ### Bug Fixes

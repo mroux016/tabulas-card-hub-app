@@ -689,7 +689,7 @@ def handle_undo_memory_http_request(
                         pass
                 os._exit(0)
 
-            watchdog = threading.Timer(3.5, _watchdog_force_exit)
+            watchdog = threading.Timer(2.0, _watchdog_force_exit)
             watchdog.daemon = True
             watchdog.name = "tabulas-shutdown-watchdog"
             watchdog.start()

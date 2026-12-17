@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.7",
+      "date": "2026-12-17",
+      "title": "Prod/Sandbox Boot & Shutdown Hardening, Clickable Active Listing Exclusions, v2 Valuations Sources/History Integration & _Parked_Unknowns Unparking",
+      "summary": "Fixes Prod-booting-in-Sandbox yellow banner leaks and zombie port-5000 shutdown/handoff hangs, adds persistent per-listing Include/Exclude controls with clickable URLs and instant zero-network local recalculation for Range 1 sold comps and Range 2 active listings, surfaces all v2 per-source rows & history snapshots in the bottom Valuations/Sources list, and fixes _Parked_Unknowns readiness calculation, auto-unparking on save, and explicit Unpark / Mark Ready actions.",
+      "sections": {
+        "Bug Fixes": [
+          "Prod/Sandbox Boot Guard & Bounded Shutdown/Handoff (Core/config.py, Core/undo_memory_routes.py, launch_tabulas_hub.py, App.jsx): Prevented Prod (`App/`) from inheriting a stale `Cache/System/app_mode.json` `\"sandbox\"` flag when launched without `--sandbox`/`--dev-sandbox` or `APP_MODE=sandbox`, allowed `persist_app_mode(\"prod\")` atomic `.tmp` writes inside Sandbox mode, hardened `App.jsx` ribbon visibility, and added bounded `srv.shutdown()` + `srv.server_close()`, `pywebview` `closing`/`closed` hooks, background daemon shutdown signaling, child worker cleanup, and `2.0s` `os._exit(0)` watchdogs so Quit, Window Close, and Environment Switch release port `5000` cleanly.",
+          "`_Parked_Unknowns` Unparking, Readiness & Blocker Tooltips (Core/review_api_helpers.py, launch_tabulas_hub.py, App.jsx): Added `has_valid_card_identity()`, `get_card_commit_blockers()`, `maybe_autoclear_unknown_and_parked_flags()`, and `unpark_batch_cards()` (`POST /api/batches/unpark`) so saving a valid `Set` + `Card_Number` + `Player` with `Needs_Review=False` or `Manual_Override=True` clears `Unknown_Card`/`Parked_At`/`Parked_Note` across all save paths; computed `_Parked_Unknowns` `readyCount` from actual blockers (`blockersBySku`) and added an explicit `✅ Unpark / Mark Ready (N)` button plus per-SKU blocker hover tooltips."
+        ],
+        "Features & Improvements": [
+          "Persistent Listing Exclusions & Zero-Network Recalculation (Core/valuation_store.py, Core/pricing_policy.py, Core/valuation_engine.py): Added `valuation_listing_exclusions` SQLite table, deterministic `make_listing_fingerprint()` (eBay `/itm/<id>`, COMC card URLs, SHA-256 fallback), `user_excluded` annotation on Range 1 sold comps and Range 2 active listings (`eBay Browse`, `COMC RSS Floor`, `COMC Ask Ladder`), and `recalculate_card_valuation_from_audit()` for instant 0-network recalculation of ranges, STR, FMV, Tiers A/B/C, and Grading EV while preserving `manual_tier_override`, `Shipping_Tier`, `Cache_TTL_Tier`, and UTC `+00:00` `Last_Priced_At`.",
+          "REST API, Bottom Valuations/Sources & Clickable Listing UI (launch_tabulas_hub.py, cli.py, App.jsx): Added `POST /api/valuation/listing-exclusion`, enriched `GET /api/valuation/audit/<sku>` and `GET /api/values-comps/detail` with `active_listings`, `v2_source_rows`, and `valuation_history`, recorded deduplicated v2 history snapshots on refreshes/AI runs/recalculations, and added clickable listing links (`target=\"_blank\" rel=\"noopener noreferrer\"`), `Exclude`/`Include` toggles, and v2 source/history cards in `ValuesCompsView` and `CompAuditDrawer`."
+        ],
+        "Tests": [
+          "Beta.7 Lifecycle, Exclusion & Unparking Suite (tests/test_v030_beta7_listing_exclusions_and_lifecycle.py) + Endpoint Registry (tests/test_bughunt_all_endpoints.py): Added isolated `%TEMP%` offline tests covering Prod boot guard, `<2s` shutdown/handoff, Range 1 & Range 2 listing exclusions with 0 network calls + `force_refresh` persistence, v2 sources/history payloads, `_Parked_Unknowns` auto-clear & `POST /api/batches/unpark`, and registered both new POST routes."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.6",
       "date": "2026-12-17",
       "title": "Tier-1 Proxy Unwrap, COMC Sandbox Read-Through, #/150 Print-Run Parsing, Progressive Query Relaxation, AI Grounding & CSV Hygiene",

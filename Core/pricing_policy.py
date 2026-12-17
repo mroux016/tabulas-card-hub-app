@@ -2000,6 +2000,8 @@ def compute_valuation_math(
     for c in sold_comps or ():
         if not isinstance(c, Mapping):
             continue
+        if bool(c.get("user_excluded")):
+            continue
         raw_p = _to_float(c.get("item_price") if c.get("item_price") is not None else c.get("price"), -1.0)
         if raw_p <= 0.0:
             continue
@@ -2063,6 +2065,8 @@ def compute_valuation_math(
     raw_active_totals: list[float] = []
     for it in active_listings or ():
         if isinstance(it, Mapping):
+            if bool(it.get("user_excluded")):
+                continue
             tp = _to_float(it.get("total_price"), -1.0)
             if tp <= 0.0:
                 ip = _to_float(it.get("item_price") if it.get("item_price") is not None else it.get("price"), -1.0)

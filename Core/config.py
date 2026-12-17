@@ -686,11 +686,32 @@ def _read_persisted_app_mode(mode_file: Optional[Path] = None) -> str:
     return "prod"
 
 
+def _is_explicit_sandbox_cli_requested() -> bool:
+    """Returns True when `--sandbox` or `--dev-sandbox` was explicitly passed on the CLI."""
+    argv_rest = [str(a or "").strip().lower() for a in (sys.argv[1:] if hasattr(sys, "argv") else [])]
+    return any(flag in argv_rest for flag in ("--sandbox", "--dev-sandbox"))
+
+
 def get_app_mode() -> str:
-    """`APP_MODE` env var wins (`sandbox`/`prod`); else persisted `Cache/System/app_mode.json`; default `prod`."""
+    """
+    Resolves active app data mode (`'prod'` or `'sandbox'`):
+      1. Explicit `APP_MODE` env var (`prod` / `sandbox`)
+      2. Explicit `TABULAS_DEV_SANDBOX` truthy env var -> `sandbox`
+      3. Explicit `--sandbox` / `--dev-sandbox` CLI flag -> `sandbox`
+      4. When `get_code_env() == 'prod'` (running from Prod `App` without explicit sandbox flags),
+         always return `'prod'` (never inherit a stale persisted `app_mode.json` from Sandbox).
+      5. Otherwise (`App_Sandbox` dev environment), fall back to `_read_persisted_app_mode()`.
+    """
     env_m = str(os.environ.get("APP_MODE") or "").strip().lower()
     if env_m in _VALID_APP_MODES:
         return env_m
+    raw_dsb = str(os.environ.get("TABULAS_DEV_SANDBOX") or "").strip().lower()
+    if raw_dsb in ("1", "true", "yes", "on"):
+        return "sandbox"
+    if _is_explicit_sandbox_cli_requested():
+        return "sandbox"
+    if get_code_env() == "prod":
+        return "prod"
     return _read_persisted_app_mode()
 
 
@@ -759,13 +780,20 @@ def assert_sandbox_write_allowed(target_path: Path | str) -> Path:
         p_res = p
 
     sb_root = _resolve_sandbox_data_dir()
-    for allowed in (sb_root, _resolve_app_mode_file()):
+    mf_path = _resolve_app_mode_file()
+    for allowed in (sb_root, mf_path):
         try:
             al_res = Path(os.path.abspath(str(allowed))).resolve()
         except Exception:
             al_res = Path(os.path.abspath(str(allowed)))
         if p_res == al_res or _is_subpath(p_res, al_res):
             return p
+    try:
+        mf_res = Path(os.path.abspath(str(mf_path))).resolve()
+    except Exception:
+        mf_res = Path(os.path.abspath(str(mf_path)))
+    if p_res.parent == mf_res.parent and p_res.name.startswith(mf_res.name + ".") and p_res.name.endswith(".tmp"):
+        return p
 
     base_cands = {
         Path(os.path.abspath(str(globals().get("_INITIAL_BASE_DIR") or BASE_DIR))),

@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.6";
+const APP_VERSION = "0.30.0-beta.7";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -4153,6 +4153,8 @@ function Step1BToolbar({
   executeDeleteBatchCards,
   executeParkBatchCards,
   parkBusy,
+  executeUnparkBatchCards,
+  unparkBusy,
   onReviewHoldoutsFirst,
   executeRedetectParallels,
   executeRestackBatch,
@@ -4510,6 +4512,17 @@ function Step1BToolbar({
           className="px-2.5 py-1.5 rounded-xl bg-amber-700/90 hover:bg-amber-600 disabled:opacity-50 border border-amber-400/80 text-white font-bold text-xs shadow-sm"
         >
           {parkBusy ? '⏳ Parking...' : `🅿️ Park Unknowns (${activeUnknownCount})`}
+        </button>
+      )}
+      {isCurrentParkedBatch && batchSelectedSkus.length > 0 && typeof executeUnparkBatchCards === 'function' && (
+        <button
+          type="button"
+          disabled={Boolean(unparkBusy) || isCurrentLocked}
+          onClick={() => executeUnparkBatchCards({ batchName: currentBatchObj?.batchName || '_Parked_Unknowns', skus: batchSelectedSkus })}
+          title="Clear Unknown_Card & Needs_Review on valid selected cards so they are Ready to Commit"
+          className="px-2.5 py-1.5 rounded-xl bg-emerald-700/95 hover:bg-emerald-600 disabled:opacity-50 border border-emerald-400/80 text-white font-bold text-xs shadow-sm"
+        >
+          {unparkBusy ? '⏳ Unparking...' : `✅ Unpark / Mark Ready (${batchSelectedSkus.length})`}
         </button>
       )}
       {batchSelectedSkus.length > 0 && (
@@ -17722,6 +17735,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
   const [purgingComps, setPurgingComps] = useState(false);
 
   const [flaggingMismatch, setFlaggingMismatch] = useState(false);
+  const [togglingListingFp, setTogglingListingFp] = useState('');
   const [bindingUrl, setBindingUrl] = useState(false);
   const [unpinningMatch, setUnpinningMatch] = useState(false);
   const [removingMatch, setRemovingMatch] = useState(false);
@@ -17906,6 +17920,44 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       })
       .catch(() => {})
       .finally(() => setFlaggingMismatch(false));
+  };
+
+  const handleToggleDetailListingExclusion = (listing, bucket = 'active') => {
+    const skuUse = activeCopy?.sku;
+    if (!skuUse || !listing || togglingListingFp) return;
+    const fp = String(listing.listing_fingerprint || listing.url || listing.title || '');
+    setTogglingListingFp(fp);
+    const nextExcluded = !Boolean(listing.user_excluded);
+    fetch(`${NODE_API_BASE}/valuation/listing-exclusion`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku: skuUse,
+        stack_key: detail?.stack_key || undefined,
+        bucket,
+        listing,
+        excluded: nextExcluded,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (detail?.card_key || selectedCardKey) fetchDetail(detail?.card_key || selectedCardKey);
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          pushNotification(
+            nextExcluded ? 'Listing Excluded' : 'Listing Included',
+            `Recalculated ${skuUse} locally (0 network calls).`,
+            'Valuation',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Exclude Toggle Failed', res?.error || 'Could not update listing exclusion.', 'Valuation', 'warning');
+        }
+      })
+      .catch((e) => pushNotification('Exclude Toggle Error', e?.message || 'Network error', 'Valuation', 'error'))
+      .finally(() => setTogglingListingFp(''));
   };
 
   const openBindUrlModal = () => {
@@ -18761,16 +18813,114 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               </div>
             </div>
 
+            {/* ACTIVE LISTINGS — RANGE 2 (CLICKABLE LINKS & INCLUDE/EXCLUDE) */}
+            {Array.isArray(detail?.active_listings) && detail.active_listings.length > 0 && (() => {
+              const activeList = detail.active_listings;
+              const incActiveCnt = activeList.filter((a) => !a.user_excluded).length;
+              const exclActiveCnt = activeList.length - incActiveCnt;
+              const clRngD = detail?.current_listings_range || detail?.v2_valuation?.current_listings_range || {};
+              const recTiersD = detail?.recommended_list_prices || detail?.v2_valuation?.recommended_list_prices || {};
+              return (
+                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-bold text-sky-300">
+                        🏷️ Active Listings — Range 2 ({incActiveCnt} active{exclActiveCnt > 0 ? ` • ${exclActiveCnt} excluded` : ''})
+                      </h3>
+                      {clRngD.lowest_bin_usd != null && (
+                        <span className="px-2 py-0.5 rounded-full bg-sky-950 border border-sky-700 text-[10.5px] font-mono text-sky-200">
+                          Floor ${safeNum(clRngD.lowest_bin_usd, 0).toFixed(2)} • Med ${safeNum(clRngD.active_median_usd ?? clRngD.lowest_bin_usd, 0).toFixed(2)}
+                        </span>
+                      )}
+                      {detail?.str_pct != null && (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300">
+                          {Number(detail.str_pct).toFixed(0)}% STR • {detail.liquidity_tier || 'ILLIQUID'}
+                        </span>
+                      )}
+                    </div>
+                    {recTiersD.market_clearing_bin_obo_usd != null && (
+                      <div className="text-[11px] font-mono text-cyan-300">
+                        Tiers: A ${safeNum(recTiersD.quick_liquidation_usd, 0).toFixed(2)} • B ${safeNum(recTiersD.market_clearing_bin_obo_usd, 0).toFixed(2)} • C ${safeNum(recTiersD.patient_breakout_ask_usd, 0).toFixed(2)}
+                      </div>
+                    )}
+                  </div>
+                  <div className="overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-800">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                        <tr>
+                          <th className="p-2">Active Listing Title</th>
+                          <th className="p-2">Source</th>
+                          <th className="p-2 text-right">Qty</th>
+                          <th className="p-2 text-right">Total</th>
+                          <th className="p-2 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        {activeList.map((al, idx) => {
+                          const isExcl = Boolean(al.user_excluded);
+                          const fp = String(al.listing_fingerprint || al.url || al.title || idx);
+                          const srcRaw = String(al.source || 'ebay_browse').toLowerCase();
+                          const srcLabel = srcRaw === 'comc_rss' ? 'COMC Floor' : (srcRaw === 'comc_card_page' ? 'COMC Ask' : 'eBay BIN');
+                          const totP = al.total_price ?? ((Number(al.item_price || 0) + Number(al.shipping_price || 0)) || al.price);
+                          return (
+                            <tr key={`${fp}-${idx}`} className={isExcl ? 'opacity-50 bg-slate-950/60' : 'hover:bg-slate-900/60'}>
+                              <td className="p-2 max-w-[320px]">
+                                <div className={`truncate ${isExcl ? 'line-through text-slate-500' : 'text-slate-200'}`} title={al.title || ''}>
+                                  {al.url ? (
+                                    <a href={al.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold">
+                                      {al.title || 'Active Listing'} ↗
+                                    </a>
+                                  ) : (
+                                    <span>{al.title || 'Active Listing'}</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="p-2 whitespace-nowrap">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300">
+                                  {srcLabel}
+                                </span>
+                              </td>
+                              <td className="p-2 font-mono text-slate-400 text-right">{al.qty || 1}</td>
+                              <td className={`p-2 font-mono font-bold text-right whitespace-nowrap ${isExcl ? 'line-through text-slate-500' : 'text-sky-300'}`}>
+                                {fmtMoney(totP)}
+                              </td>
+                              <td className="p-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={togglingListingFp === fp}
+                                  onClick={() => handleToggleDetailListingExclusion(al, 'active')}
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                    isExcl
+                                      ? 'bg-emerald-950/80 hover:bg-emerald-900 border-emerald-700 text-emerald-200'
+                                      : 'bg-rose-950/70 hover:bg-rose-900 border-rose-700/80 text-rose-200'
+                                  }`}
+                                >
+                                  {togglingListingFp === fp ? '...' : (isExcl ? 'Include' : 'Exclude')}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* COMPARABLE SALES USED */}
             {(() => {
-              const compsUsedList = Array.isArray(detail?.comps_used) && detail.comps_used.length > 0
-                ? detail.comps_used
-                : (Array.isArray(lastRefreshDiag?.matched_comps) ? lastRefreshDiag.matched_comps : []);
+              const compsUsedList = (Array.isArray(detail?.accepted_comps) && detail.accepted_comps.length > 0)
+                ? detail.accepted_comps
+                : (Array.isArray(detail?.comps_used) && detail.comps_used.length > 0
+                    ? detail.comps_used
+                    : (Array.isArray(lastRefreshDiag?.matched_comps) ? lastRefreshDiag.matched_comps : []));
+              const includedCompsCnt = compsUsedList.filter((c) => !c.user_excluded).length;
               return (
                 <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <h3 className="text-sm font-bold text-white">📊 Comparable Sales Used ({compsUsedList.length})</h3>
+                      <h3 className="text-sm font-bold text-white">📊 Comparable Sales Used ({includedCompsCnt}{compsUsedList.length !== includedCompsCnt ? ` / ${compsUsedList.length}` : ''})</h3>
                       {detail?.match_kind && (
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-950 border border-sky-700 text-sky-200">
                           {detail.match_kind}
@@ -18781,7 +18931,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                       <a
                         href={detail.direct_url}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="px-2.5 py-1 rounded-lg bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 text-[11px] font-semibold"
                       >
                         Open Product Page ↗
@@ -18798,28 +18948,55 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                             <th className="p-2">Grade</th>
                             <th className="p-2">Price</th>
                             <th className="p-2">Source</th>
-                            <th className="p-2 text-right">Link</th>
+                            <th className="p-2 text-right">Link / Action</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/80">
-                          {compsUsedList.map((c, idx) => (
-                            <tr key={`${c.url || c.title || idx}-${idx}`} className="hover:bg-slate-900/60">
-                              <td className="p-2 text-slate-200 max-w-[320px] truncate" title={c.title || ''}>{c.title || 'Sold Listing'}</td>
-                              <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.date || '—'}</td>
-                              <td className="p-2 font-mono text-amber-300 whitespace-nowrap">{c.grade_bucket || c.bucket || 'Raw'}</td>
-                              <td className="p-2 font-mono font-bold text-emerald-300 whitespace-nowrap">{fmtMoney(c.price)}</td>
-                              <td className="p-2 text-slate-400 whitespace-nowrap">{c.source || c.source_name || 'SportsCardsPro'}</td>
-                              <td className="p-2 text-right whitespace-nowrap">
-                                {c.url ? (
-                                  <a href={c.url} target="_blank" rel="noreferrer" className="text-sky-400 hover:underline font-semibold">
-                                    Open Listing ↗
-                                  </a>
-                                ) : (
-                                  <span className="text-slate-600">—</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
+                          {compsUsedList.map((c, idx) => {
+                            const isExcl = Boolean(c.user_excluded);
+                            const fp = String(c.listing_fingerprint || c.url || c.title || idx);
+                            const pVal = c.item_price ?? c.price;
+                            return (
+                              <tr key={`${fp}-${idx}`} className={isExcl ? 'opacity-50 bg-slate-950/60' : 'hover:bg-slate-900/60'}>
+                                <td className={`p-2 max-w-[320px] truncate ${isExcl ? 'line-through text-slate-500' : 'text-slate-200'}`} title={c.title || ''}>
+                                  {c.url ? (
+                                    <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold">
+                                      {c.title || 'Sold Listing'}
+                                    </a>
+                                  ) : (
+                                    <span>{c.title || 'Sold Listing'}</span>
+                                  )}
+                                </td>
+                                <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.sale_date || c.date || '—'}</td>
+                                <td className="p-2 font-mono text-amber-300 whitespace-nowrap">{c.grade_bucket || c.bucket || 'Raw'}</td>
+                                <td className={`p-2 font-mono font-bold whitespace-nowrap ${isExcl ? 'line-through text-slate-500' : 'text-emerald-300'}`}>{fmtMoney(pVal)}</td>
+                                <td className="p-2 text-slate-400 whitespace-nowrap">{c.source || c.source_name || '130point / eBay'}</td>
+                                <td className="p-2 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-2">
+                                    {c.url ? (
+                                      <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-sky-400 hover:underline font-semibold">
+                                        Open ↗
+                                      </a>
+                                    ) : (
+                                      <span className="text-slate-600">—</span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={togglingListingFp === fp}
+                                      onClick={() => handleToggleDetailListingExclusion(c, 'sold')}
+                                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                        isExcl
+                                          ? 'bg-emerald-950/80 hover:bg-emerald-900 border-emerald-700 text-emerald-200'
+                                          : 'bg-rose-950/70 hover:bg-rose-900 border-rose-700/80 text-rose-200'
+                                      }`}
+                                    >
+                                      {togglingListingFp === fp ? '...' : (isExcl ? 'Include' : 'Exclude')}
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -18852,23 +19029,18 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                     {sourceLinksList.filter((s) => s.enabled !== false).map((src) => {
                       const hasQuote = Boolean(src.has_direct_quote);
-                      const href = src.direct_url || src.effective_url || src.url || src.search_url || src.base_url;
+                      const href = src.direct_url || src.effective_url || src.url || src.search_url || src.base_url || '';
                       const quoteParts = [];
                       if (src.raw_value != null && !Number.isNaN(Number(src.raw_value))) quoteParts.push(`Raw ${fmtMoney(src.raw_value)}`);
                       if (src.psa_value != null && !Number.isNaN(Number(src.psa_value))) quoteParts.push(`PSA ${fmtMoney(src.psa_value)}`);
                       if (src.bgs_value != null && !Number.isNaN(Number(src.bgs_value))) quoteParts.push(`BGS ${fmtMoney(src.bgs_value)}`);
-                      return (
-                        <a
-                          key={src.id}
-                          href={href}
-                          target="_blank"
-                          rel="noreferrer"
-                          className={`p-3 rounded-xl border transition flex flex-col justify-between gap-1.5 ${
-                            hasQuote
-                              ? 'bg-emerald-950/35 hover:bg-emerald-950/60 border-emerald-700/70 text-emerald-100'
-                              : 'bg-slate-950 hover:bg-slate-900 border-slate-700 text-sky-300'
-                          }`}
-                        >
+                      const cardCls = `p-3 rounded-xl border transition flex flex-col justify-between gap-1.5 ${
+                        hasQuote
+                          ? 'bg-emerald-950/35 hover:bg-emerald-950/60 border-emerald-700/70 text-emerald-100'
+                          : 'bg-slate-950 hover:bg-slate-900 border-slate-700 text-sky-300'
+                      }`;
+                      const innerCard = (
+                        <>
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-bold truncate">{src.name}</span>
                             <div className="flex items-center gap-1 shrink-0">
@@ -18878,7 +19050,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                                 </span>
                               )}
                               <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-                                {hasQuote ? 'Direct ↗' : 'Search ↗'}
+                                {href ? (hasQuote ? 'Direct ↗' : 'Search ↗') : 'v2 Model'}
                               </span>
                             </div>
                           </div>
@@ -18886,15 +19058,33 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                             <div className="text-[11px] font-mono font-bold text-emerald-300">
                               {quoteParts.join(' • ')}
                               {Number(src.comp_count || 0) > 0 && (
-                                <span className="ml-1.5 text-[10px] text-slate-400 font-normal">({src.comp_count} comps)</span>
+                                <span className="ml-1.5 text-[10px] text-slate-400 font-normal">({src.comp_count})</span>
+                              )}
+                              {src.note && (
+                                <span className="ml-1.5 text-[10px] text-slate-400 font-normal">• {src.note}</span>
                               )}
                             </div>
                           ) : (
                             <div className="text-[11px] text-slate-400">
-                              {hasQuote ? 'Verified direct card page' : `Search ${src.source_type || 'comp'} listings`}
+                              {src.note || (hasQuote ? 'Verified direct card page' : `Search ${src.source_type || 'comp'} listings`)}
                             </div>
                           )}
+                        </>
+                      );
+                      return href ? (
+                        <a
+                          key={src.id}
+                          href={href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={cardCls}
+                        >
+                          {innerCard}
                         </a>
+                      ) : (
+                        <div key={src.id} className={cardCls}>
+                          {innerCard}
+                        </div>
                       );
                     })}
                   </div>
@@ -23204,6 +23394,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const [showVetoed, setShowVetoed] = useState(true);
   const [billing402Error, setBilling402Error] = useState(null);
   const [resettingCircuit, setResettingCircuit] = useState(false);
+  const [togglingListingFp, setTogglingListingFp] = useState('');
 
   const sku = String(target?.sku || target?.card?.SKU || '').trim();
   const batchName = String(target?.batchName || target?.card?._BatchName || '').trim();
@@ -23351,8 +23542,52 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
       .finally(() => setApplyingTier(false));
   };
 
+  const handleToggleListingExclusion = (listing, bucket = 'active') => {
+    if (!sku || !listing || togglingListingFp) return;
+    const fp = String(listing.listing_fingerprint || listing.url || listing.title || '');
+    setTogglingListingFp(fp);
+    const nextExcluded = !Boolean(listing.user_excluded);
+    fetch(`${NODE_API_BASE}/valuation/listing-exclusion`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku,
+        stack_key: audit?.stack_key || undefined,
+        batch_name: batchName || undefined,
+        bucket,
+        listing,
+        excluded: nextExcluded,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (res.audit) {
+            setAudit((prev) => ({ ...(prev || {}), ...res.audit }));
+          } else {
+            fetchAudit();
+          }
+          if (onValuationUpdated) onValuationUpdated(res);
+          pushNotification(
+            nextExcluded ? 'Listing Excluded' : 'Listing Included',
+            `Recalculated SKU ${sku} locally (0 network calls).`,
+            'Valuation',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Exclude Toggle Failed', res?.error || 'Could not update listing exclusion.', 'Valuation', 'warning');
+        }
+      })
+      .catch((e) => pushNotification('Exclude Toggle Error', e?.message || 'Network error', 'Valuation', 'error'))
+      .finally(() => setTogglingListingFp(''));
+  };
+
   const cardObj = audit?.card || target?.card || {};
   const accepted = Array.isArray(audit?.accepted_comps) ? audit.accepted_comps : [];
+  const activeListings = Array.isArray(audit?.active_listings) ? audit.active_listings : [];
+  const v2SourceRows = Array.isArray(audit?.v2_source_rows) ? audit.v2_source_rows : [];
+  const valHistory = Array.isArray(audit?.valuation_history) ? audit.valuation_history : [];
   const vetoed = Array.isArray(audit?.vetoed_comps) ? audit.vetoed_comps : [];
   const lateralComps = Array.isArray(audit?.lateral_comps) ? audit.lateral_comps : (Array.isArray(audit?.ai_deep_comp?.lateral_comps) ? audit.ai_deep_comp.lateral_comps : []);
   const rationale = audit?.rationale || audit?.ai_deep_comp?.rationale || audit?.ai_escalation?.ai_output?.comp_audit_notes || '';
@@ -23860,9 +24095,87 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
               </div>
             )}
 
+            {/* ACTIVE LISTINGS — RANGE 2 (CLICKABLE LINKS & INCLUDE/EXCLUDE) */}
+            {activeListings.length > 0 && (() => {
+              const incAct = activeListings.filter((a) => !a.user_excluded).length;
+              const excAct = activeListings.length - incAct;
+              return (
+                <div className="space-y-1.5">
+                  <div className="font-bold text-sky-300">
+                    🏷️ Active Listings — Range 2 ({incAct} active{excAct > 0 ? ` • ${excAct} excluded` : ''})
+                  </div>
+                  <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/80 max-h-56 overflow-y-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-slate-900 text-slate-400 sticky top-0">
+                        <tr>
+                          <th className="p-2">Active Listing Title</th>
+                          <th className="p-2">Source</th>
+                          <th className="p-2 text-right">Qty</th>
+                          <th className="p-2 text-right">Total</th>
+                          <th className="p-2 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        {activeListings.map((al, idx) => {
+                          const isExcl = Boolean(al.user_excluded);
+                          const fp = String(al.listing_fingerprint || al.url || al.title || idx);
+                          const srcRaw = String(al.source || 'ebay_browse').toLowerCase();
+                          const srcLabel = srcRaw === 'comc_rss' ? 'COMC Floor' : (srcRaw === 'comc_card_page' ? 'COMC Ask' : 'eBay BIN');
+                          const totP = al.total_price ?? ((Number(al.item_price || 0) + Number(al.shipping_price || 0)) || al.price);
+                          return (
+                            <tr key={`${fp}-${idx}`} className={isExcl ? 'opacity-50 bg-slate-950/60' : ''}>
+                              <td className="p-2 max-w-xs">
+                                <div className={`truncate ${isExcl ? 'line-through text-slate-500' : ''}`} title={al.title || ''}>
+                                  {al.url ? (
+                                    <a href={al.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold">
+                                      {al.title || al.url} ↗
+                                    </a>
+                                  ) : (
+                                    <span className="text-slate-200">{al.title || 'Active Listing'}</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="p-2 whitespace-nowrap">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-300">
+                                  {srcLabel}
+                                </span>
+                              </td>
+                              <td className="p-2 font-mono text-slate-400 text-right">{al.qty || 1}</td>
+                              <td
+                                className={`p-2 font-mono font-bold text-right whitespace-nowrap ${isExcl ? 'line-through text-slate-500' : 'text-sky-300'}`}
+                                title={al.shipping_price ? `Item $${safeNum(al.item_price, 0).toFixed(2)} + Ship $${safeNum(al.shipping_price, 0).toFixed(2)}` : ''}
+                              >
+                                ${safeNum(totP, 0).toFixed(2)}
+                              </td>
+                              <td className="p-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={togglingListingFp === fp}
+                                  onClick={() => handleToggleListingExclusion(al, 'active')}
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                    isExcl
+                                      ? 'bg-emerald-950/80 hover:bg-emerald-900 border-emerald-700 text-emerald-200'
+                                      : 'bg-rose-950/70 hover:bg-rose-900 border-rose-700/80 text-rose-200'
+                                  }`}
+                                >
+                                  {togglingListingFp === fp ? '...' : (isExcl ? 'Include' : 'Exclude')}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* ACCEPTED SOLD COMPS TABLE */}
             <div className="space-y-1.5">
-              <div className="font-bold text-emerald-300">✓ Accepted Sold Comps ({accepted.length})</div>
+              <div className="font-bold text-emerald-300">
+                ✓ Accepted Sold Comps ({accepted.filter((c) => !c.user_excluded).length}{accepted.some((c) => c.user_excluded) ? ` / ${accepted.length}` : ''})
+              </div>
               {accepted.length === 0 ? (
                 <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-slate-400 text-[11px]">
                   No direct verified sold comps cached yet — priced via {audit?.fallback_tier || 'IVal / Policy Floor'} or click Force Refresh / AI Valuation above.
@@ -23876,19 +24189,22 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                         <th className="p-2">Sale Date</th>
                         <th className="p-2 text-right">Item Price</th>
                         <th className="p-2 text-right">Weight</th>
+                        <th className="p-2 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/80">
                       {accepted.map((c, idx) => {
                         const link = c.url || c.link || '';
+                        const isExcl = Boolean(c.user_excluded);
+                        const fp = String(c.listing_fingerprint || link || c.title || idx);
                         const vKey = String(c.venue || c.source || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
                         const bpNote = VENUE_BP_LABELS[vKey];
                         return (
-                          <tr key={idx}>
+                          <tr key={`${fp}-${idx}`} className={isExcl ? 'opacity-50 bg-slate-950/60' : ''}>
                             <td className="p-2 max-w-xs">
-                              <div className="truncate">
+                              <div className={`truncate ${isExcl ? 'line-through text-slate-500' : ''}`}>
                                 {link ? (
-                                  <a href={link} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline font-semibold">{c.title || link}</a>
+                                  <a href={link} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold">{c.title || link} ↗</a>
                                 ) : (
                                   <span className="text-slate-200">{c.title || 'Sold Comp'}</span>
                                 )}
@@ -23900,8 +24216,22 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                               )}
                             </td>
                             <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.sale_date || c.date || '—'}</td>
-                            <td className="p-2 font-mono font-bold text-emerald-300 text-right">${safeNum(c.item_price ?? c.price, 0).toFixed(2)}</td>
+                            <td className={`p-2 font-mono font-bold text-right ${isExcl ? 'line-through text-slate-500' : 'text-emerald-300'}`}>${safeNum(c.item_price ?? c.price, 0).toFixed(2)}</td>
                             <td className="p-2 font-mono text-slate-400 text-right">{safeNum(c.recency_weight ?? c.weight, 1.0).toFixed(2)}×</td>
+                            <td className="p-2 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={togglingListingFp === fp}
+                                onClick={() => handleToggleListingExclusion(c, 'sold')}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                  isExcl
+                                    ? 'bg-emerald-950/80 hover:bg-emerald-900 border-emerald-700 text-emerald-200'
+                                    : 'bg-rose-950/70 hover:bg-rose-900 border-rose-700/80 text-rose-200'
+                                }`}
+                              >
+                                {togglingListingFp === fp ? '...' : (isExcl ? 'Include' : 'Exclude')}
+                              </button>
+                            </td>
                           </tr>
                         );
                       })}
@@ -23960,6 +24290,73 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                 )
               )}
             </div>
+
+            {/* BOTTOM VALUATIONS / SOURCES & HISTORY SNAPSHOTS */}
+            {(v2SourceRows.length > 0 || valHistory.length > 0) && (
+              <div className="space-y-2.5 pt-1 border-t border-slate-800">
+                {v2SourceRows.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-bold text-cyan-300">🔗 v2 Valuation Sources ({v2SourceRows.length})</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {v2SourceRows.map((src) => {
+                        const href = src.direct_url || src.effective_url || src.url || '';
+                        const inner = (
+                          <>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="font-bold text-slate-100 truncate">{src.name}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[9.5px] font-mono text-slate-300 shrink-0">
+                                {src.match_kind || 'v2'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-mono font-bold text-emerald-300">
+                              {src.raw_value != null ? `$${safeNum(src.raw_value, 0).toFixed(2)}` : '—'}
+                              {Number(src.comp_count || 0) > 0 && <span className="ml-1.5 text-[10px] text-slate-400 font-normal">({src.comp_count})</span>}
+                              {src.note && <span className="ml-1.5 text-[10px] text-slate-400 font-normal">• {src.note}</span>}
+                            </div>
+                          </>
+                        );
+                        return href ? (
+                          <a key={src.id} href={href} target="_blank" rel="noopener noreferrer" className="p-2 rounded-xl bg-emerald-950/30 hover:bg-emerald-950/50 border border-emerald-700/60 flex flex-col gap-1">
+                            {inner}
+                          </a>
+                        ) : (
+                          <div key={src.id} className="p-2 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col gap-1">
+                            {inner}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                {valHistory.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-bold text-slate-300">📈 Valuation History ({valHistory.length})</div>
+                    <div className="overflow-x-auto max-h-40 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80">
+                      <table className="w-full text-left text-[10.5px]">
+                        <thead className="bg-slate-900 text-slate-400 sticky top-0">
+                          <tr>
+                            <th className="p-1.5">Date</th>
+                            <th className="p-1.5">Raw</th>
+                            <th className="p-1.5">List</th>
+                            <th className="p-1.5">Source</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/80">
+                          {valHistory.slice().reverse().slice(0, 10).map((h, i) => (
+                            <tr key={`${h.timestamp || i}-${i}`}>
+                              <td className="p-1.5 font-mono text-slate-400">{String(h.timestamp || '').slice(0, 10) || '—'}</td>
+                              <td className="p-1.5 font-mono text-emerald-300">{h.raw_value != null ? `$${safeNum(h.raw_value, 0).toFixed(2)}` : '—'}</td>
+                              <td className="p-1.5 font-mono text-sky-300">{h.active_value != null ? `$${safeNum(h.active_value, 0).toFixed(2)}` : '—'}</td>
+                              <td className="p-1.5 text-slate-300 truncate max-w-[180px]" title={h.note || h.source || ''}>{h.source || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </>
         )}
       </div>
@@ -24052,6 +24449,16 @@ function TwoPhaseCommitActionGroup({
   const parkedRemainingCount = isSingleParkedTarget
     ? Math.max(0, Number(parkedBatchObj?.cardCount || 0) - parkedReadyCount)
     : 0;
+  const parkedBlockerTooltip = (() => {
+    if (!isSingleParkedTarget) return '';
+    const bMap = parkedBatchObj?.blockersBySku;
+    if (!bMap || typeof bMap !== 'object') return '';
+    const entries = Object.entries(bMap).filter(([, reasons]) => Array.isArray(reasons) && reasons.length > 0);
+    if (entries.length === 0) return '';
+    const lines = entries.slice(0, 12).map(([skuKey, reasons]) => `${skuKey}: ${reasons.join(', ')}`);
+    if (entries.length > 12) lines.push(`...and ${entries.length - 12} more`);
+    return `Parked blockers:\n${lines.join('\n')}`;
+  })();
   const lockedTargetBatches = targetBatchObjs.filter((b) => Boolean(b.isLockedByScanIngest));
   const allLockedBatches = committableNonParkedBatches.filter((b) => Boolean(b.isLockedByScanIngest));
 
@@ -24299,8 +24706,8 @@ function TwoPhaseCommitActionGroup({
         title={
           isSingleParkedTarget
             ? parkedReadyCount > 0
-              ? `Commit ${parkedReadyCount} confirmed ready card(s) to Inventory.csv (preserving their Original_Batch) and keep ${parkedRemainingCount} card(s) parked`
-              : 'Download missing TCDB sets, run Re-Identify, and confirm cards in _Parked_Unknowns to commit them'
+              ? `Commit ${parkedReadyCount} confirmed ready card(s) to Inventory.csv (preserving their Original_Batch) and keep ${parkedRemainingCount} card(s) parked${parkedBlockerTooltip ? `\n\n${parkedBlockerTooltip}` : ''}`
+              : (parkedBlockerTooltip || 'Download missing TCDB sets, run Re-Identify, and confirm cards in _Parked_Unknowns to commit them')
             : lockedTargetBatches.length > 0
             ? `🔒 Locked by active scan_ingest: ${lockedTargetBatches.map((b) => b.batchName).join(', ')}`
             : batchActionLock === 'clearing'
@@ -29337,6 +29744,7 @@ function App() {
   const [stackBusyBySku, setStackBusyBySku] = useState({});
   const [restackBusy, setRestackBusy] = useState(false);
   const [parkBusy, setParkBusy] = useState(false);
+  const [unparkBusy, setUnparkBusy] = useState(false);
   const [cardSightBusyKey, setCardSightBusyKey] = useState('');
   const mainScrollRef = useRef(null);
 
@@ -29709,6 +30117,54 @@ function App() {
       })
       .finally(() => {
         setParkBusy(false);
+      });
+  }, []);
+
+  const executeUnparkBatchCards = useCallback((opts = {}) => {
+    const cleanBn = String(opts.batchName || '_Parked_Unknowns').trim() || '_Parked_Unknowns';
+    const skuList = Array.isArray(opts.skus) ? opts.skus.map((s) => String(s || '').trim()).filter(Boolean) : [];
+    if (skuList.length === 0) return Promise.resolve(false);
+    setUnparkBusy(true);
+    return fetch(`${NODE_API_BASE}/batches/unpark`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        batch_name: cleanBn,
+        skus: skuList,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.success) {
+          setBatchSelectedSkus([]);
+          if (Array.isArray(res.batches)) {
+            setBatches(sortBatchesStatically(res.batches));
+          } else {
+            loadBatchesFromDisk(activeBatchNameRef.current || cleanBn, { manualRefresh: true });
+          }
+          const uCnt = Number(res.unparked_count || 0);
+          const sCnt = Number(res.skipped_count || 0);
+          const skipDetail = Array.isArray(res.skipped) && res.skipped.length > 0
+            ? ` Skipped ${sCnt}: ${res.skipped.slice(0, 3).map((x) => `${x.sku} (${(x.reasons || []).join('/')})`).join('; ')}`
+            : '';
+          pushNotification(
+            uCnt > 0 ? `✅ Marked ${uCnt} Card${uCnt === 1 ? '' : 's'} Ready` : '⚠️ No Cards Unparked',
+            `${uCnt > 0 ? `Unparked ${uCnt} card(s) in '${cleanBn}' (${Number(res.readyCount || 0)} ready).` : 'Selected cards still need valid Set, Card #, and Player.'}${skipDetail}`,
+            'Batch',
+            uCnt > 0 ? 'success' : 'warning',
+            { toastOnly: sCnt === 0 }
+          );
+          return res;
+        }
+        pushNotification('Unpark Failed', res?.error || 'Could not unpark selected cards.', 'Batch', 'error');
+        return false;
+      })
+      .catch((err) => {
+        pushNotification('Unpark Error', err?.message || 'Network error unparking cards.', 'Batch', 'error');
+        return false;
+      })
+      .finally(() => {
+        setUnparkBusy(false);
       });
   }, []);
 
@@ -35333,11 +35789,11 @@ function App() {
   };
 
   const navExpanded = navPinned || navHovered;
-  const isDevCodeEnv = String(sandboxStatus?.code_env || '').toLowerCase() === 'dev';
+  const appModeNorm = String(sandboxStatus?.app_mode || 'prod').toLowerCase();
+  const isDevCodeEnv = String(sandboxStatus?.code_env || 'prod').toLowerCase() === 'dev';
   const isSandboxActive = Boolean(
-    sandboxStatus?.sandbox_active ||
-    sandboxStatus?.app_mode === 'sandbox' ||
-    String(sandboxStatus?.data_mode || '').toLowerCase() === 'sandbox'
+    appModeNorm === 'sandbox' ||
+    (appModeNorm !== 'prod' && (sandboxStatus?.sandbox_active || String(sandboxStatus?.data_mode || '').toLowerCase() === 'sandbox'))
   );
   const showEnvBanner = isDevCodeEnv || isSandboxActive;
   const activeSandboxRootLabel = sandboxStatus?.sandbox_root || sandboxStatus?.app_dir || '';
@@ -38043,6 +38499,8 @@ function App() {
                           executeDeleteBatchCards={executeDeleteBatchCards}
                           executeParkBatchCards={executeParkBatchCards}
                           parkBusy={parkBusy}
+                          executeUnparkBatchCards={executeUnparkBatchCards}
+                          unparkBusy={unparkBusy}
                           onReviewHoldoutsFirst={(scopeMode) => {
                             setGuidedScopeMode(scopeMode || 'selected_or_flagged');
                             setGuidedPage(1);
@@ -39411,6 +39869,17 @@ function App() {
                             className="px-2.5 py-1 rounded-xl bg-amber-950/90 hover:bg-amber-800 disabled:opacity-50 border border-amber-600/75 text-amber-200 font-bold text-xs"
                           >
                             {parkBusy ? '⏳ Parking...' : `🅿️ Park Selected (${batchSelectedSkus.length})`}
+                          </button>
+                        )}
+                        {!gIsAll && currentBatchObj?.batchName === '_Parked_Unknowns' && batchSelectedSkus.length > 0 && typeof executeUnparkBatchCards === 'function' && (
+                          <button
+                            type="button"
+                            disabled={Boolean(unparkBusy)}
+                            onClick={() => executeUnparkBatchCards({ batchName: '_Parked_Unknowns', skus: batchSelectedSkus })}
+                            title="Clear Unknown_Card & Needs_Review on valid selected cards so they are Ready to Commit"
+                            className="px-2.5 py-1 rounded-xl bg-emerald-700/95 hover:bg-emerald-600 disabled:opacity-50 border border-emerald-400/80 text-white font-bold text-xs shadow"
+                          >
+                            {unparkBusy ? '⏳ Unparking...' : `✅ Unpark / Mark Ready (${batchSelectedSkus.length})`}
                           </button>
                         )}
                       </div>

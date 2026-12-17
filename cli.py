@@ -4238,6 +4238,15 @@ def execute_valuation_pricing_workflow(
                     cur_m.update(ext_u)
                     fresh_meta[sk_s] = cur_m
                 atomic_write_text(meta_p, json.dumps(fresh_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            try:
+                from Core.valuation_store import record_v2_valuation_history_snapshot
+
+                for fr in final_results:
+                    sk_h = str(fr.get("SKU") or "").strip()
+                    if sk_h:
+                        record_v2_valuation_history_snapshot(sk_h, fr, fr, note="v2 Price Refresh")
+            except Exception:
+                pass
 
         return {
             "ok": True,
@@ -4372,6 +4381,15 @@ def execute_valuation_pricing_workflow(
         else:
             merge_inventory_updates_by_sku(upd_df.loc[selected_indices], baseline_df=orig_inv_df.loc[selected_indices])
         upsert_inventory_valuation_meta(meta_updates_by_sku, meta_sidecar_path)
+        try:
+            from Core.valuation_store import record_v2_valuation_history_snapshot
+
+            for fr in final_results:
+                sk_h = str(fr.get("SKU") or "").strip()
+                if sk_h:
+                    record_v2_valuation_history_snapshot(sk_h, fr, fr, note="v2 Price Refresh")
+        except Exception:
+            pass
 
     return {
         "ok": True,
