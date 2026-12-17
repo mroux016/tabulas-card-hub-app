@@ -1079,6 +1079,125 @@ def ensure_active_market_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+_V2_CARD_AUDIT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("schema_version", "INTEGER NOT NULL DEFAULT 2"),
+    ("sold_low_usd", "REAL"),
+    ("sold_median_usd", "REAL"),
+    ("sold_high_usd", "REAL"),
+    ("sold_stale_warning", "INTEGER NOT NULL DEFAULT 0"),
+    ("active_floor_usd", "REAL"),
+    ("active_median_usd", "REAL"),
+    ("active_high_usd", "REAL"),
+    ("tier_a_usd", "REAL"),
+    ("tier_b_usd", "REAL"),
+    ("tier_c_usd", "REAL"),
+    ("liquidity_tier", "TEXT NOT NULL DEFAULT ''"),
+    ("str_pct", "REAL"),
+    ("pop_dilution_risk", "TEXT NOT NULL DEFAULT ''"),
+    ("gyr_ratio", "REAL"),
+    ("ival_usd", "REAL"),
+    ("fallback_tier", "TEXT NOT NULL DEFAULT ''"),
+    ("v2_payload_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
+
+def ensure_v2_valuation_schema(conn: sqlite3.Connection) -> None:
+    """
+    Idempotently creates v2 Valuation Engine tables (`player_thesaurus_clusters`,
+    `player_benchmark_medians`, `ai_token_budget_ledger`, `slab_squatch_ingest_log`)
+    and applies additive v2 columns to `card_valuation_audit`.
+    """
+    ensure_active_market_schema(conn)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS card_valuation_audit (
+            sku TEXT PRIMARY KEY,
+            stack_key TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            audit_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS player_thesaurus_clusters (
+            player_norm       TEXT PRIMARY KEY,
+            display_name      TEXT NOT NULL,
+            sport             TEXT NOT NULL DEFAULT 'Baseball',
+            position_group    TEXT NOT NULL,
+            career_stage      TEXT NOT NULL,
+            cluster_id        TEXT NOT NULL,
+            hobby_tier        TEXT NOT NULL,
+            liquid_anchor_usd REAL NOT NULL DEFAULT 0.0,
+            peers_json        TEXT NOT NULL DEFAULT '[]',
+            source            TEXT NOT NULL DEFAULT 'local_inventory',
+            updated_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_thesaurus_pos_cluster
+            ON player_thesaurus_clusters(sport, position_group, cluster_id);
+
+        CREATE TABLE IF NOT EXISTS player_benchmark_medians (
+            benchmark_key     TEXT PRIMARY KEY,
+            player_norm       TEXT NOT NULL,
+            sport             TEXT NOT NULL DEFAULT 'Baseball',
+            brand_tier        TEXT NOT NULL,
+            card_class        TEXT NOT NULL,
+            serial_bucket     TEXT NOT NULL,
+            median_usd        REAL NOT NULL,
+            p25_usd           REAL,
+            p75_usd           REAL,
+            sample_count      INTEGER NOT NULL DEFAULT 0,
+            updated_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bench_player_brand
+            ON player_benchmark_medians(player_norm, brand_tier, card_class);
+
+        CREATE TABLE IF NOT EXISTS ai_token_budget_ledger (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            day_key           TEXT NOT NULL,
+            month_key         TEXT NOT NULL,
+            sku               TEXT NOT NULL DEFAULT '',
+            stack_key         TEXT NOT NULL DEFAULT '',
+            model_id          TEXT NOT NULL,
+            thinking_level    TEXT NOT NULL,
+            task_kind         TEXT NOT NULL,
+            input_tokens      INTEGER NOT NULL DEFAULT 0,
+            cached_tokens     INTEGER NOT NULL DEFAULT 0,
+            output_tokens     INTEGER NOT NULL DEFAULT 0,
+            thought_tokens    INTEGER NOT NULL DEFAULT 0,
+            grounding_queries INTEGER NOT NULL DEFAULT 0,
+            est_cost_usd      REAL NOT NULL DEFAULT 0.0,
+            escalated_from    TEXT NOT NULL DEFAULT '',
+            created_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_ledger_day
+            ON ai_token_budget_ledger(day_key, model_id);
+        CREATE INDEX IF NOT EXISTS idx_ai_ledger_month
+            ON ai_token_budget_ledger(month_key, model_id);
+
+        CREATE TABLE IF NOT EXISTS slab_squatch_ingest_log (
+            ingest_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_name       TEXT NOT NULL,
+            source_hash       TEXT NOT NULL UNIQUE,
+            set_name          TEXT NOT NULL,
+            release_year      INTEGER,
+            subsets_parsed    INTEGER NOT NULL DEFAULT 0,
+            anchors_derived   INTEGER NOT NULL DEFAULT 0,
+            status            TEXT NOT NULL DEFAULT 'completed',
+            summary_json      TEXT NOT NULL DEFAULT '{}',
+            ingested_at       TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_slabsquatch_set
+            ON slab_squatch_ingest_log(set_name, ingested_at);
+        """
+    )
+
+    existing_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(card_valuation_audit)").fetchall()
+    }
+    for col_name, col_def in _V2_CARD_AUDIT_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE card_valuation_audit ADD COLUMN {col_name} {col_def}")
+
+
 @contextmanager
 def _connect_valuation_cache(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Connection]:
     target = get_valuation_cache_db_path(db_path)
@@ -1089,7 +1208,7 @@ def _connect_valuation_cache(db_path: Optional[Path | str] = None) -> Iterator[s
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
-        ensure_active_market_schema(conn)
+        ensure_v2_valuation_schema(conn)
         yield conn
         conn.commit()
     except Exception:
@@ -1297,3 +1416,179 @@ def can_spend_daily_api_budget(
     status = get_daily_api_usage(provider, day_key=day_key, daily_limit=daily_limit, db_path=db_path)
     need = max(int(count), 1)
     return (status["remaining"] >= need, status)
+
+
+# ==============================================================================
+# SLABSQUATCH / PRINT-RUN GUIDE INGEST LOG (valuation_cache.sqlite3)
+# ==============================================================================
+def has_slabsquatch_source_hash(
+    source_hash: str,
+    *,
+    db_path: Optional[Path | str] = None,
+) -> bool:
+    """Returns True if `source_hash` was already recorded in `slab_squatch_ingest_log`."""
+    h_clean = _clean_str(source_hash).lower()
+    if not h_clean:
+        return False
+    with _connect_valuation_cache(db_path) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM slab_squatch_ingest_log WHERE source_hash = ? LIMIT 1",
+            (h_clean,),
+        ).fetchone()
+        return row is not None
+
+
+def record_slabsquatch_ingest(
+    source_name: str,
+    source_hash: str,
+    set_name: str,
+    *,
+    release_year: Optional[int] = None,
+    subsets_parsed: int = 0,
+    anchors_derived: int = 0,
+    status: str = "completed",
+    summary: Optional[Mapping[str, Any]] = None,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Idempotently records a SlabSquatch / print-run guide ingest event by `source_hash`."""
+    h_clean = _clean_str(source_hash).lower()
+    if not h_clean:
+        raise ValueError("source_hash must be a non-empty string")
+    s_name = _clean_str(source_name) or "unknown"
+    set_clean = _clean_str(set_name) or "Unknown Set"
+    rel_year = int(release_year) if release_year is not None else None
+    now_s = _now_iso()
+    summary_str = json.dumps(dict(summary or {}), ensure_ascii=False)
+
+    with _connect_valuation_cache(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO slab_squatch_ingest_log (
+                source_name, source_hash, set_name, release_year,
+                subsets_parsed, anchors_derived, status, summary_json, ingested_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_hash) DO UPDATE SET
+                source_name = excluded.source_name,
+                set_name = excluded.set_name,
+                release_year = excluded.release_year,
+                subsets_parsed = excluded.subsets_parsed,
+                anchors_derived = excluded.anchors_derived,
+                status = excluded.status,
+                summary_json = excluded.summary_json,
+                ingested_at = excluded.ingested_at
+            """,
+            (
+                s_name,
+                h_clean,
+                set_clean,
+                rel_year,
+                max(0, int(subsets_parsed or 0)),
+                max(0, int(anchors_derived or 0)),
+                _clean_str(status) or "completed",
+                summary_str,
+                now_s,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM slab_squatch_ingest_log WHERE source_hash = ?",
+            (h_clean,),
+        ).fetchone()
+        return dict(row) if row else {
+            "source_name": s_name,
+            "source_hash": h_clean,
+            "set_name": set_clean,
+            "release_year": rel_year,
+            "subsets_parsed": int(subsets_parsed or 0),
+            "anchors_derived": int(anchors_derived or 0),
+            "status": _clean_str(status) or "completed",
+            "ingested_at": now_s,
+        }
+
+
+def list_slabsquatch_ingests(
+    limit: int = 50,
+    *,
+    set_name: str = "",
+    db_path: Optional[Path | str] = None,
+) -> list[dict[str, Any]]:
+    """Lists recent `slab_squatch_ingest_log` entries newest-first."""
+    lim = max(1, min(500, int(limit or 50)))
+    set_clean = _clean_str(set_name)
+    with _connect_valuation_cache(db_path) as conn:
+        if set_clean:
+            rows = conn.execute(
+                "SELECT * FROM slab_squatch_ingest_log WHERE lower(set_name) = lower(?) "
+                "ORDER BY ingest_id DESC LIMIT ?",
+                (set_clean, lim),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM slab_squatch_ingest_log ORDER BY ingest_id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["summary"] = json.loads(item.get("summary_json") or "{}")
+            except Exception:
+                item["summary"] = {}
+            out.append(item)
+        return out
+
+
+def get_v2_audit_summaries_by_skus(
+    skus: Sequence[str],
+    *,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Fast, read-only bulk lookup of v2 valuation summary columns from `card_valuation_audit`
+    for Inventory / Values & Comps table enrichment (never performs network/AI calls).
+    """
+    clean_skus = [_clean_str(s) for s in (skus or ()) if _clean_str(s)]
+    if not clean_skus:
+        return {}
+    target_db = get_valuation_cache_db_path(db_path)
+    if not target_db.is_file():
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    with _connect_valuation_cache(target_db) as conn:
+        for i in range(0, len(clean_skus), 500):
+            chunk = clean_skus[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT sku, updated_at,
+                       sold_low_usd, sold_median_usd, sold_high_usd, sold_stale_warning,
+                       active_floor_usd, active_median_usd, active_high_usd,
+                       tier_a_usd, tier_b_usd, tier_c_usd, liquidity_tier, str_pct,
+                       pop_dilution_risk, gyr_ratio, ival_usd, fallback_tier
+                FROM card_valuation_audit
+                WHERE sku IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[str(r["sku"])] = {
+                    "sold_low_usd": r["sold_low_usd"],
+                    "sold_median_usd": r["sold_median_usd"],
+                    "sold_high_usd": r["sold_high_usd"],
+                    "sold_stale_warning": bool(r["sold_stale_warning"]),
+                    "active_floor_usd": r["active_floor_usd"],
+                    "active_median_usd": r["active_median_usd"],
+                    "active_high_usd": r["active_high_usd"],
+                    "tier_a_usd": r["tier_a_usd"],
+                    "tier_b_usd": r["tier_b_usd"],
+                    "tier_c_usd": r["tier_c_usd"],
+                    "liquidity_tier": str(r["liquidity_tier"] or ""),
+                    "str_pct": r["str_pct"],
+                    "pop_dilution_risk": str(r["pop_dilution_risk"] or ""),
+                    "gyr_ratio": r["gyr_ratio"],
+                    "ival_usd": r["ival_usd"],
+                    "fallback_tier": str(r["fallback_tier"] or ""),
+                    "audit_updated_at": str(r["updated_at"] or ""),
+                }
+    return out

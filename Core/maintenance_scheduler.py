@@ -804,11 +804,41 @@ def _default_task_runner(
         return bool(res.get("ok")), str(res.get("message") or "Housekeeping complete.")
 
     if task_id == "refresh_pack_odds":
-        from Core.pack_odds_engine import refresh_all_pack_odds
+        from Core.pack_odds_engine import (
+            DEFAULT_PENDING_REMINDER_HOURS,
+            refresh_all_pack_odds,
+            scan_and_ingest_slabsquatch_folder,
+        )
+
+        t_cfg = task_cfg if isinstance(task_cfg, dict) else {}
+        rem_h = float(t_cfg.get("pending_reminder_hours") or DEFAULT_PENDING_REMINDER_HOURS)
+        gd_dir = t_cfg.get("slabsquatch_gdrive_dir")
+
+        etl_note = ""
+        try:
+            etl_res = scan_and_ingest_slabsquatch_folder(
+                gdrive_dir=gd_dir,
+                pending_reminder_hours=rem_h,
+                now=now,
+            )
+            ing_n = int((etl_res or {}).get("files_ingested", 0) or 0)
+            res_n = len((etl_res or {}).get("pending_resolved") or [])
+            rem_n = len((etl_res or {}).get("pending_reminders") or [])
+            parts: list[str] = []
+            if ing_n > 0:
+                parts.append(f"ingested {ing_n} file(s)")
+            if res_n > 0:
+                parts.append(f"resolved {res_n} pending stub(s)")
+            if rem_n > 0:
+                parts.append(f"emitted {rem_n} >48h reminder(s)")
+            if parts:
+                etl_note = f" (SlabSquatch ETL: {', '.join(parts)})"
+        except Exception:
+            etl_note = ""
 
         _emit("Refreshing Set_Pack_Odds.json & Set_Pack_Odds.csv...")
         res = refresh_all_pack_odds(fetch_online=False)
-        msg = str(res.get("message") or "Refreshed pack odds & card counts.")
+        msg = f"{str(res.get('message') or 'Refreshed pack odds & card counts.')}{etl_note}"
         _emit(msg)
         return bool(res.get("success", True)), msg
 

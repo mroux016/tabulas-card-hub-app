@@ -1798,6 +1798,7 @@ def _build_undo_memory_server_context() -> dict:
 _INV_META_MTIME_CACHE = {"mtime": -1.0, "map": {}}
 _DEFAULT_VALUATION_TRANSPORT = None
 _DEFAULT_AI_COMP_TRANSPORT = None
+_DEFAULT_SLABSQUATCH_RSS_TRANSPORT = None
 _DEFAULT_VALUATION_DB_PATH: Path | None = None
 
 
@@ -1901,18 +1902,75 @@ def _safe_quota_status() -> dict:
     except Exception:
         pass
     return {
-        "cardsight": {"used": 0, "limit": 750, "reserve_buffer": 50, "remaining": 750},
+        "cardsight": {"used": 0, "limit": 750, "reserve_buffer": 100, "remaining": 750},
         "gemini_grounded_search": {"used": 0, "limit": 5000, "remaining": 5000},
+        "compsniper": {"used": 0, "limit": 100, "remaining": 100},
+        "compsapi": {"used": 0, "limit": 100, "remaining": 100},
+    }
+
+
+def _safe_ai_budget_summary() -> dict:
+    try:
+        from Core.valuation_ai_pipeline import get_ai_budget_summary
+
+        return get_ai_budget_summary(db_path=_DEFAULT_VALUATION_DB_PATH)
+    except Exception:
+        return {
+            "day_key": "",
+            "month_key": "",
+            "allowed": True,
+            "daily_cap_usd": 5.0,
+            "monthly_cap_usd": 50.0,
+            "daily_spent_usd": 0.0,
+            "monthly_spent_usd": 0.0,
+            "daily_remaining_usd": 5.0,
+            "monthly_remaining_usd": 50.0,
+            "daily": {"calls": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thought_tokens": 0, "grounding_queries": 0, "est_cost_usd": 0.0, "cached_hit_rate_pct": 0.0},
+            "monthly": {"calls": 0, "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thought_tokens": 0, "grounding_queries": 0, "est_cost_usd": 0.0, "cached_hit_rate_pct": 0.0},
+            "by_model": {},
+            "cached_hit_rate_pct": 0.0,
+        }
+
+
+def _build_v2_quotas_payload() -> dict:
+    from Core.pricing_policy import load_pricing_policy
+    from Core.secret_vault import UI_VAULT_SECRET_KEYS, has_secret
+    from Core.valuation_store import EBAY_BROWSE_DAILY_BUDGET, get_daily_api_usage
+
+    pol = load_pricing_policy()
+    am_cfg = pol.get("active_market") if isinstance(pol.get("active_market"), dict) else {}
+    try:
+        ebay_limit = max(1, int(float(am_cfg.get("daily_budget") or EBAY_BROWSE_DAILY_BUDGET)))
+    except Exception:
+        ebay_limit = EBAY_BROWSE_DAILY_BUDGET
+
+    ebay_usage = get_daily_api_usage(
+        "ebay_browse",
+        daily_limit=ebay_limit,
+        db_path=_DEFAULT_VALUATION_DB_PATH,
+    )
+    monthly_q = _safe_quota_status()
+    ai_budget = _safe_ai_budget_summary()
+    vault_configured = {k: bool(has_secret(k)) for k in UI_VAULT_SECRET_KEYS}
+    return {
+        "ebay_browse": ebay_usage,
+        "cardsight": monthly_q.get("cardsight") or {"used": 0, "limit": 750, "remaining": 750, "reserve_buffer": 100},
+        "compsniper": monthly_q.get("compsniper") or {"used": 0, "limit": 100, "remaining": 100},
+        "compsapi": monthly_q.get("compsapi") or {"used": 0, "limit": 100, "remaining": 100},
+        "gemini_grounded_search": monthly_q.get("gemini_grounded_search") or {"used": 0, "limit": 5000, "remaining": 5000},
+        "monthly_quotas": monthly_q,
+        "ai_budget": ai_budget,
+        "vault_configured": vault_configured,
     }
 
 
 def _build_security_secrets_status_payload() -> dict:
-    from Core.secret_vault import SUPPORTED_SECRET_KEYS, get_secrets_status
+    from Core.secret_vault import UI_VAULT_SECRET_KEYS, get_secrets_status
 
-    st = get_secrets_status() or {}
+    st = get_secrets_status(include_optional_valuation=True) or {}
     raw_prov = st.get("providers") if isinstance(st.get("providers"), dict) else {}
     safe_providers: dict[str, dict] = {}
-    for k in SUPPORTED_SECRET_KEYS:
+    for k in UI_VAULT_SECRET_KEYS:
         info = raw_prov.get(k) if isinstance(raw_prov.get(k), dict) else {}
         safe_providers[k] = {
             "key_name": k,
@@ -1925,7 +1983,7 @@ def _build_security_secrets_status_payload() -> dict:
         "ok": True,
         "success": True,
         "backend": str(st.get("backend") or ""),
-        "supported_keys": list(SUPPORTED_SECRET_KEYS),
+        "supported_keys": list(UI_VAULT_SECRET_KEYS),
         "providers": safe_providers,
         "secrets": safe_providers,
         "mobile_devices": _safe_public_mobile_devices(),
@@ -1936,6 +1994,7 @@ def _build_security_secrets_status_payload() -> dict:
 def _build_policy_live_preview(policy: dict, params: dict | None = None) -> dict:
     from Core.pricing_policy import (
         calculate_bundle_and_net_profit,
+        calculate_ebay_order_fee,
         calculate_grading_ev_and_roi,
         calculate_shipping_tier,
     )
@@ -2000,6 +2059,8 @@ def _build_policy_live_preview(policy: dict, params: dict | None = None) -> dict
         "shipping": ship_calc,
         "grading_ev": grade_calc,
         "scenarios": scenarios,
+        "ebay_fee_tier_under_10": calculate_ebay_order_fee(9.99, policy=policy),
+        "ebay_fee_tier_over_10": calculate_ebay_order_fee(15.00, policy=policy),
     }
 
 
@@ -2233,6 +2294,18 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
     detail["comp_sources"] = enriched_links
     detail["pinned_url"] = str((prov or {}).get("pinned_url") or detail.get("pinned_url") or "").strip()
     detail["rejected_urls"] = list((prov or {}).get("rejected_urls") or detail.get("rejected_urls") or [])
+
+    # Fast read-only v2 SQLite audit attachment (never runs synchronous scraping or AI)
+    v2_audit_summary = None
+    if top_sku:
+        try:
+            from Core.valuation_store import get_v2_audit_summaries_by_skus
+
+            v2_map = get_v2_audit_summaries_by_skus([top_sku], db_path=_DEFAULT_VALUATION_DB_PATH)
+            v2_audit_summary = v2_map.get(top_sku)
+        except Exception:
+            v2_audit_summary = None
+    detail["v2_audit"] = v2_audit_summary
     return detail
 
 
@@ -6258,10 +6331,36 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/values-comps/list":
             from Core.database import load_inventory_df
-            from Core.valuation_store import build_values_comps_list
+            from Core.valuation_store import build_values_comps_list, get_v2_audit_summaries_by_skus
             inv_df = load_inventory_df()
             records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
             all_rows = build_values_comps_list(records)
+            sku_rec_map = {str(r.get("SKU") or "").strip().upper(): r for r in records if str(r.get("SKU") or "").strip()}
+            try:
+                v2_map = get_v2_audit_summaries_by_skus(
+                    [str(r.get("highest_sku") or "").strip() for r in all_rows if r.get("highest_sku")],
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                )
+            except Exception:
+                v2_map = {}
+            for r in all_rows:
+                h_sku = str(r.get("highest_sku") or "").strip()
+                v2_s = v2_map.get(h_sku) or {}
+                rec_m = sku_rec_map.get(h_sku.upper()) or {}
+                r["sold_median_usd"] = v2_s.get("sold_median_usd")
+                r["sold_stale_warning"] = bool(v2_s.get("sold_stale_warning", False))
+                r["active_floor_usd"] = v2_s.get("active_floor_usd")
+                r["str_pct"] = v2_s.get("str_pct")
+                r["liquidity_tier"] = v2_s.get("liquidity_tier") or ""
+                r["tier_a_usd"] = v2_s.get("tier_a_usd")
+                r["tier_b_usd"] = v2_s.get("tier_b_usd")
+                r["tier_c_usd"] = v2_s.get("tier_c_usd")
+                r["ival_usd"] = v2_s.get("ival_usd")
+                r["fallback_tier"] = v2_s.get("fallback_tier") or ""
+                r["pop_dilution_risk"] = v2_s.get("pop_dilution_risk") or ""
+                r["gyr_ratio"] = v2_s.get("gyr_ratio")
+                r["rec_sale_price"] = rec_m.get("Rec_Sale_Price") or v2_s.get("tier_b_usd")
+                r["recommended_action"] = rec_m.get("Recommended_Action") or ""
 
             sets_opt = sorted({str(r.get("set_name") or "").strip() for r in all_rows if r.get("set_name")})
             subsets_opt = sorted({str(r.get("subset") or "").strip() for r in all_rows if r.get("subset")})
@@ -6610,7 +6709,31 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/inventory":
-            self._send_json(_get_cached_inventory_records())
+            inv_rows_out = _get_cached_inventory_records()
+            try:
+                from Core.valuation_store import get_v2_audit_summaries_by_skus
+
+                v2_map = get_v2_audit_summaries_by_skus(
+                    [str(r.get("SKU") or "").strip() for r in inv_rows_out if r.get("SKU")],
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                )
+                if v2_map:
+                    enriched_rows = []
+                    for r in inv_rows_out:
+                        sk_k = str(r.get("SKU") or "").strip()
+                        v2_s = v2_map.get(sk_k)
+                        if v2_s:
+                            nr = dict(r)
+                            for vk, vv in v2_s.items():
+                                if vk not in nr or nr[vk] in (None, ""):
+                                    nr[vk] = vv
+                            enriched_rows.append(nr)
+                        else:
+                            enriched_rows.append(r)
+                    inv_rows_out = enriched_rows
+            except Exception:
+                pass
+            self._send_json(inv_rows_out)
             return
 
         if route == "/api/incoming-scans":
@@ -7637,10 +7760,68 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     audit_d.get("vetoed_listings") if isinstance(audit_d.get("vetoed_listings"), list) else []
                 )
 
+            v2_math = audit_d.get("v2_valuation") if isinstance(audit_d.get("v2_valuation"), dict) else None
+            if v2_math is None:
+                from Core.pricing_policy import compute_valuation_math
+
+                act_bin_fl = audit_d.get("active_bin_floor") or audit_d.get("active_floor_usd")
+                act_list_arg = audit_d.get("active_listings") if isinstance(audit_d.get("active_listings"), list) else (
+                    [{"total_price": float(act_bin_fl)}] if act_bin_fl else ()
+                )
+                fb_anc_arg = audit_d.get("fallback_anchor") if isinstance(audit_d.get("fallback_anchor"), dict) else (
+                    {"anchor_usd": mkt_val, "fallback_tier": str(audit_d.get("fallback_tier") or "Model_Scarcity")}
+                    if (mkt_val > 0 and not accepted)
+                    else None
+                )
+                v2_math = compute_valuation_math(
+                    eff_card,
+                    sold_comps=accepted,
+                    active_listings=act_list_arg,
+                    fallback_anchor=fb_anc_arg,
+                    pop_stats={
+                        "psa10_pop": audit_d.get("psa10_pop"),
+                        "total_pop": audit_d.get("total_pop"),
+                        "gem_rate": audit_d.get("gem_rate"),
+                    },
+                    policy=pol,
+                )
+
+            dyn_floor_entry: dict = {}
+            try:
+                from Core.pricing_policy import compute_portfolio_balanced_floors
+
+                dp_cfg = pol.get("dynamic_portfolio_floor") if isinstance(pol.get("dynamic_portfolio_floor"), dict) else {}
+                if bool(dp_cfg.get("enabled", True)):
+                    import Core.config as _cfg_val
+
+                    inv_recs = _get_cached_inventory_records() or [eff_card]
+                    strat_obj = {}
+                    strat_p = _cfg_val.resolve_sandbox_read_path(_cfg_val.EXPENSES_PRICING_CONFIG_FILE)
+                    if Path(strat_p).is_file():
+                        try:
+                            strat_obj = json.loads(Path(strat_p).read_text(encoding="utf-8-sig"))
+                        except Exception:
+                            strat_obj = {}
+                    pf_all = compute_portfolio_balanced_floors(inv_recs, pricing_policy=pol, pricing_strategy=strat_obj)
+                    dyn_floor_entry = dict((pf_all.get("per_sku") or {}).get(sku_param) or {})
+                    dyn_floor_entry["portfolio_summary"] = pf_all.get("summary") or {}
+            except Exception:
+                dyn_floor_entry = {}
+
+            thesaurus_trace = audit_d.get("fallback_anchor") if isinstance(audit_d.get("fallback_anchor"), dict) else {}
+            disambig_conf = str(
+                audit_d.get("disambiguation_confidence")
+                or (audit_d.get("ai_deep_comp") or {}).get("disambiguation_confidence")
+                or (audit_d.get("ai_escalation") or {}).get("ai_output", {}).get("disambiguation_confidence")
+                or audit_d.get("Comp_Confidence")
+                or "HIGH"
+            )
+
             self._send_json(
                 {
                     "ok": True,
                     "success": True,
+                    "schema_version": 2,
                     "sku": sku_param,
                     "source_kind": source_kind,
                     "batch_name": resolved_batch or batch_q,
@@ -7657,7 +7838,285 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "profit": profit_info,
                     "net_pocket_profit": profit_info.get("net_pocket_profit"),
                     "grading_ev": grading_info,
+                    "v2_valuation": v2_math,
+                    "completed_sales_range": v2_math.get("completed_sales_range") or {},
+                    "current_listings_range": v2_math.get("current_listings_range") or {},
+                    "str_pct": v2_math.get("str_pct"),
+                    "liquidity_tier": v2_math.get("liquidity_tier") or "",
+                    "recommended_list_prices": v2_math.get("recommended_list_prices") or {},
+                    "internal_valuation": v2_math.get("internal_valuation") or {},
+                    "ival_usd": v2_math.get("ival_usd"),
+                    "gyr_ratio": v2_math.get("gyr_ratio"),
+                    "pop_dilution_risk": v2_math.get("pop_dilution_risk") or "",
+                    "fallback_tier": audit_d.get("fallback_tier") or v2_math.get("fallback_tier") or "",
+                    "thesaurus_trace": thesaurus_trace,
+                    "disambiguation_confidence": disambig_conf,
+                    "dynamic_floor": dyn_floor_entry,
+                    "fees": v2_math.get("fees") or {},
+                    "ai_budget_summary": _safe_ai_budget_summary(),
                     "quotas": _safe_quota_status(),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/v2/portfolio-floor-summary":
+            import Core.config as _cfg_pf
+            from Core.pricing_policy import compute_portfolio_balanced_floors, load_pricing_policy
+
+            pol = load_pricing_policy()
+            dp_cfg = pol.get("dynamic_portfolio_floor") if isinstance(pol.get("dynamic_portfolio_floor"), dict) else {}
+            mp_q = str((query.get("marketplace") or ["ebay"])[0]).strip().lower() or "ebay"
+            inc_sku = str((query.get("include_per_sku") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            inv_recs = _get_cached_inventory_records()
+            strat_obj = {}
+            strat_p = _cfg_pf.resolve_sandbox_read_path(_cfg_pf.EXPENSES_PRICING_CONFIG_FILE)
+            if Path(strat_p).is_file():
+                try:
+                    strat_obj = json.loads(Path(strat_p).read_text(encoding="utf-8-sig"))
+                except Exception:
+                    strat_obj = {}
+            pf_res = compute_portfolio_balanced_floors(
+                inv_recs,
+                pricing_policy=pol,
+                pricing_strategy=strat_obj,
+                marketplace=mp_q,
+            )
+            per_sku_map = pf_res.get("per_sku") or {}
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "enabled": bool(dp_cfg.get("enabled", True)),
+                    "summary": pf_res.get("summary") or {},
+                    "per_sku_count": len(per_sku_map),
+                    "per_sku": per_sku_map if inc_sku else {},
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/v2/quotas":
+            self._send_json({"ok": True, "success": True, **_build_v2_quotas_payload()}, no_cache=True)
+            return
+
+        if route == "/api/valuation/ai-budget":
+            b_sum = _safe_ai_budget_summary()
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    **b_sum,
+                    "ai_budget": b_sum,
+                    "quotas": _safe_quota_status(),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/active-market" or route.startswith("/api/valuation/active-market/"):
+            from Core.valuation_engine import build_active_market_pricing
+
+            sku_param = ""
+            if route.startswith("/api/valuation/active-market/"):
+                sku_param = route[len("/api/valuation/active-market/"):].strip().strip("/")
+            if not sku_param:
+                sku_param = str((query.get("sku") or [""])[0]).strip()
+            force_q = str((query.get("force") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            if not sku_param:
+                self._send_json({"ok": False, "success": False, "error": "missing_sku", "message": "sku is required"}, status=400, no_cache=True)
+                return
+
+            am_res = build_active_market_pricing(
+                sku_param,
+                force=force_q,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+                transport=_DEFAULT_VALUATION_TRANSPORT,
+            )
+            if am_res.get("error") == "sku_not_found":
+                self._send_json({"success": False, **am_res}, status=404, no_cache=True)
+                return
+
+            # Enrich with v2 STR & active-vs-sold ratio from existing SQLite audit
+            v2_str_pct = None
+            v2_liq_tier = ""
+            sold_90d = 0
+            try:
+                from Core.valuation_store import get_v2_audit_summaries_by_skus
+
+                v2_s = (get_v2_audit_summaries_by_skus([sku_param], db_path=_DEFAULT_VALUATION_DB_PATH) or {}).get(sku_param) or {}
+                v2_str_pct = v2_s.get("str_pct")
+                v2_liq_tier = v2_s.get("liquidity_tier") or ""
+                sold_90d = int((am_res.get("pricing") or {}).get("provenance", {}).get("sold_comps_count") or 0)
+                act_cnt = int((am_res.get("active") or {}).get("active_count") or 0)
+                if v2_str_pct is None and (sold_90d + act_cnt) > 0:
+                    v2_str_pct = round(100.0 * sold_90d / (sold_90d + act_cnt), 2)
+                if not v2_liq_tier:
+                    if sold_90d >= 5 and (v2_str_pct or 0.0) >= 40.0:
+                        v2_liq_tier = "HIGH"
+                    elif sold_90d >= 2 or (sold_90d >= 1 and act_cnt > 0):
+                        v2_liq_tier = "MODERATE"
+                    else:
+                        v2_liq_tier = "ILLIQUID"
+            except Exception:
+                pass
+
+            act_med = (am_res.get("active") or {}).get("active_median")
+            sold_p75 = (am_res.get("pricing") or {}).get("sold_baseline_p75")
+            act_vs_sold = round(float(act_med) / float(sold_p75), 3) if (act_med and sold_p75 and float(sold_p75) > 0) else None
+            self._send_json(
+                {
+                    "success": bool(am_res.get("ok", True)),
+                    **am_res,
+                    "str_pct": v2_str_pct,
+                    "liquidity_tier": v2_liq_tier,
+                    "sold_90d_count": sold_90d,
+                    "active_vs_sold_ratio": act_vs_sold,
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/thesaurus/status":
+            from Core.player_thesaurus import (
+                get_player_thesaurus_overrides_path,
+                load_player_thesaurus_overrides,
+                resolve_three_tier_comp_fallback,
+            )
+            from Core.valuation_store import _connect_valuation_cache, ensure_v2_valuation_schema
+
+            ovr_data = load_player_thesaurus_overrides()
+            clusters_count = 0
+            benchmarks_count = 0
+            sample_clusters: list[dict] = []
+            try:
+                with _connect_valuation_cache(_DEFAULT_VALUATION_DB_PATH) as conn:
+                    ensure_v2_valuation_schema(conn)
+                    c_row = conn.execute("SELECT COUNT(*) AS cnt FROM player_thesaurus_clusters").fetchone()
+                    b_row = conn.execute("SELECT COUNT(*) AS cnt FROM player_benchmark_medians").fetchone()
+                    clusters_count = int(c_row["cnt"] if c_row else 0)
+                    benchmarks_count = int(b_row["cnt"] if b_row else 0)
+                    s_rows = conn.execute(
+                        "SELECT player_norm, display_name, sport, position_group, career_stage, cluster_id, hobby_tier, liquid_anchor_usd, source, updated_at "
+                        "FROM player_thesaurus_clusters ORDER BY updated_at DESC LIMIT 20"
+                    ).fetchall()
+                    sample_clusters = [dict(r) for r in s_rows]
+            except Exception:
+                pass
+
+            lookup_preview = None
+            p_q = str((query.get("player") or [""])[0]).strip()
+            if p_q:
+                sample_card = {
+                    "Player": p_q,
+                    "Set": str((query.get("set") or ["2026 Topps Baseball"])[0]).strip(),
+                    "Subset": str((query.get("subset") or ["Base"])[0]).strip(),
+                    "Position": str((query.get("position") or [""])[0]).strip(),
+                    "Print_Run": str((query.get("print_run") or [""])[0]).strip(),
+                    "Attributes": str((query.get("attributes") or [""])[0]).strip(),
+                }
+                try:
+                    lookup_preview = resolve_three_tier_comp_fallback(
+                        sample_card,
+                        sold_comps=(),
+                        db_path=_DEFAULT_VALUATION_DB_PATH,
+                    )
+                except Exception:
+                    lookup_preview = None
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "clusters_count": clusters_count,
+                    "benchmarks_count": benchmarks_count,
+                    "overrides_count": len(ovr_data.get("players") or {}),
+                    "overrides_path": str(get_player_thesaurus_overrides_path()),
+                    "sample_clusters": sample_clusters,
+                    "lookup_preview": lookup_preview,
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/thesaurus/overrides":
+            from Core.player_thesaurus import get_player_thesaurus_overrides_path, load_player_thesaurus_overrides
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "overrides": load_player_thesaurus_overrides(),
+                    "path": str(get_player_thesaurus_overrides_path()),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/pack-odds/slabsquatch-log":
+            from datetime import datetime as _dt_sq, timezone as _tz_sq
+            from Core.pack_odds_engine import (
+                _parse_pending_timestamp,
+                get_slabsquatch_gdrive_dir,
+                get_slabsquatch_imports_dir,
+            )
+            from Core.valuation_store import list_slabsquatch_ingests
+
+            try:
+                lim_q = max(1, min(500, int(float((query.get("limit") or ["50"])[0]))))
+            except Exception:
+                lim_q = 50
+            set_q = str((query.get("set_name") or query.get("set") or [""])[0]).strip()
+            entries = list_slabsquatch_ingests(limit=lim_q, set_name=set_q, db_path=_DEFAULT_VALUATION_DB_PATH)
+
+            local_dir = get_slabsquatch_imports_dir()
+            gd_dir = get_slabsquatch_gdrive_dir()
+            pending_stubs: list[dict] = []
+            now_utc = _dt_sq.now(_tz_sq.utc)
+            url_re = re.compile(r"https?://[^\s\"'<>]+", re.I)
+
+            for s_lbl, sdir in (("local", local_dir), ("gdrive", gd_dir)):
+                if sdir is None or not Path(sdir).is_dir():
+                    continue
+                for stub_p in sorted(Path(sdir).glob("pending_*.json")):
+                    try:
+                        st_d = json.loads(stub_p.read_text(encoding="utf-8-sig"))
+                        if not isinstance(st_d, dict) or st_d.get("resolved") or st_d.get("has_spreadsheet"):
+                            continue
+                        rec_dt = _parse_pending_timestamp(st_d.get("received_at"), fallback_path=stub_p)
+                        age_h = round(max((now_utc - rec_dt).total_seconds() / 3600.0, 0.0), 2) if rec_dt else 0.0
+                        links_list = list(st_d.get("detected_links") or []) if isinstance(st_d.get("detected_links"), list) else []
+                        if st_d.get("post_url") and st_d["post_url"] not in links_list:
+                            links_list.insert(0, str(st_d["post_url"]))
+                        if not links_list and st_d.get("body_text"):
+                            links_list = url_re.findall(str(st_d["body_text"]))[:10]
+                        pending_stubs.append(
+                            {
+                                "stub_file": stub_p.name,
+                                "path": str(stub_p),
+                                "source_dir": s_lbl,
+                                "set_name": str(st_d.get("set_name") or stub_p.stem.replace("pending_", "")),
+                                "post_title": str(st_d.get("post_title") or st_d.get("set_name") or stub_p.stem),
+                                "post_url": str(st_d.get("post_url") or (links_list[0] if links_list else "")),
+                                "detected_links": links_list,
+                                "received_at": str(st_d.get("received_at") or ""),
+                                "age_hours": age_h,
+                                "reminder_sent_at": str(st_d.get("reminder_sent_at") or ""),
+                            }
+                        )
+                    except Exception:
+                        continue
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "entries": entries,
+                    "count": len(entries),
+                    "pending_stubs": pending_stubs,
+                    "unresolved_pending_count": len(pending_stubs),
+                    "imports_dir": str(local_dir),
+                    "gdrive_dir": str(gd_dir) if gd_dir else "",
                 },
                 no_cache=True,
             )
@@ -12700,13 +13159,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
-        if route == "/api/pack-odds/upload" and isinstance(payload, dict):
+        if route in ("/api/pack-odds/upload", "/api/pack-odds/slabsquatch-ingest") and isinstance(payload, dict):
             import base64 as _b64
-            from Core.pack_odds_engine import ingest_uploaded_pdf
+            import html as _html_mod
+            from Core.pack_odds_engine import ingest_pack_odds_file, ingest_uploaded_pdf
 
             mp_files = payload.get("_multipart_files") if isinstance(payload.get("_multipart_files"), dict) else {}
             mp_entry = None
-            for cand_k in ("file", "pdf", "document", "upload"):
+            for cand_k in ("file", "pdf", "spreadsheet", "document", "upload"):
                 if isinstance(mp_files.get(cand_k), dict):
                     mp_entry = mp_files[cand_k]
                     break
@@ -12715,10 +13175,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if isinstance(first_v, dict):
                     mp_entry = first_v
 
-            pdf_bytes: Optional[bytes] = None
+            raw_bytes: Optional[bytes] = None
             filename = str(payload.get("filename") or payload.get("fileName") or "").strip()
             if isinstance(mp_entry, dict) and mp_entry.get("bytes"):
-                pdf_bytes = bytes(mp_entry["bytes"])
+                raw_bytes = bytes(mp_entry["bytes"])
                 if not filename:
                     filename = str(mp_entry.get("filename") or "").strip()
             else:
@@ -12733,31 +13193,133 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     if "," in b64_raw and b64_raw.lower().startswith("data:"):
                         b64_raw = b64_raw.split(",", 1)[1]
                     try:
-                        pdf_bytes = _b64.b64decode(b64_raw)
+                        raw_bytes = _b64.b64decode(b64_raw)
                     except Exception as exc:
                         self._send_json({"success": False, "error": f"Invalid base64 payload: {exc}"}, status=400)
                         return
 
-            if not pdf_bytes:
-                self._send_json({"success": False, "error": "Missing PDF file or content_base64."}, status=400)
+            raw_text_in = str(
+                payload.get("raw_text")
+                or payload.get("pasted_text")
+                or payload.get("text")
+                or payload.get("html")
+                or ""
+            ).strip()
+            if raw_bytes is None and raw_text_in:
+                cleaned_txt = raw_text_in
+                if "<" in cleaned_txt and ">" in cleaned_txt and re.search(r"<(?:tr|td|th|p|div|li|br|table|html|body)\b", cleaned_txt, re.I):
+                    cleaned_txt = re.sub(r"</(?:tr|p|div|li|h[1-6])>", "\n", cleaned_txt, flags=re.I)
+                    cleaned_txt = re.sub(r"<br\s*/?>", "\n", cleaned_txt, flags=re.I)
+                    cleaned_txt = re.sub(r"</(?:td|th)>", " | ", cleaned_txt, flags=re.I)
+                    cleaned_txt = re.sub(r"<[^>]+>", " ", cleaned_txt)
+                    cleaned_txt = _html_mod.unescape(cleaned_txt)
+                    cleaned_txt = "\n".join(" ".join(ln.split()) for ln in cleaned_txt.splitlines() if ln.strip())
+                raw_bytes = cleaned_txt.encode("utf-8")
+                if not filename:
+                    filename = "pasted_slabsquatch.txt"
+
+            if not raw_bytes:
+                self._send_json({"success": False, "error": "Missing file, content_base64, or raw_text."}, status=400)
                 return
 
             set_name_arg = str(payload.get("set_name") or payload.get("setName") or "").strip()
             source_type_arg = str(payload.get("source_type") or payload.get("sourceType") or "auto").strip()
-            res = ingest_uploaded_pdf(
-                pdf_bytes,
-                filename=filename,
-                set_name=set_name_arg,
-                source_type=source_type_arg,
-            )
+            force_arg = bool(payload.get("force", False))
+            ext_f = Path(filename).suffix.lower() if filename else ""
+
+            if route == "/api/pack-odds/upload" and ext_f == ".pdf" and not raw_text_in:
+                res = ingest_uploaded_pdf(
+                    raw_bytes,
+                    filename=filename,
+                    set_name=set_name_arg,
+                    source_type=source_type_arg,
+                )
+            else:
+                res = ingest_pack_odds_file(
+                    raw_bytes,
+                    filename=filename or f"{set_name_arg or 'slabsquatch'}.txt",
+                    set_name=set_name_arg,
+                    source_type=source_type_arg,
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                    force=force_arg,
+                )
+
             self._send_json({
+                "ok": bool(res.get("success", True)),
                 "success": bool(res.get("success", True)),
+                "skipped_duplicate": bool(res.get("skipped_duplicate", False)),
+                "source_hash": str(res.get("source_hash") or ""),
+                "set_name": str(res.get("set_name") or set_name_arg),
                 "setName": str(res.get("set_name") or set_name_arg),
                 "sourceType": str(res.get("source_type") or source_type_arg),
+                "subsets_updated": int(res.get("subsets_updated", 0)),
                 "subsetsUpdated": int(res.get("subsets_updated", 0)),
+                "anchors_derived": int(res.get("anchors_derived", 0)),
+                "format_ev": res.get("format_ev") or {},
                 "sample": list(res.get("sample") or []),
                 "message": str(res.get("message") or ""),
             })
+            return
+
+        if route == "/api/pack-odds/slabsquatch-scan":
+            import cli as _cli_mod
+            from Core.pack_odds_engine import DEFAULT_PENDING_REMINDER_HOURS, scan_and_ingest_slabsquatch_folder
+            from Core.pricing_policy import load_pricing_policy
+
+            p_in = payload if isinstance(payload, dict) else {}
+            pol = load_pricing_policy()
+            sq_cfg = pol.get("slabsquatch_automation") if isinstance(pol.get("slabsquatch_automation"), dict) else {}
+            rem_h = float(p_in.get("pending_reminder_hours") or sq_cfg.get("pending_reminder_hours") or DEFAULT_PENDING_REMINDER_HOURS)
+            gd_dir_arg = p_in.get("gdrive_dir")
+
+            if bool(p_in.get("background", False)):
+                res_job = _cli_mod.start_or_queue_background_job(
+                    job_type="slab_squatch_etl",
+                    title="SlabSquatch Folder Scan",
+                    payload={
+                        "imports_dir": p_in.get("imports_dir"),
+                        "gdrive_dir": gd_dir_arg,
+                        "include_gdrive": bool(p_in.get("include_gdrive", True)),
+                        "force": bool(p_in.get("force", False)),
+                        "pending_reminder_hours": rem_h,
+                    },
+                    lane=None,
+                    execution_mode="queue",
+                )
+                self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
+                return
+
+            scan_res = scan_and_ingest_slabsquatch_folder(
+                imports_dir=p_in.get("imports_dir"),
+                gdrive_dir=gd_dir_arg,
+                include_gdrive=bool(p_in.get("include_gdrive", True)),
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+                force=bool(p_in.get("force", False)),
+                pending_reminder_hours=rem_h,
+            )
+            self._send_json({"ok": bool(scan_res.get("success", True)), "mode": "instant", **scan_res}, no_cache=True)
+            return
+
+        if route == "/api/pack-odds/slabsquatch-rss":
+            import Core.config as _cfg_rss
+            from Core.pack_odds_engine import check_slabsquatch_rss_feed
+            from Core.pricing_policy import load_pricing_policy
+
+            p_in = payload if isinstance(payload, dict) else {}
+            pol = load_pricing_policy()
+            sq_cfg = pol.get("slabsquatch_automation") if isinstance(pol.get("slabsquatch_automation"), dict) else {}
+            feed_url = str(p_in.get("feed_url") or sq_cfg.get("rss_feed_url") or "https://slabsquatch.substack.com/feed").strip()
+            rss_state = _cfg_rss.resolve_sandbox_write_path(CACHE_SYSTEM_DIR / "slabsquatch_rss_state.json")
+            try:
+                rss_res = check_slabsquatch_rss_feed(
+                    feed_url=feed_url,
+                    known_links=p_in.get("known_links") if isinstance(p_in.get("known_links"), list) else None,
+                    state_path=rss_state,
+                    transport=_DEFAULT_SLABSQUATCH_RSS_TRANSPORT,
+                )
+                self._send_json({"ok": bool(rss_res.get("ok", True)), "success": bool(rss_res.get("ok", True)), **rss_res}, no_cache=True)
+            except Exception as exc:
+                self._send_json({"ok": False, "success": False, "error": str(exc), "entries": [], "new_entries": [], "alerts": []}, status=200, no_cache=True)
             return
 
         if route == "/api/devtools/action" and isinstance(payload, dict):
@@ -13472,11 +14034,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 _deep_merge_dict,
                 load_pricing_policy,
                 save_pricing_policy,
+                validate_pricing_policy_updates,
             )
 
             updates_obj = payload.get("policy") if isinstance(payload.get("policy"), dict) else {
                 k: v for k, v in payload.items() if k not in ("preview_only", "preview_params")
             }
+            is_valid, val_err = validate_pricing_policy_updates(updates_obj)
+            if not is_valid:
+                self._send_json({"ok": False, "success": False, "error": val_err or "Invalid valuation policy."}, status=400, no_cache=True)
+                return
             preview_params = payload.get("preview_params") if isinstance(payload.get("preview_params"), dict) else payload
             if bool(payload.get("preview_only", False)):
                 cand_pol = _deep_merge_dict(load_pricing_policy(), updates_obj)
@@ -13529,7 +14096,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             set_filter = str(payload.get("set_filter") or payload.get("set_name") or "").strip()
             rip_status_ovr = str(payload.get("rip_status") or payload.get("Rip_Status") or "").strip() or None
             apply_to_stack = bool(payload.get("apply_to_stack", True))
-            persist_flag = bool(payload.get("persist", True))
+            persist_flag = bool(payload.get("persist", payload.get("persist_csv", True)))
+            allow_neon = bool(payload.get("allow_neon_escalation", False))
+            manual_deep_ai = bool(payload.get("manual_deep_ai", False))
+            enable_auction_houses = bool(payload.get("enable_auction_houses", False))
+            enable_thesaurus = bool(payload.get("enable_thesaurus", True))
             force_bg = bool(payload.get("background", False))
             instant_opt = payload.get("instant")
 
@@ -13560,6 +14131,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     persist=persist_flag,
                     transport=_DEFAULT_VALUATION_TRANSPORT,
                     db_path=_DEFAULT_VALUATION_DB_PATH,
+                    allow_neon_escalation=allow_neon,
+                    manual_deep_ai=manual_deep_ai,
+                    enable_auction_houses=enable_auction_houses,
+                    enable_thesaurus=enable_thesaurus,
                 )
                 if not wf_res.get("ok", True):
                     self._send_json(wf_res, status=404, no_cache=True)
@@ -13576,6 +14151,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "mode": "instant",
                         "result": results_arr[0] if len(results_arr) == 1 else None,
                         "quotas": _safe_quota_status(),
+                        "ai_budget": _safe_ai_budget_summary(),
                     },
                     no_cache=True,
                 )
@@ -13597,6 +14173,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "offline_only": offline_only,
                 "rip_status": rip_status_ovr,
                 "apply_to_stack": apply_to_stack,
+                "allow_neon_escalation": allow_neon,
+                "manual_deep_ai": manual_deep_ai,
+                "enable_auction_houses": enable_auction_houses,
+                "enable_thesaurus": enable_thesaurus,
             }
             res_job = _cli_mod.start_or_queue_background_job(
                 job_type="price_cards",
@@ -13615,6 +14195,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     **res_job,
                     "lanes": _get_live_lanes_and_logs(),
                     "quotas": _safe_quota_status(),
+                    "ai_budget": _safe_ai_budget_summary(),
                 },
                 no_cache=True,
             )
@@ -13623,11 +14204,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         if route == "/api/valuation/ai-deep-comp" and isinstance(payload, dict):
             import cli as _cli_mod
             from Core.ai_comp_analyst import SUPPORTED_AI_COMP_MODELS, run_ai_deep_comp
+            from Core.pricing_policy import load_pricing_policy
+            from Core.valuation_ai_pipeline import (
+                SUPPORTED_V2_AI_MODELS,
+                VALID_THINKING_LEVELS,
+                run_valuation_ai_pipeline,
+            )
+            from Core.valuation_engine import get_card_valuation_audit, record_card_valuation_audit
 
+            pol = load_pricing_policy()
+            v2_cfg = pol.get("valuation_v2") if isinstance(pol.get("valuation_v2"), dict) else {}
             sku_s = str(payload.get("sku") or payload.get("SKU") or "").strip()
             b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
-            model_id = str(payload.get("model_id") or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
-            persist_flag = bool(payload.get("persist", True))
+            model_id = str(payload.get("model_id") or v2_cfg.get("default_ai_model") or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+            thinking_level = str(payload.get("thinking_level") or v2_cfg.get("default_thinking_level") or "high").strip().lower()
+            persist_flag = bool(payload.get("persist", payload.get("persist_csv", True)))
 
             if model_id not in SUPPORTED_AI_COMP_MODELS:
                 self._send_json(
@@ -13635,6 +14226,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "ok": False,
                         "success": False,
                         "error": f"Unsupported AI comp model {model_id!r}. Supported: {', '.join(SUPPORTED_AI_COMP_MODELS)}",
+                    },
+                    status=400,
+                )
+                return
+
+            if model_id in SUPPORTED_V2_AI_MODELS and thinking_level not in VALID_THINKING_LEVELS:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "error": f"Invalid thinking_level {thinking_level!r} for {model_id}. Expected one of: {', '.join(VALID_THINKING_LEVELS)}",
                     },
                     status=400,
                 )
@@ -13650,20 +14252,73 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "success": False, "error": "Card or valid SKU required for AI Deep-Comp"}, status=404)
                 return
 
-            try:
-                ai_res = run_ai_deep_comp(
-                    card_in,
-                    model_id=model_id,
-                    transport=_DEFAULT_AI_COMP_TRANSPORT,
-                    db_path=_DEFAULT_VALUATION_DB_PATH,
-                )
-            except Exception as exc:
-                self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
-                return
+            if model_id in SUPPORTED_V2_AI_MODELS:
+                existing_audit = get_card_valuation_audit(sku_s, db_path=_DEFAULT_VALUATION_DB_PATH) if sku_s else {}
+                sold_in = existing_audit.get("accepted_comps") if isinstance(existing_audit.get("accepted_comps"), list) else ()
+                act_in = existing_audit.get("active_listings") if isinstance(existing_audit.get("active_listings"), list) else ()
+                try:
+                    pipe_res = run_valuation_ai_pipeline(
+                        card_in,
+                        model_id=model_id,
+                        thinking_level=thinking_level,
+                        sold_comps=sold_in,
+                        active_listings=act_in,
+                        pop_stats={
+                            "psa10_pop": existing_audit.get("psa10_pop"),
+                            "total_pop": existing_audit.get("total_pop"),
+                            "gem_rate": existing_audit.get("gem_rate"),
+                        },
+                        daily_cap_usd=float(v2_cfg.get("ai_daily_budget_usd") or 5.00),
+                        monthly_cap_usd=float(v2_cfg.get("ai_monthly_budget_usd") or 50.00),
+                        bypass_gate=bool(payload.get("bypass_gate", True)),
+                        manual_trigger=True,
+                        transport=_DEFAULT_AI_COMP_TRANSPORT,
+                        db_path=_DEFAULT_VALUATION_DB_PATH,
+                        policy=pol,
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
+                    return
 
-            ai_d = dict(ai_res or {})
-            if not ai_d.get("Comp_Source") and not ai_d.get("Valuation_Source"):
-                ai_d["Comp_Source"] = "AI Grounded Comp"
+                local_math = dict(pipe_res.get("local_math") or {})
+                ai_out = dict(pipe_res.get("ai_output") or {})
+                usage_d = dict(pipe_res.get("usage") or {})
+                ai_d = {
+                    "ok": bool(pipe_res.get("ok", True)),
+                    "status": str(pipe_res.get("status") or "completed"),
+                    "fallback_used": bool(pipe_res.get("fallback_used", False)),
+                    "model_id": model_id,
+                    "thinking_level": thinking_level,
+                    "interaction_id": str(pipe_res.get("interaction_id") or ""),
+                    "usage": usage_d,
+                    "cached_tokens": int(usage_d.get("cached_tokens") or 0),
+                    "input_tokens": int(usage_d.get("input_tokens") or 0),
+                    "cached_hit_rate_pct": float(pipe_res.get("cached_hit_rate_pct") or 0.0),
+                    "est_cost_usd": float(pipe_res.get("est_cost_usd") or 0.0),
+                    "ai_output": ai_out,
+                    "disambiguation_confidence": ai_out.get("disambiguation_confidence") or "HIGH",
+                    "rationale": str(ai_out.get("comp_audit_notes") or ""),
+                    "Comp_Source": f"🧠 AI ({model_id})",
+                    "Valuation_Source": f"🧠 AI ({model_id})",
+                    "v2_valuation": local_math,
+                    **local_math,
+                    "Market_Value": local_math.get("fmv_usd"),
+                    "Suggested_List_Price": (local_math.get("recommended_list_prices") or {}).get("market_clearing_bin_obo_usd"),
+                }
+            else:
+                try:
+                    ai_res = run_ai_deep_comp(
+                        card_in,
+                        model_id=model_id,
+                        transport=_DEFAULT_AI_COMP_TRANSPORT,
+                        db_path=_DEFAULT_VALUATION_DB_PATH,
+                    )
+                except Exception as exc:
+                    self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
+                    return
+                ai_d = dict(ai_res or {})
+                if not ai_d.get("Comp_Source") and not ai_d.get("Valuation_Source"):
+                    ai_d["Comp_Source"] = "AI Grounded Comp"
 
             csv_u, ext_u = _cli_mod.normalize_priced_card_fields(card_in, ai_d)
             updated_skus: list[str] = []
@@ -13724,6 +14379,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         _INV_MEM_CACHE["mtime"] = -1.0
                     _bump_revision("inventory")
 
+                try:
+                    record_card_valuation_audit(sku_s, {**card_in, **ai_d, **csv_u, **ext_u}, db_path=_DEFAULT_VALUATION_DB_PATH)
+                except Exception:
+                    pass
+
             self._send_json(
                 {
                     "ok": bool(ai_d.get("ok", True)),
@@ -13731,12 +14391,202 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "sku": sku_s,
                     "batch_name": resolved_batch or b_name,
                     "model_id": model_id,
+                    "thinking_level": thinking_level,
                     "analysis": ai_d,
                     **ai_d,
                     **csv_u,
                     **ext_u,
                     "updated_skus": updated_skus,
+                    "ai_budget": _safe_ai_budget_summary(),
                     "quotas": _safe_quota_status(),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/v2/apply-tier" and isinstance(payload, dict):
+            from Core.pricing_policy import compute_valuation_math, load_pricing_policy
+            from Core.valuation_engine import get_card_valuation_audit, record_card_valuation_audit
+            from Core.valuation_store import record_valuation_snapshot
+
+            sku_s = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
+            raw_tier = str(payload.get("tier") or "").strip().lower()
+            tier_map = {
+                "quick_liquidation_usd": "quick_liquidation_usd",
+                "tier_a": "quick_liquidation_usd",
+                "a": "quick_liquidation_usd",
+                "market_clearing_bin_obo_usd": "market_clearing_bin_obo_usd",
+                "tier_b": "market_clearing_bin_obo_usd",
+                "b": "market_clearing_bin_obo_usd",
+                "patient_breakout_ask_usd": "patient_breakout_ask_usd",
+                "tier_c": "patient_breakout_ask_usd",
+                "c": "patient_breakout_ask_usd",
+            }
+            canon_tier = tier_map.get(raw_tier)
+            if not sku_s or not canon_tier:
+                self._send_json({"ok": False, "success": False, "error": "Valid 'sku' and 'tier' (quick_liquidation_usd | market_clearing_bin_obo_usd | patient_breakout_ask_usd) are required."}, status=400, no_cache=True)
+                return
+
+            card_row, source_kind, resolved_batch = _resolve_card_by_sku_across_hub(sku_s, batch_name=b_name)
+            if not card_row:
+                self._send_json({"ok": False, "success": False, "error": f"SKU not found: {sku_s}"}, status=404, no_cache=True)
+                return
+
+            pol = load_pricing_policy()
+            audit_d = get_card_valuation_audit(sku_s, db_path=_DEFAULT_VALUATION_DB_PATH) or {}
+            v2_math = audit_d.get("v2_valuation") if isinstance(audit_d.get("v2_valuation"), dict) else compute_valuation_math(card_row, policy=pol)
+            rec_prices = v2_math.get("recommended_list_prices") or {}
+
+            explicit_p = payload.get("price")
+            try:
+                applied_price = round(float(explicit_p), 2) if explicit_p is not None else round(float(rec_prices.get(canon_tier) or 0.0), 2)
+            except Exception:
+                applied_price = 0.0
+            if applied_price <= 0.0:
+                self._send_json({"ok": False, "success": False, "error": f"No valid positive price for tier {canon_tier}"}, status=400, no_cache=True)
+                return
+
+            import pandas as pd
+            updated_csv = False
+            if source_kind == "batch" and resolved_batch:
+                b_dir = BATCHES_DIR / resolved_batch
+                man_p = b_dir / "Batch_Inventory_Manifest.csv"
+                if man_p.is_file():
+                    with interprocess_file_lock(b_dir / ".manifest_flush.lock"):
+                        df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                        if "Rec_Sale_Price" not in df_m.columns:
+                            df_m["Rec_Sale_Price"] = ""
+                        for i_r, r_m in df_m.iterrows():
+                            if str(r_m.get("SKU") or "").strip() == sku_s:
+                                df_m.at[i_r, "Rec_Sale_Price"] = f"{applied_price:.2f}"
+                                updated_csv = True
+                        if updated_csv:
+                            atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
+                    _bump_revision("batches")
+            elif source_kind == "inventory" and INVENTORY_FILE.exists():
+                with interprocess_file_lock(INVENTORY_FILE.with_suffix(".csv.lock")):
+                    df_i = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
+                    if "Rec_Sale_Price" not in df_i.columns:
+                        df_i["Rec_Sale_Price"] = ""
+                    for i_r, r_i in df_i.iterrows():
+                        if str(r_i.get("SKU") or "").strip() == sku_s:
+                            df_i.at[i_r, "Rec_Sale_Price"] = f"{applied_price:.2f}"
+                            updated_csv = True
+                    if updated_csv:
+                        atomic_write_text(INVENTORY_FILE, df_i.to_csv(index=False), encoding="utf-8-sig")
+                with _MEM_CACHE_LOCK:
+                    _INV_MEM_CACHE["mtime"] = -1.0
+                _bump_revision("inventory")
+
+            raw_p = card_row.get("Raw_Price") or v2_math.get("fmv_usd")
+            snap_entry = record_valuation_snapshot(
+                sku_s,
+                {
+                    "raw_value": raw_p,
+                    "psa_value": card_row.get("PSA_10_Price"),
+                    "bgs_value": card_row.get("BGS_9_5_Price"),
+                    "active_value": applied_price,
+                    "value_kind": "value",
+                    "source": f"v2_tier:{canon_tier}",
+                    "note": f"Applied {canon_tier} (${applied_price:.2f})",
+                },
+                force=True,
+            )
+            try:
+                updated_audit = dict(audit_d) if audit_d else dict(card_row)
+                updated_audit["Rec_Sale_Price"] = applied_price
+                updated_audit["Suggested_List_Price"] = applied_price
+                updated_audit["applied_tier"] = canon_tier
+                updated_audit["v2_valuation"] = v2_math
+                record_card_valuation_audit(sku_s, updated_audit, db_path=_DEFAULT_VALUATION_DB_PATH)
+            except Exception:
+                pass
+
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "sku": sku_s,
+                    "tier": canon_tier,
+                    "applied_price_usd": applied_price,
+                    "source_kind": source_kind,
+                    "batch_name": resolved_batch,
+                    "updated_csv": updated_csv,
+                    "history_snapshot": snap_entry,
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/thesaurus/overrides" and isinstance(payload, dict):
+            from Core.player_thesaurus import (
+                get_player_thesaurus_overrides_path,
+                load_player_thesaurus_overrides,
+                normalize_player_key,
+                save_player_thesaurus_overrides,
+            )
+
+            if isinstance(payload.get("players"), dict):
+                saved_p = save_player_thesaurus_overrides({"players": payload["players"]})
+            else:
+                curr_ovr = load_player_thesaurus_overrides()
+                players_map = dict(curr_ovr.get("players") or {})
+                p_name = str(payload.get("player") or "").strip()
+                act = str(payload.get("action") or "upsert").strip().lower()
+                if not p_name:
+                    self._send_json({"ok": False, "success": False, "error": "Provide 'players' dict or 'player' name."}, status=400, no_cache=True)
+                    return
+                if act == "delete":
+                    p_norm = normalize_player_key(p_name)
+                    for k_ex in [k for k in players_map if normalize_player_key(k) == p_norm or k == p_name]:
+                        players_map.pop(k_ex, None)
+                else:
+                    entry = payload.get("entry") if isinstance(payload.get("entry"), dict) else {
+                        k: v for k, v in payload.items() if k not in ("player", "action")
+                    }
+                    players_map[p_name] = entry
+                saved_p = save_player_thesaurus_overrides({"players": players_map})
+
+            _safe_trigger_settings_snapshot("player_thesaurus_overrides")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "overrides": load_player_thesaurus_overrides(),
+                    "path": str(saved_p or get_player_thesaurus_overrides_path()),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/thesaurus/refresh":
+            import cli as _cli_mod
+            from Core.player_thesaurus import refresh_player_benchmark_medians, refresh_player_thesaurus_from_records
+
+            p_in = payload if isinstance(payload, dict) else {}
+            if bool(p_in.get("background", False)):
+                res_job = _cli_mod.start_or_queue_background_job(
+                    job_type="thesaurus_refresh",
+                    title="Refresh Player Comps Thesaurus",
+                    payload=p_in,
+                    lane=None,
+                    execution_mode="queue",
+                )
+                self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
+                return
+
+            recs = _get_cached_inventory_records()
+            th_res = refresh_player_thesaurus_from_records(recs, db_path=_DEFAULT_VALUATION_DB_PATH)
+            bm_res = refresh_player_benchmark_medians(recs, db_path=_DEFAULT_VALUATION_DB_PATH)
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "mode": "instant",
+                    "clusters_written": int(th_res.get("clusters_written") or 0),
+                    "benchmarks_written": int(bm_res.get("benchmarks_written") or 0),
+                    "overrides_loaded": int(th_res.get("overrides_loaded") or 0),
                 },
                 no_cache=True,
             )
@@ -13895,11 +14745,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 _deep_merge_dict,
                 load_pricing_policy,
                 save_pricing_policy,
+                validate_pricing_policy_updates,
             )
 
             updates_obj = payload.get("policy") if isinstance(payload.get("policy"), dict) else {
                 k: v for k, v in payload.items() if k not in ("preview_only", "preview_params")
             }
+            is_valid, val_err = validate_pricing_policy_updates(updates_obj)
+            if not is_valid:
+                self._send_json({"ok": False, "success": False, "error": val_err or "Invalid valuation policy."}, status=400, no_cache=True)
+                return
             preview_params = payload.get("preview_params") if isinstance(payload.get("preview_params"), dict) else payload
             if bool(payload.get("preview_only", False)):
                 cand_pol = _deep_merge_dict(load_pricing_policy(), updates_obj)

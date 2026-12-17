@@ -4,15 +4,17 @@ from __future__ import annotations
 # Core/pricing_policy.py - STOREFRONT DUAL PRICING, SHIPPING, BUNDLES & GRADING EV
 # ==============================================================================
 import copy
+from datetime import datetime, timezone
 import json
 import math
 import os
 import re
+import statistics
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 import Core.config as _cfg
-from Core.graded_cards import canonicalize_grading_company, is_card_graded
+from Core.graded_cards import canonicalize_grading_company, clean_grade_string, is_card_graded
 
 __version__ = "0.29.0-beta.1"
 
@@ -74,6 +76,9 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "collx_fee_pct": 0.10,
         "ebay_fee_pct": 0.1325,
         "fixed_order_fee": 0.30,
+        "ebay_fixed_fee_under_10": 0.30,
+        "ebay_fixed_fee_over_10": 0.40,
+        "ebay_fixed_fee_threshold": 10.00,
         "supplies_cogs": {
             "penny_sleeve": 0.02,
             "toploader": 0.12,
@@ -102,6 +107,90 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "overpriced_p25_multiplier": 1.15,
         "sub10_undercut_usd": 0.05,
         "scarcity_single_comp_multiplier": 1.18,
+    },
+    "ival_model": {
+        "brand_base_medians_usd": {
+            "flagship_paper": 0.25,
+            "chrome_optic_prizm": 0.50,
+            "mid_high": 1.50,
+            "ultra_high_end": 8.00,
+        },
+        "base_print_run_reference": 100000,
+        "scarcity_alpha": 0.50,
+        "max_rarity_multiplier": 180.0,
+        "interaction_gamma": 0.35,
+        "auto_multipliers": {
+            "On_Card": 3.20,
+            "Cut": 2.80,
+            "Sticker": 2.00,
+            "None": 1.00,
+        },
+        "relic_multipliers": {
+            "Game_Used": 1.85,
+            "Player_Worn": 1.45,
+            "Event_Worn": 1.30,
+            "Unassociated": 1.15,
+            "None": 1.00,
+        },
+        "role_multipliers": {
+            "1st_Bowman": 2.40,
+            "Rookie_RC": 1.85,
+            "Insert_CaseHit": 2.10,
+            "Legend_HOF": 1.35,
+            "Veteran": 1.00,
+        },
+        "player_index_role_dampening": {
+            "1st_Bowman": 1.00,
+            "Rookie_RC": 0.90,
+            "Insert_CaseHit": 0.75,
+            "Legend_HOF": 0.65,
+            "Veteran": 0.50,
+        },
+        "serial_chase_bonuses": {
+            "first_in_run": 1.15,
+            "last_in_run": 1.12,
+            "jersey_match": 1.25,
+            "round_chase": 1.06,
+        },
+    },
+    "dynamic_portfolio_floor": {
+        "enabled": True,
+        "hit_threshold_usd": 5.00,
+        "sub_dollar_base_threshold_usd": 1.00,
+        "subsidy_pool_share_pct": 0.60,
+        "base_marginal_floor_collx": 0.99,
+        "base_marginal_floor_ebay": 1.25,
+        "min_grade_ev_guard": 7.0,
+    },
+    "valuation_v2": {
+        "stale_comp_days": 90,
+        "venue_buyers_premiums": {
+            "ebay": 0.0,
+            "130point": 0.0,
+            "collx": 0.0,
+            "goldin": 0.22,
+            "fanatics_collect": 0.20,
+            "fanatics": 0.20,
+            "pwcc": 0.20,
+            "heritage": 0.20,
+            "alt": 0.06,
+            "myslabs": 0.02,
+        },
+        "gyr_high_threshold": 2.5,
+        "gyr_high_gem_rate": 0.60,
+        "gyr_moderate_threshold": 1.8,
+        "gyr_moderate_gem_rate": 0.45,
+        "ai_escalation_min_usd": 5.00,
+        "ai_daily_budget_usd": 5.00,
+        "ai_monthly_budget_usd": 50.00,
+        "default_ai_model": "gemini-4-hydrogen",
+        "default_thinking_level": "high",
+    },
+    "slabsquatch_automation": {
+        "watched_gdrive_dir": r"G:\My Drive\Tabulas Card Hub\SlabSquatch_Imports",
+        "pending_reminder_hours": 48.0,
+        "rss_enabled": True,
+        "rss_feed_url": "https://slabsquatch.substack.com/feed",
     },
 }
 
@@ -209,10 +298,90 @@ def _apply_flat_policy_aliases(policy: dict[str, Any], updates: Mapping[str, Any
         "psa_fee": ("grading", "psa_fee"),
         "bgs_fee": ("grading", "bgs_fee"),
         "sgc_fee": ("grading", "sgc_fee"),
+        "ai_escalation_min_usd": ("valuation_v2", "ai_escalation_min_usd"),
+        "ai_daily_budget_usd": ("valuation_v2", "ai_daily_budget_usd"),
+        "ai_monthly_budget_usd": ("valuation_v2", "ai_monthly_budget_usd"),
+        "default_ai_model": ("valuation_v2", "default_ai_model"),
+        "default_thinking_level": ("valuation_v2", "default_thinking_level"),
+        "dynamic_portfolio_floor_enabled": ("dynamic_portfolio_floor", "enabled"),
+        "slabsquatch_gdrive_dir": ("slabsquatch_automation", "watched_gdrive_dir"),
+        "slabsquatch_pending_reminder_hours": ("slabsquatch_automation", "pending_reminder_hours"),
     }
     for flat_key, (sec, sub_key) in flat_map.items():
         if flat_key in updates and not isinstance(updates[flat_key], Mapping):
             policy.setdefault(sec, {})[sub_key] = updates[flat_key]
+
+
+def validate_pricing_policy_updates(updates: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    """Validates Valuation Engine v2 policy fields before saving."""
+    if not isinstance(updates, Mapping):
+        return False, "Policy updates must be a JSON object."
+
+    v2 = updates.get("valuation_v2") if isinstance(updates.get("valuation_v2"), Mapping) else {}
+    dp = updates.get("dynamic_portfolio_floor") if isinstance(updates.get("dynamic_portfolio_floor"), Mapping) else {}
+    bf = updates.get("bundles_and_fees") if isinstance(updates.get("bundles_and_fees"), Mapping) else {}
+    sq = updates.get("slabsquatch_automation") if isinstance(updates.get("slabsquatch_automation"), Mapping) else {}
+
+    model_val = v2.get("default_ai_model") if "default_ai_model" in v2 else updates.get("default_ai_model")
+    if model_val is not None:
+        m_str = str(model_val).strip()
+        if m_str not in ("gemini-4-hydrogen", "gemini-4-neon"):
+            return False, f"Invalid default_ai_model {m_str!r}; expected 'gemini-4-hydrogen' or 'gemini-4-neon'."
+
+    think_val = v2.get("default_thinking_level") if "default_thinking_level" in v2 else updates.get("default_thinking_level")
+    if think_val is not None:
+        t_str = str(think_val).strip().lower()
+        if t_str not in ("medium", "high", "xhigh"):
+            return False, f"Invalid default_thinking_level {t_str!r}; expected 'medium', 'high', or 'xhigh'."
+
+    def _chk_nonneg(val: Any, label: str) -> Optional[str]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return f"Invalid numeric value for {label}: {val!r}"
+        if not math.isfinite(f) or f < 0.0:
+            return f"{label} must be >= 0 (got {val!r})."
+        return None
+
+    checks = [
+        (_chk_nonneg(v2.get("ai_escalation_min_usd") if "ai_escalation_min_usd" in v2 else updates.get("ai_escalation_min_usd"), "valuation_v2.ai_escalation_min_usd")),
+        (_chk_nonneg(v2.get("ai_daily_budget_usd") if "ai_daily_budget_usd" in v2 else updates.get("ai_daily_budget_usd"), "valuation_v2.ai_daily_budget_usd")),
+        (_chk_nonneg(v2.get("ai_monthly_budget_usd") if "ai_monthly_budget_usd" in v2 else updates.get("ai_monthly_budget_usd"), "valuation_v2.ai_monthly_budget_usd")),
+        (_chk_nonneg(bf.get("ebay_fixed_fee_under_10"), "bundles_and_fees.ebay_fixed_fee_under_10")),
+        (_chk_nonneg(bf.get("ebay_fixed_fee_over_10"), "bundles_and_fees.ebay_fixed_fee_over_10")),
+        (_chk_nonneg(bf.get("ebay_fixed_fee_threshold"), "bundles_and_fees.ebay_fixed_fee_threshold")),
+        (_chk_nonneg(sq.get("pending_reminder_hours") if "pending_reminder_hours" in sq else updates.get("slabsquatch_pending_reminder_hours"), "slabsquatch_automation.pending_reminder_hours")),
+    ]
+    for err in checks:
+        if err:
+            return False, err
+
+    if "stale_comp_days" in v2 and v2["stale_comp_days"] is not None:
+        try:
+            if int(float(v2["stale_comp_days"])) < 1:
+                return False, "valuation_v2.stale_comp_days must be >= 1."
+        except (TypeError, ValueError):
+            return False, f"Invalid valuation_v2.stale_comp_days: {v2['stale_comp_days']!r}"
+
+    if "subsidy_pool_share_pct" in dp and dp["subsidy_pool_share_pct"] is not None:
+        try:
+            sp = float(dp["subsidy_pool_share_pct"])
+            if not (0.0 <= sp <= 1.0):
+                return False, "dynamic_portfolio_floor.subsidy_pool_share_pct must be between 0.0 and 1.0."
+        except (TypeError, ValueError):
+            return False, f"Invalid dynamic_portfolio_floor.subsidy_pool_share_pct: {dp['subsidy_pool_share_pct']!r}"
+
+    if "min_grade_ev_guard" in dp and dp["min_grade_ev_guard"] is not None:
+        try:
+            mg = float(dp["min_grade_ev_guard"])
+            if not (1.0 <= mg <= 10.0):
+                return False, "dynamic_portfolio_floor.min_grade_ev_guard must be between 1.0 and 10.0."
+        except (TypeError, ValueError):
+            return False, f"Invalid dynamic_portfolio_floor.min_grade_ev_guard: {dp['min_grade_ev_guard']!r}"
+
+    return True, None
 
 
 def load_pricing_policy(path: Optional[Path] = None) -> dict[str, Any]:
@@ -586,6 +755,68 @@ def calculate_shipping_tier(
 # ==============================================================================
 # Minimum Order, Multi-Card Bundle Tiers & Net Pocket Profit Calculator
 # ==============================================================================
+def calculate_ebay_order_fee(
+    order_total_usd: float,
+    *,
+    fee_pct: Optional[float] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, float]:
+    """
+    Applies eBay Standard Trading Card FVF + tiered per-order fee:
+      - fixed_fee = $0.30 when order_total_usd <= $10.00
+      - fixed_fee = $0.40 when order_total_usd >  $10.00
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    bf_cfg = pol.get("bundles_and_fees", DEFAULT_PRICING_POLICY["bundles_and_fees"])
+    total = round(max(_to_float(order_total_usd, 0.0), 0.0), 2)
+    eff_pct = _to_float(fee_pct, _to_float(bf_cfg.get("ebay_fee_pct"), 0.1325))
+    if eff_pct > 1.0:
+        eff_pct = eff_pct / 100.0
+    threshold = _to_float(bf_cfg.get("ebay_fixed_fee_threshold"), 10.00)
+    fee_under = _to_float(bf_cfg.get("ebay_fixed_fee_under_10"), 0.30)
+    fee_over = _to_float(bf_cfg.get("ebay_fixed_fee_over_10"), 0.40)
+
+    if total <= 0.0:
+        fixed_fee = 0.0
+        variable_fee = 0.0
+    else:
+        fixed_fee = round(fee_under if total <= threshold else fee_over, 2)
+        variable_fee = round(total * eff_pct, 2)
+    return {
+        "order_total_usd": total,
+        "fee_pct": round(eff_pct, 6),
+        "fixed_fee": fixed_fee,
+        "variable_fee": variable_fee,
+        "total_fee": round(variable_fee + fixed_fee, 2),
+    }
+
+
+def normalize_venue_comp_price(
+    price_usd: float,
+    venue: str = "ebay",
+    *,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> float:
+    """
+    Normalizes auction house / marketplace all-in prices (with buyer's premiums)
+    back to eBay parity (`goldin: 22%`, `fanatics_collect: 20%`, `heritage: 20%`,
+    `alt: 6%`, `myslabs: 2%`).
+    """
+    raw_p = max(_to_float(price_usd, 0.0), 0.0)
+    if raw_p <= 0.0:
+        return 0.0
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    v2_cfg = pol.get("valuation_v2", DEFAULT_PRICING_POLICY["valuation_v2"])
+    bp_map = v2_cfg.get("venue_buyers_premiums", DEFAULT_PRICING_POLICY["valuation_v2"]["venue_buyers_premiums"])
+    v_key = re.sub(r"[^a-z0-9]+", "_", _clean_str(venue).lower()).strip("_") or "ebay"
+    bp = _to_float(bp_map.get(v_key), 0.0) if isinstance(bp_map, Mapping) else 0.0
+    if bp > 1.0:
+        bp = bp / 100.0
+    if bp <= 0.0:
+        return round(raw_p, 2)
+    return round(raw_p / (1.0 + bp), 2)
+
+
 def calculate_bundle_and_net_profit(
     list_price: float,
     *,
@@ -663,7 +894,11 @@ def calculate_bundle_and_net_profit(
     fixed_fee = _to_float(bf_cfg.get("fixed_order_fee"), 0.30)
 
     fee_basis = discounted_sale_price + (ship_collected if plat_key == "ebay" else 0.0)
-    platform_fee = round(fee_basis * fee_pct + (fixed_fee if discounted_sale_price > 0 else 0.0), 2)
+    if plat_key == "ebay":
+        ebay_fee_info = calculate_ebay_order_fee(fee_basis, fee_pct=fee_pct, policy=pol)
+        platform_fee = ebay_fee_info["total_fee"] if discounted_sale_price > 0 else 0.0
+    else:
+        platform_fee = round(fee_basis * fee_pct + (fixed_fee if discounted_sale_price > 0 else 0.0), 2)
 
     sleeve_cost = _to_float(supplies.get("penny_sleeve"), 0.02)
     holder_cost = _to_float(supplies.get("toploader"), 0.12)
@@ -717,6 +952,99 @@ def _snap_prob_grade_key(raw_grade: float, matrix: Mapping[float, Mapping[float,
     return min(matrix.keys(), key=lambda k: abs(float(k) - clamped))
 
 
+def _resolve_dynamic_grading_fees(
+    declared_value: float,
+    policy: Mapping[str, Any],
+    *,
+    grading_tiers_cache: Optional[Mapping[str, Any]] = None,
+) -> dict[str, float]:
+    """
+    Resolves PSA/BGS/SGC grading fees from DugoutVault cache (`grading_tiers_cache`
+    or `Core.market_engine.load_grading_tiers_cache()` when present on disk outside
+    isolated test vaults), falling back to `policy["grading"]`.
+    """
+    g_cfg = policy.get("grading", DEFAULT_PRICING_POLICY["grading"])
+    psa_fee = _to_float(g_cfg.get("psa_fee"), 24.99)
+    bgs_fee = _to_float(g_cfg.get("bgs_fee"), 34.95)
+    sgc_fee = _to_float(g_cfg.get("sgc_fee"), 15.00)
+
+    tiers_data: Optional[Mapping[str, Any]] = grading_tiers_cache
+    if tiers_data is None and not str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        try:
+            if getattr(_cfg, "GRADING_TIERS_CACHE_FILE", None) and Path(_cfg.GRADING_TIERS_CACHE_FILE).is_file():
+                from Core.market_engine import load_grading_tiers_cache
+                tiers_data = load_grading_tiers_cache()
+        except Exception:
+            tiers_data = None
+
+    if isinstance(tiers_data, Mapping):
+        try:
+            from Core.market_engine import resolve_grading_tier_fee
+            if isinstance(tiers_data.get("PSA"), list) and tiers_data["PSA"]:
+                psa_res = resolve_grading_tier_fee("PSA", max(declared_value, 1.0), dict(tiers_data))
+                if _to_float(psa_res.get("price"), 0.0) > 0:
+                    psa_fee = round(float(psa_res["price"]), 2)
+            if isinstance(tiers_data.get("BGS"), list) and tiers_data["BGS"]:
+                bgs_res = resolve_grading_tier_fee("BGS", max(declared_value, 1.0), dict(tiers_data))
+                if _to_float(bgs_res.get("price"), 0.0) > 0:
+                    bgs_fee = round(float(bgs_res["price"]), 2)
+        except Exception:
+            pass
+
+    return {"psa_fee": psa_fee, "bgs_fee": bgs_fee, "sgc_fee": sgc_fee}
+
+
+def compute_gyr_and_pop_dilution(
+    raw_val: float,
+    projected_psa10: float,
+    psa_fee: float,
+    *,
+    gem_rate: Optional[float] = None,
+    psa10_pop: Optional[int] = None,
+    total_pop: Optional[int] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Computes Grading Yield Ratio (`gyr_ratio = (PSA10 - PSA_fee - Raw) / PSA_fee`)
+    and `pop_dilution_risk` (`LOW` | `MODERATE` | `HIGH` | `UNKNOWN`), distinct
+    from Low-Gem `Pop Trap` (`gem_rate <= 25%`).
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    v2_cfg = pol.get("valuation_v2", DEFAULT_PRICING_POLICY["valuation_v2"])
+    high_gyr = _to_float(v2_cfg.get("gyr_high_threshold"), 2.5)
+    high_gem = _to_float(v2_cfg.get("gyr_high_gem_rate"), 0.60)
+    mod_gyr = _to_float(v2_cfg.get("gyr_moderate_threshold"), 1.8)
+    mod_gem = _to_float(v2_cfg.get("gyr_moderate_gem_rate"), 0.45)
+
+    eff_fee = max(_to_float(psa_fee, 24.99), 0.01)
+    gyr_ratio = round((_to_float(projected_psa10, 0.0) - eff_fee - _to_float(raw_val, 0.0)) / eff_fee, 4)
+
+    eff_gem: Optional[float] = None
+    if gem_rate is not None:
+        g_f = _to_float(gem_rate, -1.0)
+        if g_f >= 0.0:
+            eff_gem = g_f / 100.0 if g_f > 1.0 else g_f
+    elif psa10_pop is not None and total_pop is not None and int(total_pop) > 0:
+        eff_gem = max(0.0, min(1.0, float(psa10_pop) / float(total_pop)))
+
+    if eff_gem is None:
+        risk = "UNKNOWN"
+    elif gyr_ratio > high_gyr and eff_gem > high_gem:
+        risk = "HIGH"
+    elif gyr_ratio > mod_gyr and eff_gem > mod_gem:
+        risk = "MODERATE"
+    else:
+        risk = "LOW"
+
+    return {
+        "gyr_ratio": gyr_ratio,
+        "pop_dilution_risk": risk,
+        "gem_rate": round(eff_gem, 4) if eff_gem is not None else None,
+        "psa10_pop": psa10_pop,
+        "total_pop": total_pop,
+    }
+
+
 def calculate_grading_ev_and_roi(
     market_value: float,
     *,
@@ -729,6 +1057,7 @@ def calculate_grading_ev_and_roi(
     psa10_pop: Optional[int] = None,
     total_pop: Optional[int] = None,
     gem_rate: Optional[float] = None,
+    grading_tiers_cache: Optional[Mapping[str, Any]] = None,
     policy: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """
@@ -757,9 +1086,14 @@ def calculate_grading_ev_and_roi(
         2,
     )
 
-    psa_fee = _to_float(g_cfg.get("psa_fee"), 24.99)
-    bgs_fee = _to_float(g_cfg.get("bgs_fee"), 34.95)
-    sgc_fee = _to_float(g_cfg.get("sgc_fee"), 15.00)
+    dyn_fees = _resolve_dynamic_grading_fees(
+        max(psa10_val, raw_val),
+        pol,
+        grading_tiers_cache=grading_tiers_cache,
+    )
+    psa_fee = dyn_fees["psa_fee"]
+    bgs_fee = dyn_fees["bgs_fee"]
+    sgc_fee = dyn_fees["sgc_fee"]
     selling_fee_pct = _to_float(g_cfg.get("selling_fee_pct"), 0.0)
     if selling_fee_pct > 1.0:
         selling_fee_pct /= 100.0
@@ -813,8 +1147,20 @@ def calculate_grading_ev_and_roi(
     psa_key = _snap_prob_grade_key(float(resolved_psa_grade), _cfg.PSA_PROB_MATRIX)
     psa_dist = dict(_cfg.PSA_PROB_MATRIX[psa_key])
 
+    # < 7.0 Grade Guard: never assume PSA 9/10 upside when pre-grade estimate is below 7.0
+    dp_cfg = pol.get("dynamic_portfolio_floor", DEFAULT_PRICING_POLICY["dynamic_portfolio_floor"])
+    min_grade_guard = _to_float(dp_cfg.get("min_grade_ev_guard"), 7.0)
+    grade_guard_triggered = bool(float(resolved_psa_grade) < min_grade_guard)
+    if grade_guard_triggered:
+        low_dist = {float(g): float(p) for g, p in psa_dist.items() if float(g) < 9.0}
+        low_sum = sum(low_dist.values())
+        if low_sum > 0:
+            psa_dist = {g: round(p / low_sum, 6) for g, p in low_dist.items()}
+        else:
+            psa_dist = {6.0: 1.0}
+
     # Adjust PSA 10 probability when empirical population gem rate shows a tough-gem issue
-    if resolved_gem_rate is not None and 10.0 in psa_dist:
+    if not grade_guard_triggered and resolved_gem_rate is not None and 10.0 in psa_dist:
         base_p10 = psa_dist[10.0]
         blended_p10 = round(min(base_p10, 0.55 * base_p10 + 0.45 * resolved_gem_rate) if resolved_gem_rate < base_p10 else (0.75 * base_p10 + 0.25 * resolved_gem_rate), 4)
         delta = base_p10 - blended_p10
@@ -840,6 +1186,10 @@ def calculate_grading_ev_and_roi(
     est_graded_psa = round(sum(prob * _psa_grade_value(g) for g, prob in psa_dist.items()), 2)
     bgs_key = _snap_prob_grade_key(float(resolved_bgs_grade), _cfg.BGS_PROB_MATRIX)
     bgs_dist = dict(_cfg.BGS_PROB_MATRIX[bgs_key])
+    if float(resolved_bgs_grade) < min_grade_guard:
+        bgs_low = {float(g): float(p) for g, p in bgs_dist.items() if float(g) < 9.0}
+        bgs_sum = sum(bgs_low.values())
+        bgs_dist = {g: round(p / bgs_sum, 6) for g, p in bgs_low.items()} if bgs_sum > 0 else {6.0: 1.0}
     est_graded_bgs = round(sum(prob * _bgs_grade_value(g) for g, prob in bgs_dist.items()), 2)
 
     ev_psa = round(est_graded_psa * (1.0 - selling_fee_pct) - psa_fee, 2)
@@ -888,12 +1238,24 @@ def calculate_grading_ev_and_roi(
 
         if is_pop_trap:
             recommended_action = ACTION_POP_TRAP
+        elif grade_guard_triggered and float(resolved_bgs_grade) < min_grade_guard:
+            recommended_action = ACTION_BUNDLE_BASE if raw_val <= bundle_base_max else ACTION_SELL_RAW
         elif best_net_gain >= min_net_gain and grading_roi_pct >= min_roi_pct:
             recommended_action = ACTION_GRADE
         elif raw_val <= bundle_base_max:
             recommended_action = ACTION_BUNDLE_BASE
         else:
             recommended_action = ACTION_SELL_RAW
+
+    gyr_info = compute_gyr_and_pop_dilution(
+        raw_val,
+        psa10_val,
+        psa_fee,
+        gem_rate=resolved_gem_rate,
+        psa10_pop=p10_pop_clean,
+        total_pop=tot_pop_clean,
+        policy=pol,
+    )
 
     return {
         "market_value": raw_val,
@@ -915,6 +1277,9 @@ def calculate_grading_ev_and_roi(
         "gem_rate": round(resolved_gem_rate, 4) if resolved_gem_rate is not None else None,
         "psa10_pop": p10_pop_clean,
         "total_pop": tot_pop_clean,
+        "gyr_ratio": gyr_info["gyr_ratio"],
+        "pop_dilution_risk": gyr_info["pop_dilution_risk"],
+        "grade_guard_triggered": grade_guard_triggered,
         "psa_prob_distribution": {str(k): round(v, 4) for k, v in psa_dist.items()},
         "best_grader": best_grader,
         "grading_net_ev": best_net_ev,
@@ -1127,5 +1492,824 @@ def compute_active_vs_sold_blend(
             "sold_comps_count": sold_comps_count,
             "active_source": active_source,
             "policy_version": policy_version,
+        },
+    }
+
+
+# ==============================================================================
+# v2 Valuation Engine: 5-Factor IVal, Dual Ranges, STR & Portfolio Floor
+# ==============================================================================
+_ULTRA_HIGH_END_BRAND_RE = re.compile(
+    r"\b(?:national\s+treasures|flawless|eminence|immaculate|dynasty|transcendent|definitive|five\s+star|luminaries)\b",
+    re.IGNORECASE,
+)
+_MID_HIGH_BRAND_RE = re.compile(
+    r"\b(?:finest|tier\s+one|museum\s+collection|tribute|inception|triple\s+threads|sterling|obsidian|noir|spectra|gilded|diamond\s+icons)\b",
+    re.IGNORECASE,
+)
+_CHROME_BRAND_RE = re.compile(
+    r"\b(?:chrome|optic|prizm|select|mosaic|sapphire|cosmic|logofractor|mega\s+box|bowman\s+platinum)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_ival_brand_tier(set_name: str, subset: str = "") -> str:
+    combined = f"{set_name} {subset}".strip()
+    if _ULTRA_HIGH_END_BRAND_RE.search(combined):
+        return "ultra_high_end"
+    if _MID_HIGH_BRAND_RE.search(combined):
+        return "mid_high"
+    if _CHROME_BRAND_RE.search(combined):
+        return "chrome_optic_prizm"
+    return "flagship_paper"
+
+
+def _resolve_auto_relic_role(card: Optional[Mapping[str, Any]]) -> tuple[str, str, str]:
+    sub = _get_card_field(card, "Subset", "Subset_Parallel", "subset")
+    attrs = _get_card_field(card, "Attributes", "attributes")
+    notes = _get_card_field(card, "Grading_Notes", "Notes", "notes")
+    explicit_auto = _get_card_field(card, "Auto_Type", "auto_type")
+    explicit_relic = _get_card_field(card, "Relic_Tier", "relic_tier")
+    explicit_role = _get_card_field(card, "Card_Role", "card_role")
+    blob = f"{sub} {attrs} {notes}"
+
+    if explicit_auto in ("On_Card", "Cut", "Sticker", "None"):
+        auto_type = explicit_auto
+    elif re.search(r"\b(?:cut\s+sig|cut\s+auto)\b", blob, re.I):
+        auto_type = "Cut"
+    elif re.search(r"\b(?:on[\s\-]?card|hard[\s\-]?signed)\b", blob, re.I):
+        auto_type = "On_Card"
+    elif re.search(r"\b(?:sticker\s+auto|sticker)\b", blob, re.I):
+        auto_type = "Sticker"
+    elif re.search(r"\b(?:auto|autograph|autographed|signed|au)\b", blob, re.I):
+        # Default autographs in Chrome/Topps/Heritage without explicit sticker tag to On_Card if on-card brand, else Sticker
+        set_s = _get_card_field(card, "Set", "set")
+        auto_type = "On_Card" if re.search(r"\b(?:chrome|heritage|tribute|inception|dynasty|allen|ginter)\b", set_s, re.I) else "Sticker"
+    else:
+        auto_type = "None"
+
+    if explicit_relic in ("Game_Used", "Player_Worn", "Event_Worn", "Unassociated", "None"):
+        relic_tier = explicit_relic
+    elif re.search(r"\b(?:game[\s\-]?used|game[\s\-]?worn|gu)\b", blob, re.I):
+        relic_tier = "Game_Used"
+    elif re.search(r"\b(?:player[\s\-]?worn)\b", blob, re.I):
+        relic_tier = "Player_Worn"
+    elif re.search(r"\b(?:event[\s\-]?worn)\b", blob, re.I):
+        relic_tier = "Event_Worn"
+    elif re.search(r"\b(?:unassociated|manufactured\s+patch|commemorative)\b", blob, re.I):
+        relic_tier = "Unassociated"
+    elif re.search(r"\b(?:relic|patch|memorabilia|mem|jersey|bat|swatch)\b", blob, re.I):
+        relic_tier = "Game_Used"
+    else:
+        relic_tier = "None"
+
+    if explicit_role in ("1st_Bowman", "Rookie_RC", "Insert_CaseHit", "Legend_HOF", "Veteran"):
+        card_role = explicit_role
+    elif re.search(r"\b(?:1st\s+bowman|bowman\s+1st)\b", blob, re.I):
+        card_role = "1st_Bowman"
+    elif re.search(r"\b(?:rc|rookie)\b", blob, re.I):
+        card_role = "Rookie_RC"
+    elif re.search(r"\b(?:case\s+hit|downtown|kaboom|home\s+field\s+advantage|all\s+kings|stained\s+glass|color\s+blast|hidden\s+gems|ssp)\b", blob, re.I):
+        card_role = "Insert_CaseHit"
+    elif re.search(r"\b(?:hof|hall\s+of\s+fame|legend|retired)\b", blob, re.I):
+        card_role = "Legend_HOF"
+    else:
+        card_role = "Veteran"
+
+    return auto_type, relic_tier, card_role
+
+
+def _detect_serial_chase_flags(card: Optional[Mapping[str, Any]], effective_print_run: int) -> list[str]:
+    if not isinstance(card, Mapping) or effective_print_run <= 1:
+        return []
+    flags: list[str] = []
+    serial_raw = _get_card_field(card, "Serial_Number", "serial_number", "Serial", "serial")
+    if not serial_raw:
+        serial_raw = f"{_get_card_field(card, 'Subset', 'Subset_Parallel')} {_get_card_field(card, 'Attributes')}"
+    m = re.search(r"\b(\d{1,5})\s*/\s*(\d{1,5})\b", serial_raw)
+    if not m:
+        return []
+    num = int(m.group(1))
+    denom = int(m.group(2))
+    if denom <= 1 or num <= 0 or num > denom:
+        return []
+    if num == 1:
+        flags.append("first_in_run")
+    if num == denom:
+        flags.append("last_in_run")
+    jersey_raw = _get_card_field(card, "Jersey_Number", "jersey_number")
+    if jersey_raw.isdigit() and int(jersey_raw) == num:
+        flags.append("jersey_match")
+    if num in (10, 25, 50, 100) and num < denom:
+        flags.append("round_chase")
+    return flags
+
+
+def _compute_ival_condition_multiplier(
+    card: Optional[Mapping[str, Any]],
+    *,
+    gem_rate: Optional[float] = None,
+) -> float:
+    if not isinstance(card, Mapping):
+        return 1.0
+    if not is_card_graded(card):
+        est_raw = _get_card_field(card, "Est_PSA", "Est_Grade")
+        if est_raw:
+            g = _to_float(est_raw, 8.5)
+            if g < 7.0:
+                return round(max(0.45, 0.55 + 0.05 * max(g - 4.0, 0.0)), 4)
+        return 1.0
+
+    comp = canonicalize_grading_company(_get_card_field(card, "Grading_Company")) or "PSA"
+    grade_str = clean_grade_string(_get_card_field(card, "Graded_Grade"), company=comp) or "9"
+    subgrades = _get_card_field(card, "Graded_Subgrades")
+    set_name = _get_card_field(card, "Set", "set")
+    m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", set_name)
+    set_year = int(m_yr.group(1)) if m_yr else 2026
+
+    g_num = _to_float(re.sub(r"[^0-9.]", "", grade_str), 9.0)
+    base_p10 = 4.80
+    if gem_rate is not None:
+        gr = _to_float(gem_rate, -1.0)
+        if gr > 1.0:
+            gr /= 100.0
+        if 0.0 < gr <= 1.0:
+            clamped_gr = max(0.15, min(0.85, gr))
+            base_p10 = round(4.80 * ((0.55 / clamped_gr) ** 0.65), 4)
+
+    if comp == "PSA":
+        if g_num >= 10.0:
+            return round(base_p10, 4)
+        if g_num >= 9.0:
+            return 1.75
+        if g_num >= 8.0:
+            return 1.05
+        return round(max(0.45, 0.60 + 0.08 * max(g_num - 4.0, 0.0)), 4)
+
+    if comp == "BGS":
+        is_black_label = "black label" in f"{grade_str} {subgrades}".lower()
+        if g_num >= 10.0:
+            return round(base_p10 * (2.00 if is_black_label else 1.45), 4)
+        if g_num >= 9.5:
+            return round(base_p10 * 0.70, 4)
+        if g_num >= 9.0:
+            return 1.60
+        return 1.00
+
+    if comp == "CGC":
+        is_pristine = "pristine" in f"{grade_str} {subgrades}".lower()
+        if g_num >= 10.0:
+            return round(base_p10 * (1.15 if is_pristine else 0.78), 4)
+        if g_num >= 9.5:
+            return round(base_p10 * 0.62, 4)
+        return 1.45 if g_num >= 9.0 else 0.95
+
+    if comp == "SGC":
+        if g_num >= 10.0:
+            return round(base_p10 * (0.95 if set_year < 1980 else 0.72), 4)
+        if g_num >= 9.5:
+            return round(base_p10 * (0.75 if set_year < 1980 else 0.58), 4)
+        return 1.55 if g_num >= 9.0 else 0.95
+
+    return 1.25 if g_num >= 9.5 else 1.0
+
+
+def compute_calibrated_ival(
+    card: Optional[Mapping[str, Any]],
+    *,
+    pack_odds_info: Optional[Mapping[str, Any]] = None,
+    player_index: float = 1.0,
+    gem_rate: Optional[float] = None,
+    psa10_pop: Optional[int] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Independent 5-Factor Intrinsic Valuation (`IVal`) that never anchors to sold comps
+    or sealed-box COGS:
+      IVal = base_tier_usd * rarity_multiplier * attribute_multiplier * eff_player_factor * condition_multiplier
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    iv_cfg = pol.get("ival_model", DEFAULT_PRICING_POLICY["ival_model"])
+
+    set_name = _get_card_field(card, "Set", "set")
+    subset = _get_card_field(card, "Subset", "Subset_Parallel", "subset") or "Base"
+    brand_tier = _classify_ival_brand_tier(set_name, subset)
+    brand_medians = iv_cfg.get("brand_base_medians_usd", DEFAULT_PRICING_POLICY["ival_model"]["brand_base_medians_usd"])
+    base_tier_usd = round(max(_to_float(brand_medians.get(brand_tier), 0.25), 0.05), 2)
+
+    auto_type, relic_tier, card_role = _resolve_auto_relic_role(card)
+
+    # 2. Resolve effective print run
+    explicit_pr = extract_print_run_int(card)
+    odds_info = dict(pack_odds_info) if isinstance(pack_odds_info, Mapping) else None
+    if odds_info is None and explicit_pr is None and set_name:
+        try:
+            from Core.pack_odds_engine import get_subset_rarity_info
+            odds_info = get_subset_rarity_info(set_name, subset)
+        except Exception:
+            odds_info = None
+
+    odds_pr: Optional[int] = None
+    if isinstance(odds_info, Mapping):
+        raw_epr = odds_info.get("est_print_run") or odds_info.get("serial_max")
+        if raw_epr is not None and _to_int(raw_epr, 0) > 0:
+            odds_pr = _to_int(raw_epr, 0)
+
+    if explicit_pr is not None and explicit_pr > 0:
+        effective_print_run = int(explicit_pr)
+        print_run_type = "serial_numbered"
+    elif odds_pr is not None and odds_pr > 0:
+        effective_print_run = int(odds_pr)
+        print_run_type = "pack_odds_derived"
+    else:
+        print_run_type = "tier_default"
+        intrinsic_tier, _ = classify_card_intrinsic_floor(card, policy=pol)
+        if re.search(r"\b(?:superfractor|printing\s+plate|1\s*/\s*1)\b", subset, re.I):
+            effective_print_run = 1
+        elif card_role == "Insert_CaseHit":
+            effective_print_run = 250
+        elif auto_type != "None" or relic_tier != "None":
+            effective_print_run = 200
+        elif intrinsic_tier == "parallel":
+            effective_print_run = 2500
+        elif intrinsic_tier == "rc_star_insert":
+            effective_print_run = 5000
+        else:
+            effective_print_run = _to_int(iv_cfg.get("base_print_run_reference"), 100000)
+
+    base_ref = max(_to_float(iv_cfg.get("base_print_run_reference"), 100000.0), 1.0)
+    alpha = max(_to_float(iv_cfg.get("scarcity_alpha"), 0.50), 0.10)
+    max_rar = max(_to_float(iv_cfg.get("max_rarity_multiplier"), 180.0), 1.0)
+    raw_rar = (base_ref / float(max(effective_print_run, 1))) ** alpha
+    rarity_multiplier = round(min(max_rar, max(1.0, raw_rar)), 4)
+
+    # 3. Attribute multiplier + interaction gamma + serial chase bonuses
+    auto_mults = iv_cfg.get("auto_multipliers", DEFAULT_PRICING_POLICY["ival_model"]["auto_multipliers"])
+    relic_mults = iv_cfg.get("relic_multipliers", DEFAULT_PRICING_POLICY["ival_model"]["relic_multipliers"])
+    role_mults = iv_cfg.get("role_multipliers", DEFAULT_PRICING_POLICY["ival_model"]["role_multipliers"])
+    gamma = max(_to_float(iv_cfg.get("interaction_gamma"), 0.35), 0.0)
+
+    attr_mult = (
+        _to_float(auto_mults.get(auto_type), 1.0)
+        * _to_float(relic_mults.get(relic_tier), 1.0)
+        * _to_float(role_mults.get(card_role), 1.0)
+    )
+    if (auto_type != "None" or relic_tier != "None") and effective_print_run <= 99:
+        synergy = 1.0 + gamma * math.log10(max(100.0 / float(max(effective_print_run, 1)), 1.0))
+        attr_mult *= synergy
+
+    serial_chase_flags = _detect_serial_chase_flags(card, effective_print_run)
+    chase_cfg = iv_cfg.get("serial_chase_bonuses", DEFAULT_PRICING_POLICY["ival_model"]["serial_chase_bonuses"])
+    for flag in serial_chase_flags:
+        attr_mult *= _to_float(chase_cfg.get(flag), 1.0)
+    attribute_multiplier = round(max(attr_mult, 0.50), 4)
+
+    # 4. Player index modulated by Card Designation Gate
+    p_idx = max(0.25, min(25.0, _to_float(player_index, 1.0)))
+    damp_cfg = iv_cfg.get("player_index_role_dampening", DEFAULT_PRICING_POLICY["ival_model"]["player_index_role_dampening"])
+    damp = _to_float(damp_cfg.get(card_role), 0.50)
+    eff_player_factor = round(max(0.25, 1.0 + (p_idx - 1.0) * damp), 4)
+
+    # 5. Condition multiplier (gem_rate aware)
+    condition_multiplier = _compute_ival_condition_multiplier(card, gem_rate=gem_rate)
+
+    ival_usd = round(
+        max(base_tier_usd * rarity_multiplier * attribute_multiplier * eff_player_factor * condition_multiplier, 0.05),
+        2,
+    )
+
+    return {
+        "ival_usd": ival_usd,
+        "base_tier_usd": base_tier_usd,
+        "rarity_multiplier": rarity_multiplier,
+        "attribute_multiplier": attribute_multiplier,
+        "player_index": round(p_idx, 4),
+        "effective_player_factor": eff_player_factor,
+        "condition_multiplier": condition_multiplier,
+        "effective_print_run": int(effective_print_run),
+        "print_run_type": print_run_type,
+        "serial_chase_flags": serial_chase_flags,
+        "card_role": card_role,
+        "auto_type": auto_type,
+        "relic_tier": relic_tier,
+        "brand_tier": brand_tier,
+        "psa10_pop": psa10_pop,
+    }
+
+
+def _parse_comp_age_days(comp: Mapping[str, Any], ref_now: datetime) -> Optional[int]:
+    if comp.get("days_ago") is not None and _clean_str(comp.get("days_ago")) != "":
+        d = _to_int(comp.get("days_ago"), -1)
+        if d >= 0:
+            return d
+    raw_date = _clean_str(comp.get("sale_date") or comp.get("sold_date") or comp.get("date"))
+    if not raw_date:
+        return None
+    cleaned = raw_date.replace("Sold ", "").replace("sold ", "").strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(int((ref_now - dt).total_seconds() // 86400), 0)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%m/%d/%Y"):
+        try:
+            dt = datetime.strptime(cleaned[:20].strip(), fmt).replace(tzinfo=timezone.utc)
+            return max(int((ref_now - dt).total_seconds() // 86400), 0)
+        except Exception:
+            continue
+    return None
+
+
+def compute_valuation_math(
+    card: Optional[Mapping[str, Any]],
+    *,
+    sold_comps: Sequence[Mapping[str, Any]] = (),
+    active_listings: Sequence[Mapping[str, Any]] = (),
+    fallback_anchor: Optional[Mapping[str, Any]] = None,
+    print_run_info: Optional[Mapping[str, Any]] = None,
+    pop_stats: Optional[Mapping[str, Any]] = None,
+    portfolio_floor_info: Optional[Mapping[str, Any]] = None,
+    psa9_comps: Sequence[float] = (),
+    psa10_comps: Sequence[float] = (),
+    bgs95_comps: Sequence[float] = (),
+    marketplace: str = "ebay",
+    player_index: float = 1.0,
+    grading_tiers_cache: Optional[Mapping[str, Any]] = None,
+    reference_now: Optional[datetime] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Unified v2 Valuation Math Engine:
+      - Independent 5-factor `IVal`
+      - Separate `completed_sales_range` (venue-normalized, stale >90d aware) and `current_listings_range`
+      - Sell-Through Rate (`str_pct`) & `liquidity_tier` (`HIGH` | `MODERATE` | `ILLIQUID`)
+      - Explicit 3-Tier List Prices (`quick_liquidation_usd`, `market_clearing_bin_obo_usd`, `patient_breakout_ask_usd`)
+        with 0% STR stale-comp bridging
+      - Tiered eBay `$0.30/$0.40` order fee + Net Pocket Profit
+      - Grade-probability-weighted EV (`< 7.0` guard) + GYR Pop-Dilution Risk + 14 canonical CSV columns
+    """
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    v2_cfg = pol.get("valuation_v2", DEFAULT_PRICING_POLICY["valuation_v2"])
+    mp_floors = pol.get("marketplace_floors", DEFAULT_PRICING_POLICY["marketplace_floors"])
+    bf_cfg = pol.get("bundles_and_fees", DEFAULT_PRICING_POLICY["bundles_and_fees"])
+    am_cfg = pol.get("active_market", DEFAULT_PRICING_POLICY["active_market"])
+    stale_days = max(_to_int(v2_cfg.get("stale_comp_days"), 90), 1)
+    ref_now = reference_now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    p_stats = pop_stats if isinstance(pop_stats, Mapping) else {}
+    gem_rate_in = p_stats.get("gem_rate")
+    psa10_pop_in = p_stats.get("psa10_pop")
+    total_pop_in = p_stats.get("total_pop")
+
+    internal_val = compute_calibrated_ival(
+        card,
+        pack_odds_info=print_run_info,
+        player_index=player_index,
+        gem_rate=gem_rate_in,
+        psa10_pop=psa10_pop_in,
+        policy=pol,
+    )
+    ival_usd = float(internal_val["ival_usd"])
+
+    # 1. Completed Sales Range (venue buyer's premium normalized)
+    norm_sold: list[dict[str, Any]] = []
+    for c in sold_comps or ():
+        if not isinstance(c, Mapping):
+            continue
+        raw_p = _to_float(c.get("item_price") if c.get("item_price") is not None else c.get("price"), -1.0)
+        if raw_p <= 0.0:
+            continue
+        venue = _clean_str(c.get("venue") or c.get("source") or "ebay")
+        norm_p = normalize_venue_comp_price(raw_p, venue=venue, policy=pol)
+        if norm_p <= 0.0:
+            continue
+        age_d = _parse_comp_age_days(c, ref_now)
+        rec_w = 2.0 if (age_d is not None and age_d <= 30) else _to_float(c.get("recency_weight"), 1.0)
+        norm_sold.append({"price": norm_p, "weight": max(rec_w, 0.0001), "age_days": age_d})
+
+    # Trim extreme MAD/IQR outliers when n >= 4
+    if len(norm_sold) >= 4:
+        s_prices = sorted(x["price"] for x in norm_sold)
+        med = statistics.median(s_prices)
+        mad = statistics.median([abs(p - med) for p in s_prices])
+        q1 = compute_weighted_percentile(s_prices, 25.0)
+        q3 = compute_weighted_percentile(s_prices, 75.0)
+        iqr = max(q3 - q1, 0.0)
+        if mad > 0:
+            low_f = max(0.05, min(med - 3.5 * mad / 0.6745, q1 - 2.5 * iqr if iqr > 0 else med * 0.25))
+            high_f = max(med + 3.5 * mad / 0.6745, q3 + 2.5 * iqr if iqr > 0 else med * 3.0)
+            trimmed_s = [x for x in norm_sold if low_f <= x["price"] <= high_f]
+            if trimmed_s:
+                norm_sold = trimmed_s
+
+    sold_prices = [x["price"] for x in norm_sold]
+    sold_weights = [x["weight"] for x in norm_sold]
+    sold_ages = [x["age_days"] for x in norm_sold if x["age_days"] is not None]
+    sold_90d_count = sum(1 for x in norm_sold if x["age_days"] is None or x["age_days"] <= stale_days)
+    median_age_days = round(float(statistics.median(sold_ages)), 1) if sold_ages else None
+
+    if sold_prices:
+        sold_low = compute_weighted_percentile(sold_prices, 25.0, weights=sold_weights)
+        sold_med = compute_weighted_percentile(sold_prices, 50.0, weights=sold_weights)
+        sold_high = compute_weighted_percentile(sold_prices, 75.0, weights=sold_weights)
+        comp_method = "exact_sold_comps"
+        stale_warning = bool(sold_90d_count == 0 or (median_age_days is not None and median_age_days > stale_days))
+        lookback_days = int(max(sold_ages)) if sold_ages else stale_days
+    else:
+        sold_low = None
+        sold_med = None
+        sold_high = None
+        comp_method = "fallback_anchor" if (isinstance(fallback_anchor, Mapping) and _to_float(fallback_anchor.get("anchor_usd"), 0.0) > 0) else "internal_ival"
+        stale_warning = True
+        lookback_days = stale_days
+
+    completed_sales_range = {
+        "comp_method": comp_method,
+        "sample_size": len(sold_prices),
+        "lookback_days": lookback_days,
+        "sold_90d_count": sold_90d_count,
+        "median_age_days": median_age_days,
+        "low_usd": sold_low,
+        "median_usd": sold_med,
+        "high_usd": sold_high,
+        "stale_warning": stale_warning,
+    }
+
+    # 2. Current Listings Range (active BIN total prices)
+    raw_active_totals: list[float] = []
+    for it in active_listings or ():
+        if isinstance(it, Mapping):
+            tp = _to_float(it.get("total_price"), -1.0)
+            if tp <= 0.0:
+                ip = _to_float(it.get("item_price") if it.get("item_price") is not None else it.get("price"), -1.0)
+                sp = max(_to_float(it.get("shipping_price"), 0.0), 0.0)
+                tp = round(ip + sp, 2) if ip > 0.0 else -1.0
+            if tp > 0.0:
+                raw_active_totals.append(round(tp, 2))
+        else:
+            fp = _to_float(it, -1.0)
+            if fp > 0.0:
+                raw_active_totals.append(round(fp, 2))
+
+    trim_bot = _to_float(am_cfg.get("trim_bottom_pct"), 0.10)
+    trim_top = _to_float(am_cfg.get("trim_top_pct"), 0.15)
+    act_trim = trim_active_bin_prices(raw_active_totals, trim_bottom_pct=trim_bot, trim_top_pct=trim_top)
+    act_prices = act_trim.get("trimmed_prices") or []
+    active_count = int(act_trim["active_count"])
+    lowest_bin_usd = act_trim["active_min"]
+    active_median_usd = act_trim["active_median"]
+    active_high_usd = round(max(act_prices), 2) if act_prices else None
+
+    current_listings_range = {
+        "active_count": active_count,
+        "lowest_bin_usd": lowest_bin_usd,
+        "active_p25_usd": act_trim["active_p25"],
+        "active_median_usd": active_median_usd,
+        "active_high_usd": active_high_usd,
+    }
+
+    # 3. STR & Liquidity Tier
+    denom_str = sold_90d_count + active_count
+    str_pct: Optional[float] = round(100.0 * sold_90d_count / denom_str, 2) if denom_str > 0 else None
+    if sold_90d_count >= 5 and (str_pct or 0.0) >= 40.0:
+        liquidity_tier = "HIGH"
+    elif sold_90d_count >= 2 or (sold_90d_count >= 1 and active_count > 0):
+        liquidity_tier = "MODERATE"
+    else:
+        liquidity_tier = "ILLIQUID"
+
+    # 4. Effective Floor & Anchor FMV
+    intrinsic_tier, intrinsic_floor = classify_card_intrinsic_floor(card, policy=pol)
+    mp_key = _clean_str(marketplace).lower() or "ebay"
+    mp_floor = _to_float(mp_floors.get(mp_key), _to_float(mp_floors.get("ebay"), 1.25))
+    port_floor = _to_float(portfolio_floor_info.get("dynamic_floor_usd"), 0.0) if isinstance(portfolio_floor_info, Mapping) else 0.0
+    effective_floor = round(max(intrinsic_floor, port_floor) if port_floor > 0 else max(intrinsic_floor, mp_floor if not sold_prices else intrinsic_floor), 2)
+
+    fb_usd = _to_float(fallback_anchor.get("anchor_usd"), 0.0) if isinstance(fallback_anchor, Mapping) else 0.0
+    fallback_tier = _clean_str(fallback_anchor.get("fallback_tier")) if isinstance(fallback_anchor, Mapping) else ("exact" if sold_prices else "internal_ival")
+    if not fallback_tier:
+        fallback_tier = "exact" if sold_prices else "internal_ival"
+
+    if sold_med is not None and sold_med > 0:
+        fmv_usd = round(max(sold_med, intrinsic_floor), 2)
+    elif fb_usd > 0:
+        fmv_usd = round(max(fb_usd, intrinsic_floor), 2)
+    else:
+        fmv_usd = round(max(ival_usd, intrinsic_floor), 2)
+
+    # 5. Explicit 3-Tier List Prices (with 0% STR stale-comp bridge)
+    markup_pct = _to_float(pol.get("negotiation_markup_pct"), 0.18)
+    min_bump = _to_float(pol.get("negotiation_min_bump_usd"), 0.50)
+
+    is_stale_zero_str_bridge = bool(
+        stale_warning
+        and (str_pct == 0.0)
+        and active_count > 0
+        and lowest_bin_usd is not None
+        and lowest_bin_usd > fmv_usd * 1.30
+    )
+
+    if is_stale_zero_str_bridge and lowest_bin_usd is not None:
+        sold_hi_eff = float(sold_high) if sold_high is not None else fmv_usd
+        bridge_target = min(
+            float(lowest_bin_usd) * 0.85,
+            max(sold_hi_eff * 1.15, fmv_usd + 0.35 * (float(lowest_bin_usd) - fmv_usd)),
+        )
+        tier_b = round(max(fmv_usd + min_bump, min(bridge_target, float(lowest_bin_usd) - 0.05)), 2)
+        tier_a = round(max(effective_floor, min(tier_b - 0.50, max(fmv_usd, sold_low or fmv_usd))), 2)
+        tier_c = round(max(tier_b * 1.25, float(lowest_bin_usd) * 0.95), 2)
+    else:
+        raw_p35 = compute_weighted_percentile(sold_prices, 35.0, weights=sold_weights) if sold_prices else fmv_usd
+        raw_p80 = compute_weighted_percentile(sold_prices, 80.0, weights=sold_weights) if sold_prices else round(fmv_usd * (1.0 + markup_pct), 2)
+        undercut_cand = (float(lowest_bin_usd) - 0.05) if (active_count >= 3 and lowest_bin_usd is not None) else raw_p35
+        tier_a = round(max(effective_floor, min(raw_p35, undercut_cand) if active_count >= 3 else raw_p35), 2)
+        tier_b_base = max(raw_p80, round(fmv_usd * (1.0 + markup_pct), 2), round(fmv_usd + min_bump, 2), mp_floor)
+        if active_count >= 3 and act_trim["active_p25"] is not None and active_median_usd is not None:
+            if tier_b_base > float(act_trim["active_p25"]) * _to_float(am_cfg.get("overpriced_p25_multiplier"), 1.15):
+                tier_b_base = min(tier_b_base, float(active_median_usd))
+        tier_b = round(max(tier_b_base, tier_a, mp_floor), 2)
+        tier_c = round(max(tier_b * 1.25, (sold_high or tier_b) * 1.18, active_median_usd or 0.0), 2)
+
+    tier_a = round(max(tier_a, effective_floor), 2)
+    tier_b = round(max(tier_b, tier_a, mp_floor), 2)
+    tier_c = round(max(tier_c, tier_b), 2)
+
+    recommended_list_prices = {
+        "quick_liquidation_usd": tier_a,
+        "market_clearing_bin_obo_usd": tier_b,
+        "patient_breakout_ask_usd": tier_c,
+    }
+
+    # 6. Fees & Net Proceeds (Tiered eBay $0.30/$0.40 or CollX)
+    ship_b = calculate_shipping_tier(tier_b, card=card, card_count=1, policy=pol)
+    profit_a = calculate_bundle_and_net_profit(tier_a, card_count=1, platform=mp_key, card=card, policy=pol)
+    profit_b = calculate_bundle_and_net_profit(tier_b, card_count=1, platform=mp_key, card=card, policy=pol)
+    profit_c = calculate_bundle_and_net_profit(tier_c, card_count=1, platform=mp_key, card=card, policy=pol)
+
+    ebay_fee_b = calculate_ebay_order_fee(
+        tier_b + ship_b["shipping_cost_est"],
+        fee_pct=_to_float(bf_cfg.get("ebay_fee_pct"), 0.1325),
+        policy=pol,
+    )
+
+    fees_out = {
+        "marketplace": mp_key,
+        "fee_pct": ebay_fee_b["fee_pct"] if mp_key == "ebay" else _to_float(bf_cfg.get("collx_fee_pct"), 0.10),
+        "fixed_order_fee": ebay_fee_b["fixed_fee"] if mp_key == "ebay" else _to_float(bf_cfg.get("fixed_order_fee"), 0.30),
+        "total_platform_fee_tier_b": profit_b["platform_fee"],
+        "supplies_cogs": profit_b["supplies_cost"],
+        "shipping_tier": ship_b["shipping_tier"],
+        "shipping_cost_est": ship_b["shipping_cost_est"],
+        "net_pocket_profit_tier_a": profit_a["net_pocket_profit"],
+        "net_pocket_profit_tier_b": profit_b["net_pocket_profit"],
+        "net_pocket_profit_tier_c": profit_c["net_pocket_profit"],
+    }
+
+    # 7. Grade-Weighted EV + GYR Pop-Dilution
+    dual_slab = compute_dual_pricing(
+        sold_prices,
+        comp_weights=sold_weights if sold_weights else None,
+        card=card,
+        marketplace=mp_key,
+        fallback_market_value=fmv_usd,
+        psa9_comps=psa9_comps,
+        psa10_comps=psa10_comps,
+        bgs95_comps=bgs95_comps,
+        policy=pol,
+    )
+    grading = calculate_grading_ev_and_roi(
+        fmv_usd,
+        projected_psa9=dual_slab["projected_psa9"],
+        projected_psa10=dual_slab["projected_psa10"],
+        projected_bgs95=dual_slab["projected_bgs95"],
+        card=card,
+        psa10_pop=psa10_pop_in,
+        total_pop=total_pop_in,
+        gem_rate=gem_rate_in,
+        grading_tiers_cache=grading_tiers_cache,
+        policy=pol,
+    )
+
+    val_source = (
+        f"✓ Verified Sold ({len(sold_prices)})"
+        if sold_prices
+        else (f"🧬 {fallback_tier}" if fallback_tier not in ("exact", "internal_ival") else "≈ Est. (IVal v2)")
+    )
+
+    canonical_csv = {
+        "Raw_Price": fmv_usd,
+        "Valuation_Source": val_source,
+        "Min_Sale_Price": tier_a,
+        "Rec_Sale_Price": tier_b,
+        "PSA_9_Price": grading["PSA_9_Price"],
+        "BGS_9_5_Price": grading["BGS_9_5_Price"],
+        "PSA_10_Price": grading["PSA_10_Price"],
+        "Est_Graded_PSA": grading["Est_Graded_PSA"],
+        "Est_Graded_BGS": grading["Est_Graded_BGS"],
+        "EV_PSA": grading["EV_PSA"],
+        "EV_BGS": grading["EV_BGS"],
+        "Best_Grader": grading["Best_Grader"],
+        "Max_Net_Gain": grading["Max_Net_Gain"],
+        "Recommended_Action": grading["Recommended_Action"],
+    }
+
+    return {
+        "schema_version": 2,
+        "ival_usd": ival_usd,
+        "fmv_usd": fmv_usd,
+        "internal_valuation": internal_val,
+        "completed_sales_range": completed_sales_range,
+        "current_listings_range": current_listings_range,
+        "str_pct": str_pct,
+        "liquidity_tier": liquidity_tier,
+        "recommended_list_prices": recommended_list_prices,
+        "stale_zero_str_bridge_applied": is_stale_zero_str_bridge,
+        "effective_floor_usd": effective_floor,
+        "intrinsic_tier": intrinsic_tier,
+        "intrinsic_floor": intrinsic_floor,
+        "fees": fees_out,
+        "grading": grading,
+        "gyr_ratio": grading["gyr_ratio"],
+        "pop_dilution_risk": grading["pop_dilution_risk"],
+        "fallback_tier": fallback_tier,
+        "canonical_csv": canonical_csv,
+        **canonical_csv,
+    }
+
+
+def compute_portfolio_balanced_floors(
+    inventory_records: Sequence[Mapping[str, Any]],
+    *,
+    pricing_policy: Optional[Mapping[str, Any]] = None,
+    pricing_strategy: Optional[Mapping[str, Any]] = None,
+    marketplace: str = "ebay",
+) -> dict[str, Any]:
+    """
+    Cross-subsidized Dynamic Portfolio-Balanced Floor:
+      - Reads amortized COGS + overhead from `pricing_strategy` (`per_set_unit_cogs` / `computed_unit_cogs_and_overhead`).
+      - Pools expected surplus profit from higher-value hits (`>= $5.00`, parallels, autos, serials, slabs)
+        to offset amortized overhead on sub-`$1.00` raw base commons so commons clear at market/bundle floors
+        (`$0.99` CollX / `$1.25` eBay / bundle min-order) instead of overpriced dead stock.
+    """
+    pol = pricing_policy if isinstance(pricing_policy, Mapping) else load_pricing_policy()
+    dp_cfg = pol.get("dynamic_portfolio_floor", DEFAULT_PRICING_POLICY["dynamic_portfolio_floor"])
+    bf_cfg = pol.get("bundles_and_fees", DEFAULT_PRICING_POLICY["bundles_and_fees"])
+    supplies = bf_cfg.get("supplies_cogs", DEFAULT_PRICING_POLICY["bundles_and_fees"]["supplies_cogs"])
+    mp_key = _clean_str(marketplace).lower() or "ebay"
+
+    strat_root = pricing_strategy if isinstance(pricing_strategy, Mapping) else {}
+    if isinstance(strat_root.get("pricing_strategy"), Mapping):
+        strat_root = strat_root["pricing_strategy"]
+    default_unit_cogs = max(_to_float(strat_root.get("computed_unit_cogs_and_overhead"), 0.25), 0.0)
+    per_set_cogs = strat_root.get("per_set_unit_cogs") if isinstance(strat_root.get("per_set_unit_cogs"), Mapping) else {}
+
+    hit_thresh = _to_float(dp_cfg.get("hit_threshold_usd"), 5.00)
+    sub_dollar_thresh = _to_float(dp_cfg.get("sub_dollar_base_threshold_usd"), 1.00)
+    pool_share = min(max(_to_float(dp_cfg.get("subsidy_pool_share_pct"), 0.60), 0.0), 1.0)
+    base_floor_target = (
+        _to_float(dp_cfg.get("base_marginal_floor_ebay"), 1.25)
+        if mp_key == "ebay"
+        else _to_float(dp_cfg.get("base_marginal_floor_collx"), 0.99)
+    )
+
+    fee_pct = _to_float(bf_cfg.get("ebay_fee_pct"), 0.1325) if mp_key == "ebay" else _to_float(bf_cfg.get("collx_fee_pct"), 0.10)
+    if fee_pct > 1.0:
+        fee_pct /= 100.0
+    sleeve_toploader = _to_float(supplies.get("penny_sleeve"), 0.02) + _to_float(supplies.get("toploader"), 0.12)
+    pwe_mailer = _to_float(supplies.get("pwe_envelope_and_label"), 0.12)
+    single_supplies = round(sleeve_toploader + pwe_mailer, 2)
+
+    for_sale_items: list[dict[str, Any]] = []
+    for idx, rec in enumerate(inventory_records or ()):
+        if not isinstance(rec, Mapping):
+            continue
+        status = _clean_str(rec.get("Status") or rec.get("status")).lower()
+        hold_tag = _clean_str(rec.get("Hold_Tag") or rec.get("hold_tag")).lower()
+        if status == "sold" or "personal collection" in hold_tag:
+            continue
+        sku = _get_card_field(rec, "SKU", "sku") or f"ROW_{idx}"
+        set_name = _get_card_field(rec, "Set", "set")
+        amort_cogs = round(max(_to_float(per_set_cogs.get(set_name), default_unit_cogs), 0.0), 2)
+
+        ref_val = 0.0
+        for vk in ("Raw_Price", "Market_Value", "Est_Value", "Rec_Sale_Price", "Suggested_List_Price"):
+            cand_v = _to_float(rec.get(vk), 0.0)
+            if cand_v > 0.0:
+                ref_val = cand_v
+                break
+        if ref_val <= 0.0:
+            ref_val = compute_calibrated_ival(rec, policy=pol)["ival_usd"]
+
+        int_tier, int_floor = classify_card_intrinsic_floor(rec, policy=pol)
+        is_hit = bool(
+            ref_val >= hit_thresh
+            or is_card_graded(rec)
+            or int_tier in ("serial_numbered", "parallel")
+            or _PARALLEL_HINT_RE.search(f"{_get_card_field(rec, 'Subset', 'Subset_Parallel')} {_get_card_field(rec, 'Attributes')}")
+        )
+        is_sub_dollar_base = bool((not is_hit) and ref_val < sub_dollar_thresh and int_tier == "base_common")
+
+        fixed_f = _to_float(bf_cfg.get("ebay_fixed_fee_under_10"), 0.30) if mp_key == "ebay" else _to_float(bf_cfg.get("fixed_order_fee"), 0.30)
+        unsub_be = round((amort_cogs + single_supplies + fixed_f) / max(1.0 - fee_pct, 0.10), 2)
+
+        for_sale_items.append({
+            "sku": sku,
+            "ref_val": round(ref_val, 2),
+            "amort_cogs": amort_cogs,
+            "int_floor": int_floor,
+            "is_hit": is_hit,
+            "is_sub_dollar_base": is_sub_dollar_base,
+            "unsub_be": unsub_be,
+        })
+
+    hit_surplus_pool = 0.0
+    hit_count = 0
+    sub_base_items: list[dict[str, Any]] = []
+    other_profit = 0.0
+
+    for item in for_sale_items:
+        if item["is_hit"]:
+            hit_count += 1
+            sale_p = max(item["ref_val"], base_floor_target)
+            prof = calculate_bundle_and_net_profit(sale_p, card_count=1, platform=mp_key, policy=pol)["net_pocket_profit"]
+            net_after_cogs = round(prof - item["amort_cogs"], 2)
+            if net_after_cogs > 0:
+                hit_surplus_pool += net_after_cogs
+            other_profit += net_after_cogs
+        elif item["is_sub_dollar_base"]:
+            sub_base_items.append(item)
+        else:
+            sale_p = max(item["ref_val"], base_floor_target)
+            prof = calculate_bundle_and_net_profit(sale_p, card_count=1, platform=mp_key, policy=pol)["net_pocket_profit"]
+            other_profit += round(prof - item["amort_cogs"], 2)
+
+    hit_surplus_pool = round(hit_surplus_pool, 2)
+    available_subsidy = round(hit_surplus_pool * pool_share, 2)
+    remaining_subsidy = available_subsidy
+    total_subsidy_applied = 0.0
+    base_clearing_net = 0.0
+    per_sku: dict[str, dict[str, Any]] = {}
+
+    for item in for_sale_items:
+        sku = item["sku"]
+        if item["is_sub_dollar_base"]:
+            needed_sub = round(max(item["unsub_be"] - base_floor_target, item["amort_cogs"]), 2)
+            applied = round(min(needed_sub, remaining_subsidy), 2) if remaining_subsidy > 0 else 0.0
+            remaining_subsidy = round(max(remaining_subsidy - applied, 0.0), 2)
+            total_subsidy_applied = round(total_subsidy_applied + applied, 2)
+            dyn_floor = round(max(item["int_floor"], base_floor_target if applied > 0 else min(item["unsub_be"], base_floor_target)), 2)
+            # Base commons clear via 5-card bundle or $0.99/$1.25 market floor (shared order fixed fee + mailer)
+            bundle_prof = calculate_bundle_and_net_profit(
+                dyn_floor,
+                card_count=5,
+                platform=mp_key,
+                policy=pol,
+            )["net_pocket_profit"]
+            per_card_bundle_net = round(bundle_prof / 5.0 - item["amort_cogs"], 2)
+            base_clearing_net += per_card_bundle_net
+            per_sku[sku] = {
+                "dynamic_floor_usd": dyn_floor,
+                "unsubsidized_breakeven_usd": item["unsub_be"],
+                "subsidy_applied_usd": applied,
+                "amortized_cogs_usd": item["amort_cogs"],
+                "bundle_recommended": True,
+                "role_bucket": "sub_dollar_base",
+            }
+        else:
+            dyn_floor = round(max(item["int_floor"], base_floor_target if item["ref_val"] >= base_floor_target else item["int_floor"]), 2)
+            per_sku[sku] = {
+                "dynamic_floor_usd": dyn_floor,
+                "unsubsidized_breakeven_usd": item["unsub_be"],
+                "subsidy_applied_usd": 0.0,
+                "amortized_cogs_usd": item["amort_cogs"],
+                "bundle_recommended": False,
+                "role_bucket": "hit" if item["is_hit"] else "mid_tier",
+            }
+
+    total_amortized_cogs = round(sum(it["amort_cogs"] for it in for_sale_items), 2)
+    aggregate_net_profit = round(other_profit + base_clearing_net, 2)
+    for_sale_count = len(for_sale_items)
+    avg_profit = round(aggregate_net_profit / for_sale_count, 2) if for_sale_count > 0 else 0.0
+
+    return {
+        "per_sku": per_sku,
+        "summary": {
+            "marketplace": mp_key,
+            "for_sale_count": for_sale_count,
+            "hit_count": hit_count,
+            "sub_dollar_base_count": len(sub_base_items),
+            "total_amortized_cogs_usd": total_amortized_cogs,
+            "hit_surplus_pool_usd": hit_surplus_pool,
+            "available_subsidy_pool_usd": available_subsidy,
+            "total_subsidy_applied_usd": total_subsidy_applied,
+            "aggregate_projected_net_profit_usd": aggregate_net_profit,
+            "projected_avg_profit_per_card_usd": avg_profit,
+            "portfolio_breakeven_met": bool(aggregate_net_profit >= 0.0 and for_sale_count > 0),
         },
     }

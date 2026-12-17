@@ -737,6 +737,42 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return {}
 
     def _mock_ai_transport(req: dict[str, Any]) -> Any:
+        if str(req.get("source") or "") == "gemini_interactions":
+            return {
+                "id": "int_mock_bughunt_1",
+                "usage": {
+                    "total_input_tokens": 5000,
+                    "total_cached_tokens": 4200,
+                    "total_output_tokens": 120,
+                    "total_thought_tokens": 80,
+                },
+                "output_text": json.dumps(
+                    {
+                        "disambiguation_confidence": "HIGH",
+                        "card_role": "Rookie_Base",
+                        "auto_type": "None",
+                        "relic_tier": "None",
+                        "disambiguated_subset": "Base",
+                        "disambiguated_print_run": 0,
+                        "stale_warning": False,
+                        "sell_through_rate_pct": 50.0,
+                        "pop_dilution_risk": "LOW",
+                        "sold_low_usd": 45.0,
+                        "sold_median_usd": 55.0,
+                        "sold_high_usd": 65.0,
+                        "active_floor_usd": 59.99,
+                        "active_median_usd": 69.99,
+                        "active_high_usd": 85.0,
+                        "quick_liquidation_usd": 52.0,
+                        "market_clearing_bin_obo_usd": 64.99,
+                        "patient_breakout_ask_usd": 79.99,
+                        "needs_neon_review": False,
+                        "accepted_comp_urls": ["https://130point.com/sales"],
+                        "rejected_comp_reasons": [],
+                        "comp_audit_notes": "Mock Gemini 4 Interactions valuation.",
+                    }
+                ),
+            }
         return {
             "candidates": [
                 {
@@ -1183,7 +1219,7 @@ def test_valuation_ai_currency_tier3b_live_single_and_sold_cards_bool_fixes(isol
     st_ai, _, b_ai, _ = call(
         "POST",
         "/api/valuation/ai-deep-comp",
-        {"sku": "1000003", "model_id": "gemini-4-hydrogen", "persist_csv": False},
+        {"sku": "1000003", "model_id": "gemini-3.8-flash", "persist_csv": False},
     )
     assert st_ai == 200 and b_ai["ok"] is True
     assert b_ai["Market_Value"] == pytest.approx(55.0)
@@ -1365,6 +1401,14 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/valuation/policy?unit_price=2.50&card_count=3&platform=collx",
         "/api/valuation/audit?sku=1000001",
         "/api/valuation/audit/1000001",
+        "/api/valuation/v2/portfolio-floor-summary?marketplace=ebay",
+        "/api/valuation/v2/quotas",
+        "/api/valuation/ai-budget",
+        "/api/valuation/active-market?sku=1000001",
+        "/api/valuation/active-market/1000001",
+        "/api/valuation/thesaurus/status?player=Aaron%20Judge",
+        "/api/valuation/thesaurus/overrides",
+        "/api/pack-odds/slabsquatch-log?limit=10",
         "/api/inventory/committed-batches",
         "/api/dev/orphan-collection-images",
         "/api/dev/inventory-audit",
@@ -1506,7 +1550,13 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/values-comps/set-comp", {"sku": "1000001", "comp_sku": "1000002", "comp_value": 10.0, "multiplier": 0.5})
     hit("POST", "/api/valuation/policy", {"preview_only": True, "policy": {"marketplace_floors": {"collx": 0.99}}})
     hit("POST", "/api/valuation/price-cards", {"skus": ["1000001"], "persist_csv": False})
-    hit("POST", "/api/valuation/ai-deep-comp", {"sku": "1000002", "model_id": "gemini-4-hydrogen", "persist_csv": False})
+    hit("POST", "/api/valuation/ai-deep-comp", {"sku": "1000002", "model_id": "gemini-4-hydrogen", "thinking_level": "high", "persist_csv": False})
+    hit("POST", "/api/valuation/v2/apply-tier", {"sku": "1000001", "tier": "market_clearing_bin_obo_usd", "price": 4.99})
+    hit("POST", "/api/valuation/thesaurus/overrides", {"players": {"Aaron Judge": {"sport": "MLB", "position_group": "HITTER", "career_stage": "VETERAN", "liquid_anchor_usd": 10.0}}})
+    hit("POST", "/api/valuation/thesaurus/refresh", {})
+    hit("POST", "/api/pack-odds/slabsquatch-ingest", {"raw_text": "Base Foil Filagree- ~820 ea", "set_name": "2026 Topps Baseball"})
+    hit("POST", "/api/pack-odds/slabsquatch-scan", {"include_gdrive": False})
+    hit("POST", "/api/pack-odds/slabsquatch-rss", {})
 
     for mkt_act in ("refresh_tiers", "purge_comps", "save_alert_settings"):
         hit("POST", "/api/market/action", {"action": mkt_act, "settings": {"email_enabled": False}})

@@ -29,10 +29,11 @@ from Core.valuation_engine import (
     record_card_valuation_audit,
 )
 
-__version__ = "0.29.0-beta.1"
+__version__ = "0.30.0-beta.1"
 
 SUPPORTED_AI_COMP_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
+    "gemini-4-neon",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
 )
@@ -132,8 +133,18 @@ def _parse_gemini_envelope(resp: Any) -> tuple[dict[str, Any], list[dict[str, st
         raise ValueError(f"Unexpected Gemini response type: {type(resp).__name__}")
 
     # Direct pre-parsed dict shortcut for tests if `market_value` is at top level
-    if "market_value" in resp and "candidates" not in resp:
+    if "market_value" in resp and "candidates" not in resp and "steps" not in resp:
         return (dict(resp), grounding_sources)
+
+    if isinstance(resp.get("steps"), list):
+        step_texts: list[str] = []
+        for st in resp["steps"]:
+            if isinstance(st, Mapping) and str(st.get("type") or "").lower() == "model_output":
+                for blk in (st.get("content") or []):
+                    if isinstance(blk, Mapping) and blk.get("text"):
+                        step_texts.append(str(blk["text"]))
+        if step_texts:
+            return (_extract_json_dict("\n".join(step_texts)), grounding_sources)
 
     candidates = resp.get("candidates")
     if not isinstance(candidates, list) or not candidates:
@@ -156,6 +167,28 @@ def _parse_gemini_envelope(resp: Any) -> tuple[dict[str, Any], list[dict[str, st
     return (_extract_json_dict(combined_text), grounding_sources)
 
 
+def run_v2_ai_deep_comp(
+    card_dict: Mapping[str, Any],
+    model_id: str = "gemini-4-hydrogen",
+    *,
+    transport: Optional[Callable[..., Any]] = None,
+    db_path: Optional[Path | str] = None,
+    policy: Optional[Mapping[str, Any]] = None,
+    bypass_gate: bool = True,
+) -> dict[str, Any]:
+    """Delegates directly to the Gemini 4 Interactions API v2 pipeline."""
+    from Core.valuation_ai_pipeline import run_valuation_ai_pipeline
+
+    return run_valuation_ai_pipeline(
+        card_dict,
+        model_id=model_id,
+        bypass_gate=bypass_gate,
+        transport=transport,
+        db_path=db_path,
+        policy=policy,
+    )
+
+
 def run_ai_deep_comp(
     card_dict: Mapping[str, Any],
     model_id: str = "gemini-4-hydrogen",
@@ -163,12 +196,21 @@ def run_ai_deep_comp(
     transport: Optional[Callable[..., Any]] = None,
     db_path: Optional[Path | str] = None,
     policy: Optional[Mapping[str, Any]] = None,
+    use_v2_pipeline: bool = False,
 ) -> dict[str, Any]:
     """
     Executes an on-demand Gemini Grounded Search (`tools=[{"google_search": {}}]`) deep-comp
     for scarce/uncomped cards, meters against the `5,000/mo` free tier in `valuation_cache.sqlite3`,
     and computes full Storefront Dual Pricing, Shipping Tier, Net Profit & Grading EV.
     """
+    if use_v2_pipeline:
+        return run_v2_ai_deep_comp(
+            card_dict,
+            model_id=model_id,
+            transport=transport,
+            db_path=db_path,
+            policy=policy,
+        )
     chosen_model = str(model_id or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
     if chosen_model not in SUPPORTED_AI_COMP_MODELS:
         raise ValueError(
@@ -207,7 +249,7 @@ def run_ai_deep_comp(
         },
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.1},
+        "generationConfig": {"thinking_level": "high", "max_output_tokens": 65536},
     }
     headers = {
         "Content-Type": "application/json",

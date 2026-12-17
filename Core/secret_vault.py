@@ -38,6 +38,13 @@ OPTIONAL_SECRET_KEYS: tuple[str, ...] = (
     "EBAY_USER_TOKEN",
     "EBAY_USER_REFRESH_TOKEN",
     "GITHUB_TOKEN",
+    "COMPSNIPER_API_KEY",
+    "COMPSAPI_API_KEY",
+)
+
+UI_VAULT_SECRET_KEYS: tuple[str, ...] = SUPPORTED_SECRET_KEYS + (
+    "COMPSNIPER_API_KEY",
+    "COMPSAPI_API_KEY",
 )
 
 SECRET_PROVIDER_LABELS: dict[str, str] = {
@@ -47,6 +54,8 @@ SECRET_PROVIDER_LABELS: dict[str, str] = {
     "EBAY_CLIENT_SECRET": "eBay Client Secret",
     "CARDHEDGE_API_KEY": "CardHedge",
     "GITHUB_TOKEN": "GitHub Updater Token",
+    "COMPSNIPER_API_KEY": "CompSniper (3yr Sold History)",
+    "COMPSAPI_API_KEY": "CompsAPI (Pop/Gem Fallback)",
 }
 
 _SECRET_KEY_ALIASES: dict[str, str] = {
@@ -79,6 +88,12 @@ _SECRET_KEY_ALIASES: dict[str, str] = {
     "TABULAS_GITHUB_TOKEN": "GITHUB_TOKEN",
     "GITHUB_UPDATER_TOKEN": "GITHUB_TOKEN",
     "GH_TOKEN": "GITHUB_TOKEN",
+    "COMPSNIPER_API_KEY": "COMPSNIPER_API_KEY",
+    "COMPSNIPER": "COMPSNIPER_API_KEY",
+    "COMPSNIPER_KEY": "COMPSNIPER_API_KEY",
+    "COMPSAPI_API_KEY": "COMPSAPI_API_KEY",
+    "COMPSAPI": "COMPSAPI_API_KEY",
+    "COMPSAPI_KEY": "COMPSAPI_API_KEY",
 }
 
 _LEGACY_JSON_KEY_MAP: dict[str, str] = {
@@ -610,14 +625,16 @@ def delete_secret(key_name: str) -> bool:
     return backend.delete_secret(canon_key)
 
 
-def get_secrets_status() -> dict[str, Any]:
+def get_secrets_status(include_optional_valuation: bool = True) -> dict[str, Any]:
     """
-    Returns safe configuration status for all `SUPPORTED_SECRET_KEYS`.
+    Returns safe configuration status for all `SUPPORTED_SECRET_KEYS` (plus optional
+    valuation keys `COMPSNIPER_API_KEY` and `COMPSAPI_API_KEY` when `include_optional_valuation=True`).
     NEVER includes raw secret strings anywhere in the returned dictionary.
     """
     backend = get_active_vault_backend()
     providers: dict[str, dict[str, Any]] = {}
-    for key_name in SUPPORTED_SECRET_KEYS:
+    keys_iter = UI_VAULT_SECRET_KEYS if include_optional_valuation else SUPPORTED_SECRET_KEYS
+    for key_name in keys_iter:
         sv = get_secret(key_name)
         configured = bool(sv)
         providers[key_name] = {

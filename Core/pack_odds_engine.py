@@ -20,8 +20,9 @@ Supports:
 
 from collections import OrderedDict
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
+import hashlib
 import io
 import json
 import math
@@ -30,7 +31,8 @@ from pathlib import Path
 import re
 from statistics import median
 import threading
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Union
+import xml.etree.ElementTree as ET
 
 import Core.config as _cfg
 
@@ -48,6 +50,8 @@ __version__ = "0.29.0-beta.11"
 
 SCHEMA_VERSION = 1
 TOPPS_ODDS_INDEX_URL = "https://www.topps.com/pages/odds"
+DEFAULT_GDRIVE_SLABSQUATCH_DIR = Path(r"G:\My Drive\Tabulas Card Hub\SlabSquatch_Imports")
+DEFAULT_PENDING_REMINDER_HOURS = 48.0
 
 _ORIG_CHECKLIST_DIR = Path(getattr(_cfg, "CHECKLIST_DIR", Path(_cfg._INITIAL_BASE_DIR) / "Data" / "Checklists_and_Resources"))
 
@@ -115,11 +119,29 @@ _PACK_CARDS_RE = re.compile(
     re.IGNORECASE,
 )
 _GUIDE_PR_RE = re.compile(
-    r"(?:~|approx\.?|est\.?|about)?\s*(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?)\b"
+    r"(?:~|approx\.?|est\.?|about)\s*(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?(?!\s*(?:cl|checklist)\b)|only)?\b"
+    r"|(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?(?!\s*(?:cl|checklist)\b))\b"
+    r"|(?:[-–—:]\s*)(\d[\d,]*)\s*only\b"
     r"|print\s*run\s*[:\-]\s*~?\s*(\d[\d,]*)\b",
     re.IGNORECASE,
 )
 _GUIDE_TILDE_NUM_RE = re.compile(r"~\s*(\d[\d,]*)\b")
+_GUIDE_CHECKLIST_PAREN_RE = re.compile(
+    r"\(\s*(\d[\d,]*)\s*[- ]?\s*cards?\s*(?:cl|checklist)\s*\)",
+    re.IGNORECASE,
+)
+_GUIDE_FORMAT_ONLY_PAREN_RE = re.compile(
+    r"\(\s*(?:[^()]*\b(?:only|exclusive|excl\.?)\b[^()]*)\)",
+    re.IGNORECASE,
+)
+_BASE_PROD_LABEL_RE = re.compile(
+    r"^base(?:\s+card)?\s+production$",
+    re.IGNORECASE,
+)
+_PENDING_HEADER_IGNORE_RE = re.compile(
+    r"^(?:subject|from|to|date|sent|http|https|note|notes|source|link)\b",
+    re.IGNORECASE,
+)
 
 _AUTO_RE = re.compile(
     r"\b(?:autographs?|autos?|signatures?|signed|cut\s+sig(?:nature)?s?|ink)\b",
@@ -164,6 +186,51 @@ def get_pack_odds_json_path(store_path: Optional[Path | str] = None) -> Path:
 def get_pack_odds_csv_path(store_path: Optional[Path | str] = None) -> Path:
     """Resolves the flat CSV summary path alongside `Set_Pack_Odds.json`."""
     return get_pack_odds_json_path(store_path).with_suffix(".csv")
+
+
+def get_slabsquatch_imports_dir(imports_dir: Optional[Path | str] = None) -> Path:
+    """Resolves `Data/Checklists_and_Resources/SlabSquatch_Imports` dynamically via `Core.config`."""
+    if imports_dir is not None:
+        return Path(imports_dir)
+    cfg_dir = Path(getattr(_cfg, "CHECKLIST_DIR", _ORIG_CHECKLIST_DIR))
+    if cfg_dir != _ORIG_CHECKLIST_DIR:
+        return cfg_dir / "SlabSquatch_Imports"
+    return _cfg.resolve_sandbox_write_path(
+        _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "SlabSquatch_Imports"
+    )
+
+
+def get_slabsquatch_gdrive_dir(gdrive_dir: Optional[Path | str] = None) -> Optional[Path]:
+    """
+    Resolves the optional Google Drive SlabSquatch mirror folder
+    (default `G:\\My Drive\\Tabulas Card Hub\\SlabSquatch_Imports`).
+    Returns `None` when absent or when running in isolated test/sandbox mode
+    without an explicit `gdrive_dir`.
+    """
+    if gdrive_dir is not None and str(gdrive_dir).strip():
+        cand = Path(gdrive_dir)
+        return cand if cand.is_dir() else None
+
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return None
+    if str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox":
+        return None
+
+    env_dir = str(os.environ.get("TABULAS_SLABSQUATCH_GDRIVE_DIR") or "").strip()
+    if env_dir:
+        cand = Path(env_dir)
+        return cand if cand.is_dir() else None
+
+    try:
+        settings = _cfg.load_scraper_settings()
+        cfg_gd = str(settings.get("slabsquatch_gdrive_dir") or "").strip()
+        if cfg_gd:
+            cand = Path(cfg_gd)
+            return cand if cand.is_dir() else None
+    except Exception:
+        pass
+
+    return DEFAULT_GDRIVE_SLABSQUATCH_DIR if DEFAULT_GDRIVE_SLABSQUATCH_DIR.is_dir() else None
 
 
 def _empty_store() -> dict[str, Any]:
@@ -246,6 +313,7 @@ def save_pack_odds_store(
         "Odds_By_Format",
         "Source",
         "Updated_At",
+        "Format_EV_Summary",
     ]
     csv_rows: list[dict[str, Any]] = []
     for set_key in sorted(out_store["sets"].keys()):
@@ -254,6 +322,8 @@ def save_pack_odds_store(
             continue
         set_disp = str(set_rec.get("set_name") or set_key)
         set_upd = str(set_rec.get("updated_at") or now_iso)
+        fmt_ev_map = set_rec.get("format_ev") if isinstance(set_rec.get("format_ev"), dict) else {}
+        fmt_ev_str = "; ".join(f"{k}: {v}" for k, v in sorted(fmt_ev_map.items())) if fmt_ev_map else ""
         subs_map = set_rec.get("subsets") or {}
         ordered_subs = sorted(
             (s for s in subs_map.values() if isinstance(s, dict)),
@@ -273,6 +343,7 @@ def save_pack_odds_store(
                 "Odds_By_Format": odds_str,
                 "Source": str(sub_rec.get("source") or set_rec.get("source") or ""),
                 "Updated_At": set_upd,
+                "Format_EV_Summary": fmt_ev_str,
             })
 
     buf = io.StringIO()
@@ -840,21 +911,28 @@ def parse_print_run_guide_pdf(
     """
     lines = extract_pdf_lines(pdf_source)
     parsed_rows: dict[str, dict[str, Any]] = {}
+    pending_label: Optional[str] = None
 
     for raw_ln in lines:
         ln = _clean_label(raw_ln).replace("|", " ")
         if not ln:
             continue
 
-        s_max = extract_serial_max(ln)
-        m_guide = _GUIDE_PR_RE.search(ln)
-        m_tilde = _GUIDE_TILDE_NUM_RE.search(ln) if not m_guide else None
+        work_ln = _GUIDE_CHECKLIST_PAREN_RE.sub(" ", ln)
+        work_ln = _GUIDE_FORMAT_ONLY_PAREN_RE.sub(" ", work_ln)
+        work_ln = _clean_label(work_ln)
+        if not work_ln:
+            continue
+
+        s_max = extract_serial_max(work_ln)
+        m_guide = _GUIDE_PR_RE.search(work_ln)
+        m_tilde = _GUIDE_TILDE_NUM_RE.search(work_ln) if not m_guide else None
 
         est_pr: Optional[int] = None
-        cut_pos = len(ln)
+        cut_pos = len(work_ln)
         if m_guide:
             try:
-                num_tok = (m_guide.group(1) or m_guide.group(2) or "").replace(",", "")
+                num_tok = next((g for g in m_guide.groups() if g), "").replace(",", "")
                 est_pr = int(num_tok)
                 cut_pos = min(cut_pos, m_guide.start())
             except Exception:
@@ -870,14 +948,28 @@ def parse_print_run_guide_pdf(
             est_pr = s_max
 
         if est_pr is None:
+            stripped_hdr = work_ln.rstrip(": ").strip()
+            if (
+                len(work_ln) <= 80
+                and not _PENDING_HEADER_IGNORE_RE.match(work_ln)
+                and (work_ln.endswith(":") or _BASE_PROD_LABEL_RE.match(stripped_hdr))
+            ):
+                pending_label = work_ln.rstrip(" :-–—").strip()
+            else:
+                pending_label = None
             continue
 
-        label_part = ln[:cut_pos]
+        label_part = work_ln[:cut_pos]
         label_part = re.sub(r"\s*#\s*/\s*\d+|\s*/\s*\d+\b", "", label_part)
-        label_part = re.sub(r"[\-\–\—:•\*]+$", "", label_part).strip()
+        label_part = re.sub(r"[\s\-\–\—:•\*]+$", "", label_part).strip()
         label_part = _clean_label(label_part)
+        if not label_part and pending_label:
+            label_part = pending_label
+        pending_label = None
         if not label_part or len(label_part) > 90:
             continue
+        if _BASE_PROD_LABEL_RE.match(label_part):
+            label_part = "Base"
 
         matched_name = match_subset_to_checklist(label_part, checklist_subsets=checklist_subsets)
         key_cf = matched_name.casefold()
@@ -1344,10 +1436,948 @@ def refresh_all_pack_odds(
     }
 
 
+# ==============================================================================
+# 6. SLABSQUATCH .XLSX / .CSV ETL, WATCHED FOLDER & RSS HOOK (v0.30.0)
+# ==============================================================================
+def _coerce_source_bytes(source: Union[str, Path, bytes]) -> tuple[bytes, str]:
+    if isinstance(source, (bytes, bytearray)):
+        return bytes(source), ""
+    if isinstance(source, Path):
+        return source.read_bytes(), source.name
+    if isinstance(source, str):
+        cand = Path(source)
+        try:
+            if cand.exists() and cand.is_file():
+                return cand.read_bytes(), cand.name
+        except OSError:
+            pass
+        return source.encode("utf-8"), ""
+    return b"", ""
+
+
+def _parse_int_or_none(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = re.sub(r"[^0-9.\-]", "", str(val).replace("~", "").replace(",", "").strip())
+    if not s or s in (".", "-", "-."):
+        return None
+    try:
+        v = int(round(float(s)))
+        return v if v > 0 else None
+    except Exception:
+        return None
+
+
+def _parse_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = re.sub(r"[^0-9.\-]", "", str(val).replace("$", "").replace(",", "").strip())
+    if not s or s in (".", "-", "-."):
+        return None
+    try:
+        v = float(s)
+        return round(v, 4) if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _detect_sheet_columns(headers: list[str]) -> dict[str, Any]:
+    col_map: dict[str, Any] = {
+        "subset": None,
+        "print_run": None,
+        "serial_max": None,
+        "card_count": None,
+        "odds_cols": {},
+        "ev_cols": {},
+    }
+    for idx, raw_h in enumerate(headers):
+        h = _clean_label(raw_h).lower()
+        if not h:
+            continue
+        if col_map["subset"] is None and any(k in h for k in ("subset", "parallel", "insert", "card type", "variation", "name")):
+            col_map["subset"] = idx
+            continue
+        if col_map["print_run"] is None and any(k in h for k in ("est print run", "est_print_run", "print run", "print_run", "copies", "per card")):
+            col_map["print_run"] = idx
+            continue
+        if col_map["serial_max"] is None and any(k in h for k in ("serial", "numbered", "cap", "/#")):
+            col_map["serial_max"] = idx
+            continue
+        if col_map["card_count"] is None and any(k in h for k in ("card count", "card_count", "checklist size", "cards in set")):
+            col_map["card_count"] = idx
+            continue
+
+        # Check Format EV / Hit Rate / Cost-per-Auto columns BEFORE plain format odds
+        if any(k in h for k in ("cost per auto", "cost_per_auto", "hit rate", "hit_rate", "box ev", "format ev", "box price", "autos per box", "ev")):
+            col_map["ev_cols"][idx] = _clean_label(raw_h)
+            continue
+
+        # Match Format Odds columns (e.g. "Hobby", "Jumbo Odds", "Blaster 1:X")
+        for alias, canon in _FORMAT_ALIASES.items():
+            if re.search(rf"\b{re.escape(alias)}\b", h):
+                col_map["odds_cols"][idx] = canon
+                break
+
+    if col_map["subset"] is None and headers:
+        col_map["subset"] = 0
+    return col_map
+
+
+def parse_slabsquatch_spreadsheet(
+    source: Union[str, Path, bytes],
+    *,
+    filename: str = "",
+    set_name: str = "",
+    checklist_subsets: Optional[Iterable[str]] = None,
+) -> dict[str, Any]:
+    """
+    Parses SlabSquatch breakdowns from `.xlsx`, `.csv`, `.pdf`, or `.txt`/Markdown:
+      - Auto-detects Subset/Parallel, Est Print Run, Serial Cap, Format Odds,
+        Hit Rates, and Cost-Per-Auto / Format EV benchmarks.
+      - Derives missing print runs via `compute_derived_print_runs()` and ranks via `assign_rarity_ranks()`.
+    """
+    raw_bytes, detected_name = _coerce_source_bytes(source)
+    eff_filename = _clean_label(filename or detected_name)
+    ext = Path(eff_filename).suffix.lower() if eff_filename else ""
+
+    eff_set = _clean_label(set_name)
+    if not eff_set and eff_filename:
+        stem_clean = Path(eff_filename).stem.replace("_", " ").replace("-", " ")
+        stem_clean = re.sub(r"\b(?:slabsquatch|print\s*runs?|pack\s*odds)\b", "", stem_clean, flags=re.IGNORECASE)
+        eff_set = _clean_label(stem_clean)
+    eff_set = eff_set or "Unknown Set"
+
+    if not ext and raw_bytes.lstrip().startswith(b"%PDF"):
+        ext = ".pdf"
+    elif not ext and raw_bytes[:2] == b"PK":
+        ext = ".xlsx"
+
+    if ext == ".pdf":
+        lines = extract_pdf_lines(raw_bytes)
+        if _detect_pdf_source_type(lines, source_type="auto") == "topps_odds":
+            res = parse_topps_odds_pdf(raw_bytes, set_name=eff_set, checklist_subsets=checklist_subsets)
+        else:
+            res = parse_print_run_guide_pdf(raw_bytes, set_name=eff_set, checklist_subsets=checklist_subsets)
+        res.setdefault("format_ev", {})
+        res["source"] = "slabsquatch_etl"
+        return res
+
+    if ext in (".txt", ".md"):
+        res = parse_print_run_guide_pdf(
+            raw_bytes.decode("utf-8-sig", errors="replace"),
+            set_name=eff_set,
+            checklist_subsets=checklist_subsets,
+        )
+        res.setdefault("format_ev", {})
+        res["source"] = "slabsquatch_etl"
+        return res
+
+    # Tabular extraction (.xlsx or .csv)
+    tables: list[tuple[str, list[list[Any]]]] = []
+    if ext == ".xlsx":
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        try:
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                rows_raw = [[cell for cell in row] for row in ws.iter_rows(values_only=True)]
+                if rows_raw:
+                    tables.append((sheet_name, rows_raw))
+        finally:
+            wb.close()
+    else:
+        txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        reader = csv.reader(io.StringIO(txt))
+        rows_raw = [list(r) for r in reader if any(str(c or "").strip() for c in r)]
+        if rows_raw:
+            tables.append(("csv", rows_raw))
+
+    parsed_rows: dict[str, dict[str, Any]] = {}
+    format_ev: dict[str, Any] = {}
+
+    for sheet_name, tbl_rows in tables:
+        # Find header row (first row with >= 2 non-empty cells)
+        hdr_idx = 0
+        for r_i, row in enumerate(tbl_rows[:10]):
+            if sum(1 for c in row if _clean_label(c)) >= 2:
+                hdr_idx = r_i
+                break
+        if hdr_idx >= len(tbl_rows):
+            continue
+        headers = [_clean_label(c) for c in tbl_rows[hdr_idx]]
+        col_map = _detect_sheet_columns(headers)
+
+        # Sheet-level Format EV summary tab (e.g. sheet named "Format EV" or "Box EV")
+        is_ev_sheet = any(k in sheet_name.lower() for k in ("ev", "summary", "box", "cost"))
+        if is_ev_sheet and col_map["ev_cols"] and len(col_map["odds_cols"]) == 0:
+            for row in tbl_rows[hdr_idx + 1 :]:
+                if not row or not _clean_label(row[0]):
+                    continue
+                fmt_label = _normalize_format_name(str(row[0]))
+                ev_entry: dict[str, Any] = {}
+                for c_idx, c_hdr in col_map["ev_cols"].items():
+                    if c_idx < len(row) and row[c_idx] is not None and _clean_label(row[c_idx]):
+                        num_v = _parse_float_or_none(row[c_idx])
+                        ev_entry[c_hdr] = num_v if num_v is not None else _clean_label(row[c_idx])
+                if ev_entry:
+                    format_ev[fmt_label] = ev_entry
+            continue
+
+        for row in tbl_rows[hdr_idx + 1 :]:
+            sub_idx = col_map["subset"]
+            if sub_idx is None or sub_idx >= len(row):
+                continue
+            raw_sub = _clean_label(row[sub_idx])
+            if not raw_sub:
+                continue
+
+            s_max = (
+                _parse_int_or_none(row[col_map["serial_max"]])
+                if col_map["serial_max"] is not None and col_map["serial_max"] < len(row)
+                else None
+            )
+            if s_max is None:
+                s_max = extract_serial_max(raw_sub)
+
+            est_pr = (
+                _parse_int_or_none(row[col_map["print_run"]])
+                if col_map["print_run"] is not None and col_map["print_run"] < len(row)
+                else None
+            )
+            card_cnt = (
+                _parse_int_or_none(row[col_map["card_count"]])
+                if col_map["card_count"] is not None and col_map["card_count"] < len(row)
+                else None
+            )
+
+            odds_by_fmt: dict[str, float] = {}
+            for c_idx, fmt_canon in col_map["odds_cols"].items():
+                if c_idx >= len(row) or row[c_idx] is None:
+                    continue
+                cell_s = _clean_label(row[c_idx])
+                if not cell_s:
+                    continue
+                denom = parse_odds_ratio(cell_s)
+                if denom is None:
+                    denom = _parse_float_or_none(cell_s)
+                if denom is not None and denom > 0:
+                    odds_by_fmt[fmt_canon] = denom
+
+            row_ev: dict[str, Any] = {}
+            for c_idx, c_hdr in col_map["ev_cols"].items():
+                if c_idx < len(row) and row[c_idx] is not None and _clean_label(row[c_idx]):
+                    num_v = _parse_float_or_none(row[c_idx])
+                    row_ev[c_hdr] = num_v if num_v is not None else _clean_label(row[c_idx])
+            if row_ev:
+                format_ev[raw_sub] = row_ev
+
+            clean_sub_label = re.sub(r"\s*#\s*/\s*\d+|\s*/\s*\d+\b", "", raw_sub).strip(" -:") or raw_sub
+            matched_name = match_subset_to_checklist(clean_sub_label, checklist_subsets=checklist_subsets)
+            key_cf = matched_name.casefold()
+            entry = parsed_rows.setdefault(
+                key_cf,
+                {
+                    "subset_name": matched_name,
+                    "subset_family": infer_subset_family(matched_name),
+                    "subset_tier": infer_subset_tier(matched_name, s_max),
+                    "odds_by_format": {},
+                    "est_print_run": est_pr,
+                    "serial_max": s_max,
+                    "card_count": card_cnt or 350,
+                    "source": "slabsquatch_etl",
+                },
+            )
+            if est_pr is not None:
+                entry["est_print_run"] = est_pr
+            if s_max is not None and (entry["serial_max"] is None or s_max < entry["serial_max"]):
+                entry["serial_max"] = s_max
+                entry["subset_tier"] = infer_subset_tier(matched_name, s_max)
+            entry["odds_by_format"].update(odds_by_fmt)
+
+    derived_list, total_packs = compute_derived_print_runs(list(parsed_rows.values()))
+    ranked = assign_rarity_ranks(derived_list)
+    subsets_out: dict[str, dict[str, Any]] = {}
+    for item in ranked:
+        item.pop("card_count", None)
+        subsets_out[str(item["subset_name"]).casefold()] = item
+
+    return {
+        "set_name": eff_set,
+        "source": "slabsquatch_etl",
+        "pack_configs": {},
+        "total_packs_by_format": total_packs,
+        "format_ev": format_ev,
+        "subsets": subsets_out,
+    }
+
+
+def ingest_pack_odds_file(
+    source: Union[str, Path, bytes],
+    *,
+    filename: str = "",
+    set_name: str = "",
+    source_type: str = "auto",
+    checklist_subsets: Optional[Iterable[str]] = None,
+    store_path: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    Unified SlabSquatch & Pack Odds ETL dispatcher (`.xlsx`, `.csv`, `.pdf`, `.txt`, `.md`)
+    with SHA-256 deduplication in `slab_squatch_ingest_log`.
+    """
+    from Core.valuation_store import has_slabsquatch_source_hash, record_slabsquatch_ingest
+
+    raw_bytes, detected_name = _coerce_source_bytes(source)
+    eff_filename = _clean_label(filename or detected_name)
+    source_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    eff_set = _clean_label(set_name)
+    if not eff_set and eff_filename:
+        stem_clean = Path(eff_filename).stem.replace("_", " ").replace("-", " ")
+        stem_clean = re.sub(r"\b(?:slabsquatch|print\s*runs?|pack\s*odds)\b", "", stem_clean, flags=re.IGNORECASE)
+        eff_set = _clean_label(stem_clean)
+    eff_set = eff_set or "Unknown Set"
+
+    if not force and has_slabsquatch_source_hash(source_hash, db_path=db_path):
+        return {
+            "success": True,
+            "skipped_duplicate": True,
+            "source_hash": source_hash,
+            "source_name": eff_filename or "inline",
+            "set_name": eff_set,
+            "subsets_updated": 0,
+            "message": f"Skipped duplicate SlabSquatch source '{eff_filename or eff_set}' (SHA-256 match).",
+        }
+
+    ext = Path(eff_filename).suffix.lower() if eff_filename else ""
+    known_subs, _ = _get_checklist_subsets_for_set(eff_set)
+    eff_subs = list(checklist_subsets) if checklist_subsets is not None else known_subs
+
+    if ext in (".xlsx", ".csv") or source_type in ("slabsquatch_xlsx", "slabsquatch_csv", "spreadsheet"):
+        parsed = parse_slabsquatch_spreadsheet(
+            raw_bytes,
+            filename=eff_filename or f"{eff_set}{ext or '.csv'}",
+            set_name=eff_set,
+            checklist_subsets=eff_subs,
+        )
+    else:
+        parsed = parse_slabsquatch_spreadsheet(
+            raw_bytes,
+            filename=eff_filename or f"{eff_set}.txt",
+            set_name=eff_set,
+            checklist_subsets=eff_subs,
+        )
+
+    store = load_pack_odds_store(store_path=store_path)
+    sets_map = store.setdefault("sets", {})
+    set_key = eff_set.casefold()
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    existing_set = sets_map.get(set_key) if isinstance(sets_map.get(set_key), dict) else {}
+    merged_subs: dict[str, dict[str, Any]] = dict(existing_set.get("subsets") or {})
+    merged_packs: dict[str, int] = dict(existing_set.get("pack_configs") or {})
+    merged_packs.update(parsed.get("pack_configs") or {})
+    merged_ev: dict[str, Any] = dict(existing_set.get("format_ev") or {})
+    merged_ev.update(parsed.get("format_ev") or {})
+
+    new_subs = parsed.get("subsets") or {}
+    anchors_derived = 0
+    for sk, s_rec in new_subs.items():
+        prev_s = merged_subs.get(sk) if isinstance(merged_subs.get(sk), dict) else {}
+        combined_odds = dict(prev_s.get("odds_by_format") or {})
+        combined_odds.update(s_rec.get("odds_by_format") or {})
+        if s_rec.get("est_print_run") is not None:
+            anchors_derived += 1
+        merged_subs[sk] = {
+            "subset_name": s_rec.get("subset_name") or prev_s.get("subset_name") or sk,
+            "subset_family": s_rec.get("subset_family") or prev_s.get("subset_family") or infer_subset_family(sk),
+            "subset_tier": int(s_rec.get("subset_tier") if s_rec.get("subset_tier") is not None else prev_s.get("subset_tier", 1)),
+            "odds_by_format": combined_odds,
+            "est_print_run": s_rec.get("est_print_run") if s_rec.get("est_print_run") is not None else prev_s.get("est_print_run"),
+            "rarity_rank": int(s_rec.get("rarity_rank") or prev_s.get("rarity_rank") or 1),
+            "serial_max": s_rec.get("serial_max") if s_rec.get("serial_max") is not None else prev_s.get("serial_max"),
+            "source": s_rec.get("source") or parsed.get("source") or "slabsquatch_etl",
+        }
+
+    ranked_all = assign_rarity_ranks(list(merged_subs.values()))
+    final_subs = {str(it["subset_name"]).casefold(): it for it in ranked_all}
+
+    set_entry: dict[str, Any] = {
+        "set_name": eff_set,
+        "source": parsed.get("source") or "slabsquatch_etl",
+        "updated_at": now_iso,
+        "pack_configs": merged_packs,
+        "subsets": final_subs,
+    }
+    if merged_ev:
+        set_entry["format_ev"] = merged_ev
+    if parsed.get("total_packs_by_format"):
+        set_entry["total_packs_by_format"] = parsed["total_packs_by_format"]
+    sets_map[set_key] = set_entry
+
+    save_pack_odds_store(store, store_path=store_path)
+
+    yr_m = re.search(r"\b(19\d{2}|20\d{2})\b", eff_set)
+    rel_year = int(yr_m.group(1)) if yr_m else None
+    record_slabsquatch_ingest(
+        eff_filename or eff_set,
+        source_hash,
+        eff_set,
+        release_year=rel_year,
+        subsets_parsed=len(new_subs),
+        anchors_derived=anchors_derived,
+        status="completed",
+        summary={"format_ev_keys": sorted(merged_ev.keys()), "total_subsets": len(final_subs)},
+        db_path=db_path,
+    )
+
+    return {
+        "success": True,
+        "skipped_duplicate": False,
+        "source_hash": source_hash,
+        "source_name": eff_filename or "inline",
+        "set_name": eff_set,
+        "subsets_updated": len(new_subs),
+        "total_subsets": len(final_subs),
+        "anchors_derived": anchors_derived,
+        "format_ev": merged_ev,
+        "sample": ranked_all[:8],
+        "message": f"Ingested {len(new_subs)} subset(s) for '{eff_set}' via SlabSquatch ETL.",
+    }
+
+
+def _normalize_slabsquatch_slug(text: str) -> str:
+    raw = str(text or "").strip().lower()
+    if raw.startswith("pending_"):
+        raw = raw[len("pending_"):]
+    return re.sub(r"[^a-z0-9]+", "", raw)
+
+
+def _parse_pending_timestamp(raw_ts: Any, fallback_path: Optional[Path] = None) -> Optional[datetime]:
+    txt = str(raw_ts or "").strip()
+    if txt:
+        if txt.endswith("Z"):
+            txt = txt[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(txt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                try:
+                    return datetime.strptime(txt[:19].strip(), fmt).replace(tzinfo=timezone.utc)
+                except Exception:
+                    continue
+    if fallback_path is not None and fallback_path.exists():
+        try:
+            return datetime.fromtimestamp(fallback_path.stat().st_mtime, tz=timezone.utc)
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_notifications_csv_path(notifications_csv: Optional[Path | str] = None) -> Path:
+    if notifications_csv is not None:
+        return Path(notifications_csv)
+    return _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Logs" / "Notifications_History.csv")
+
+
+def _emit_slabsquatch_hub_notification(
+    title: str,
+    message: str,
+    *,
+    notification_id: str,
+    severity: str = "info",
+    notifications_csv: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """
+    Appends a deduplicated Hub inbox notification row to `Notifications_History.csv`.
+    Returns True if a new row was written, False if already present.
+    """
+    csv_path = _resolve_notifications_csv_path(notifications_csv)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    cols = list(getattr(_cfg, "NOTIFICATIONS_CSV_COLUMNS", ["Notification_ID", "Timestamp", "Category", "Title", "Message", "Severity", "Cleared"]))
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    ts_str = ref_now.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    nid = str(notification_id).strip()
+
+    lock_path = csv_path.with_suffix(csv_path.suffix + ".lock")
+    with _cfg.interprocess_file_lock(lock_path):
+        rows: list[dict[str, str]] = []
+        if csv_path.is_file():
+            try:
+                with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.DictReader(f)
+                    for r in reader:
+                        if isinstance(r, dict):
+                            rows.append({k: str(r.get(k) or "") for k in cols})
+            except Exception:
+                rows = []
+
+        for existing in rows:
+            if existing.get("Notification_ID") == nid:
+                return False
+
+        rows.append(
+            {
+                "Notification_ID": nid,
+                "Timestamp": ts_str,
+                "Category": "Valuation",
+                "Title": str(title),
+                "Message": str(message),
+                "Severity": str(severity),
+                "Cleared": "False",
+            }
+        )
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(rows)
+        _cfg.atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8-sig")
+    return True
+
+
+def _stub_matches_ingested(
+    stub_path: Path,
+    stub_data: Mapping[str, Any],
+    ingested_slugs: set[str],
+    ingested_labels: Sequence[str],
+) -> Optional[str]:
+    stub_slug = _normalize_slabsquatch_slug(stub_path.stem)
+    set_slug = _normalize_slabsquatch_slug(str(stub_data.get("set_name") or ""))
+    title_slug = _normalize_slabsquatch_slug(str(stub_data.get("post_title") or ""))
+
+    for cand_slug in (set_slug, stub_slug, title_slug):
+        if cand_slug and cand_slug in ingested_slugs:
+            return cand_slug
+
+    set_raw = str(stub_data.get("set_name") or "").strip().lower()
+    if set_raw:
+        for lbl in ingested_labels:
+            lbl_low = str(lbl or "").strip().lower()
+            if not lbl_low:
+                continue
+            if set_raw == lbl_low or set_raw in lbl_low or lbl_low in set_raw:
+                return lbl
+            if SequenceMatcher(None, set_raw, lbl_low).ratio() >= 0.88:
+                return lbl
+    return None
+
+
+def resolve_matching_pending_stubs(
+    scan_dirs: Sequence[Path],
+    ingested_sets: Iterable[str],
+    ingested_files: Iterable[str] = (),
+    *,
+    now: Optional[datetime] = None,
+) -> list[dict[str, Any]]:
+    """
+    Marks and archives `pending_<slug>.json` stubs into `<dir>/resolved/` whenever
+    a matching `.xlsx`/`.csv`/spreadsheet for that set/slug has been ingested.
+    """
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    resolved_ts = ref_now.isoformat(timespec="seconds")
+
+    ingested_labels = [str(s).strip() for s in ingested_sets if str(s or "").strip()]
+    ingested_slugs = {_normalize_slabsquatch_slug(s) for s in ingested_labels}
+    for fn in ingested_files:
+        stem = Path(str(fn)).stem
+        if stem:
+            ingested_slugs.add(_normalize_slabsquatch_slug(stem))
+            ingested_labels.append(stem)
+    ingested_slugs.discard("")
+
+    resolved_items: list[dict[str, Any]] = []
+    if not ingested_slugs and not ingested_labels:
+        return resolved_items
+
+    for sdir in scan_dirs:
+        if not sdir.is_dir():
+            continue
+        for stub_path in sorted(sdir.glob("pending_*.json")):
+            if not stub_path.is_file():
+                continue
+            try:
+                stub_data = json.loads(stub_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(stub_data, dict):
+                    continue
+            except Exception:
+                continue
+
+            matched = _stub_matches_ingested(stub_path, stub_data, ingested_slugs, ingested_labels)
+            if not matched:
+                continue
+
+            updated = dict(stub_data)
+            updated["has_spreadsheet"] = True
+            updated["resolved"] = True
+            updated["resolved_at"] = resolved_ts
+            updated["resolved_by"] = str(matched)
+
+            archive_dir = sdir / "resolved"
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            archive_path = archive_dir / stub_path.name
+            _cfg.atomic_write_text(archive_path, json.dumps(updated, indent=2), encoding="utf-8")
+            try:
+                stub_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            resolved_items.append(
+                {
+                    "stub_file": stub_path.name,
+                    "archive_path": str(archive_path),
+                    "set_name": str(updated.get("set_name") or ""),
+                    "matched": str(matched),
+                    "resolved_at": resolved_ts,
+                }
+            )
+    return resolved_items
+
+
+def check_pending_slabsquatch_reminders(
+    scan_dirs: Sequence[Path],
+    *,
+    reminder_hours: float = DEFAULT_PENDING_REMINDER_HOURS,
+    now: Optional[datetime] = None,
+    notifications_csv: Optional[Path | str] = None,
+    emit_notifications: bool = True,
+) -> dict[str, Any]:
+    """
+    Checks unresolved `pending_*.json` stubs across `scan_dirs` and emits at most one
+    deduplicated Hub inbox reminder per stub once older than `reminder_hours` (default 48h).
+    """
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    threshold_h = max(float(reminder_hours or DEFAULT_PENDING_REMINDER_HOURS), 0.0)
+
+    pending_stubs: list[dict[str, Any]] = []
+    reminders_emitted: list[dict[str, Any]] = []
+    already_reminded = 0
+    stale_count = 0
+
+    for sdir in scan_dirs:
+        if not sdir.is_dir():
+            continue
+        for stub_path in sorted(sdir.glob("pending_*.json")):
+            if not stub_path.is_file():
+                continue
+            try:
+                stub_data = json.loads(stub_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(stub_data, dict):
+                    continue
+            except Exception:
+                continue
+
+            if bool(stub_data.get("resolved")) or bool(stub_data.get("has_spreadsheet")):
+                continue
+
+            rec_dt = _parse_pending_timestamp(stub_data.get("received_at"), fallback_path=stub_path)
+            age_hours = round(max((ref_now - rec_dt).total_seconds() / 3600.0, 0.0), 2) if rec_dt else 0.0
+            set_name = str(stub_data.get("set_name") or stub_path.stem.replace("pending_", "")).strip()
+            post_title = str(stub_data.get("post_title") or set_name).strip()
+            post_url = str(stub_data.get("post_url") or "").strip()
+
+            entry_info = {
+                "stub_file": stub_path.name,
+                "path": str(stub_path),
+                "set_name": set_name,
+                "post_title": post_title,
+                "post_url": post_url,
+                "age_hours": age_hours,
+                "reminder_sent_at": str(stub_data.get("reminder_sent_at") or ""),
+            }
+            pending_stubs.append(entry_info)
+
+            if age_hours < threshold_h:
+                continue
+            stale_count += 1
+
+            if str(stub_data.get("reminder_sent_at") or "").strip():
+                already_reminded += 1
+                continue
+
+            slug_key = _normalize_slabsquatch_slug(stub_path.stem or set_name) or hashlib.sha1(stub_path.name.encode("utf-8")).hexdigest()[:12]
+            nid = f"slabsquatch_pending_{slug_key}"
+            url_note = f" — Post URL: {post_url}" if post_url else ""
+            msg = (
+                f"SlabSquatch spreadsheet pending >{int(threshold_h)}h for '{set_name}' "
+                f"({post_title}, age {age_hours:.1f}h){url_note}"
+            )
+            emitted = True
+            if emit_notifications:
+                emitted = _emit_slabsquatch_hub_notification(
+                    "SlabSquatch Pending Spreadsheet (>48h)",
+                    msg,
+                    notification_id=nid,
+                    severity="warning",
+                    notifications_csv=notifications_csv,
+                    now=ref_now,
+                )
+
+            rem_ts = ref_now.isoformat(timespec="seconds")
+            updated_stub = dict(stub_data)
+            updated_stub["reminder_sent_at"] = rem_ts
+            updated_stub["reminder_notification_id"] = nid
+            _cfg.atomic_write_text(stub_path, json.dumps(updated_stub, indent=2), encoding="utf-8")
+
+            if emitted:
+                reminders_emitted.append(
+                    {
+                        "notification_id": nid,
+                        "set_name": set_name,
+                        "post_url": post_url,
+                        "age_hours": age_hours,
+                        "message": msg,
+                    }
+                )
+            else:
+                already_reminded += 1
+
+    return {
+        "stale_count": stale_count,
+        "reminders_emitted": reminders_emitted,
+        "already_reminded": already_reminded,
+        "pending_stubs": pending_stubs,
+    }
+
+
+def scan_and_ingest_slabsquatch_folder(
+    *,
+    imports_dir: Optional[Path | str] = None,
+    gdrive_dir: Optional[Path | str] = None,
+    include_gdrive: bool = True,
+    store_path: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    force: bool = False,
+    pending_reminder_hours: float = DEFAULT_PENDING_REMINDER_HOURS,
+    now: Optional[datetime] = None,
+    notifications_csv: Optional[Path | str] = None,
+    check_pending_reminders: bool = True,
+) -> dict[str, Any]:
+    """
+    Scans BOTH `Data/Checklists_and_Resources/SlabSquatch_Imports/` AND the optional
+    Google Drive mirror (`G:\\My Drive\\Tabulas Card Hub\\SlabSquatch_Imports`) for `.xlsx`,
+    `.csv`, `.pdf`, `.txt`, and `.md` files, ingests new ones (SHA-256 deduplicated),
+    auto-resolves matching `pending_<slug>.json` stubs, and emits a single deduplicated
+    Hub reminder for any pending stub older than `pending_reminder_hours` (default 48h).
+    """
+    local_dir = get_slabsquatch_imports_dir(imports_dir)
+    gd_dir = get_slabsquatch_gdrive_dir(gdrive_dir) if include_gdrive else None
+
+    scan_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+    for d in (local_dir, gd_dir):
+        if d is None or not d.is_dir():
+            continue
+        norm_d = os.path.normcase(str(d.resolve()))
+        if norm_d not in seen_dirs:
+            seen_dirs.add(norm_d)
+            scan_dirs.append(d)
+
+    if not scan_dirs:
+        return {
+            "success": True,
+            "imports_dir": str(local_dir),
+            "gdrive_dir": str(gd_dir) if gd_dir else "",
+            "gdrive_scanned": False,
+            "scanned_dirs": [],
+            "files_scanned": 0,
+            "files_ingested": 0,
+            "files_skipped_duplicate": 0,
+            "pending_resolved": [],
+            "pending_reminders": [],
+            "unresolved_pending_count": 0,
+            "errors": [],
+            "results": [],
+        }
+
+    allowed_exts = {".xlsx", ".csv", ".pdf", ".txt", ".md"}
+    files: list[Path] = []
+    for sdir in scan_dirs:
+        files.extend(
+            sorted(
+                p for p in sdir.iterdir()
+                if p.is_file() and p.suffix.lower() in allowed_exts and not p.name.startswith("~$")
+            )
+        )
+
+    ingested = 0
+    skipped = 0
+    errors: list[str] = []
+    results: list[dict[str, Any]] = []
+    ingested_sets: list[str] = []
+    ingested_files: list[str] = []
+
+    for fpath in files:
+        try:
+            res = ingest_pack_odds_file(
+                fpath,
+                filename=fpath.name,
+                store_path=store_path,
+                db_path=db_path,
+                force=force,
+            )
+            results.append(res)
+            if res.get("set_name"):
+                ingested_sets.append(str(res["set_name"]))
+            ingested_files.append(fpath.name)
+            if res.get("skipped_duplicate"):
+                skipped += 1
+            else:
+                ingested += 1
+        except Exception as exc:
+            errors.append(f"{fpath.name}: {exc}")
+
+    try:
+        existing_store = load_pack_odds_store(store_path)
+        for s_name in (existing_store.get("sets") or {}).keys():
+            if str(s_name or "").strip():
+                ingested_sets.append(str(s_name).strip())
+    except Exception:
+        pass
+
+    pending_resolved = resolve_matching_pending_stubs(
+        scan_dirs,
+        ingested_sets,
+        ingested_files=ingested_files,
+        now=now,
+    )
+    rem_res: dict[str, Any] = {"reminders_emitted": [], "pending_stubs": []}
+    if check_pending_reminders:
+        rem_res = check_pending_slabsquatch_reminders(
+            scan_dirs,
+            reminder_hours=pending_reminder_hours,
+            now=now,
+            notifications_csv=notifications_csv,
+        )
+
+    return {
+        "success": len(errors) == 0,
+        "imports_dir": str(local_dir),
+        "gdrive_dir": str(gd_dir) if gd_dir else "",
+        "gdrive_scanned": bool(gd_dir is not None and gd_dir in scan_dirs),
+        "scanned_dirs": [str(d) for d in scan_dirs],
+        "files_scanned": len(files),
+        "files_ingested": ingested,
+        "files_skipped_duplicate": skipped,
+        "pending_resolved": pending_resolved,
+        "pending_reminders": rem_res.get("reminders_emitted") or [],
+        "unresolved_pending_count": len(rem_res.get("pending_stubs") or []),
+        "errors": errors,
+        "results": results,
+    }
+
+
+def check_slabsquatch_rss_feed(
+    *,
+    feed_url: str = "https://slabsquatch.substack.com/feed",
+    known_links: Optional[Iterable[str]] = None,
+    state_path: Optional[Path | str] = None,
+    transport: Optional[Callable[..., Any]] = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """
+    Non-blocking SlabSquatch Substack RSS feed checker surfacing newly published set
+    breakdowns. Strictly skipped in isolated test mode (`TABULAS_TEST_VAULT_DIR`)
+    when no mock `transport` is supplied.
+    """
+    if transport is None and str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return {
+            "ok": True,
+            "skipped_isolated": True,
+            "feed_url": feed_url,
+            "entries": [],
+            "new_entries": [],
+            "alerts": [],
+        }
+
+    xml_text = ""
+    if transport is not None:
+        resp = transport({"source": "slabsquatch_rss", "method": "GET", "url": feed_url})
+        if isinstance(resp, Mapping):
+            xml_text = str(resp.get("xml") or resp.get("text") or resp.get("body") or "")
+        elif isinstance(resp, str):
+            xml_text = resp
+    else:
+        import requests
+
+        r = requests.get(
+            feed_url,
+            timeout=float(timeout or 10.0),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; TabulasCardHub/0.30)"},
+        )
+        r.raise_for_status()
+        xml_text = r.text or ""
+
+    entries: list[dict[str, str]] = []
+    if xml_text.strip():
+        root = ET.fromstring(xml_text.strip())
+        for item in root.findall(".//item"):
+            title = _clean_label(item.findtext("title") or "")
+            link = _clean_label(item.findtext("link") or "")
+            pub_date = _clean_label(item.findtext("pubDate") or "")
+            if title or link:
+                entries.append({"title": title, "link": link, "pub_date": pub_date})
+
+    seen_set = {_clean_label(u) for u in (known_links or ()) if _clean_label(u)}
+    resolved_state: Optional[Path] = Path(state_path) if state_path is not None else None
+    if resolved_state is not None and resolved_state.is_file():
+        try:
+            st_raw = json.loads(resolved_state.read_text(encoding="utf-8-sig"))
+            if isinstance(st_raw, Mapping):
+                for u in st_raw.get("seen_links") or ():
+                    if _clean_label(u):
+                        seen_set.add(_clean_label(u))
+        except Exception:
+            pass
+
+    new_entries = [e for e in entries if e["link"] not in seen_set]
+    alerts = [
+        {
+            "title": "New SlabSquatch Print-Run Breakdown",
+            "message": f"{e['title']} ({e['pub_date'] or 'New'})",
+            "link": e["link"],
+            "category": "Valuation",
+        }
+        for e in new_entries
+    ]
+
+    if resolved_state is not None and entries:
+        all_seen = sorted(seen_set | {e["link"] for e in entries if e["link"]})
+        resolved_state.parent.mkdir(parents=True, exist_ok=True)
+        _cfg.atomic_write_text(
+            resolved_state,
+            json.dumps({"seen_links": all_seen, "updated_at": datetime.now().isoformat(timespec="seconds")}, indent=2),
+            encoding="utf-8",
+        )
+
+    return {
+        "ok": True,
+        "skipped_isolated": False,
+        "feed_url": feed_url,
+        "entries": entries,
+        "new_entries": new_entries,
+        "alerts": alerts,
+    }
+
+
 __all__ = [
+    "DEFAULT_GDRIVE_SLABSQUATCH_DIR",
     "DEFAULT_PACK_CONFIGS",
+    "DEFAULT_PENDING_REMINDER_HOURS",
     "SCHEMA_VERSION",
     "assign_rarity_ranks",
+    "check_pending_slabsquatch_reminders",
+    "check_slabsquatch_rss_feed",
     "clear_pack_odds_cache",
     "compute_derived_print_runs",
     "extract_pdf_lines",
@@ -1355,17 +2385,23 @@ __all__ = [
     "fetch_topps_odds_index",
     "get_pack_odds_csv_path",
     "get_pack_odds_json_path",
+    "get_slabsquatch_gdrive_dir",
+    "get_slabsquatch_imports_dir",
     "get_set_pack_odds",
     "get_subset_rarity_info",
     "infer_subset_family",
     "infer_subset_tier",
+    "ingest_pack_odds_file",
     "ingest_uploaded_pdf",
     "load_pack_odds_store",
     "match_subset_to_checklist",
     "parse_odds_ratio",
     "parse_print_run_guide_pdf",
+    "parse_slabsquatch_spreadsheet",
     "parse_topps_odds_pdf",
     "rank_subsets_for_set",
     "refresh_all_pack_odds",
+    "resolve_matching_pending_stubs",
     "save_pack_odds_store",
+    "scan_and_ingest_slabsquatch_folder",
 ]
