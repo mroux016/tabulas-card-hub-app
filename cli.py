@@ -4162,6 +4162,11 @@ def execute_valuation_pricing_workflow(
     manual_deep_ai: bool = False,
     enable_auction_houses: bool = False,
     enable_thesaurus: bool = True,
+    mode: str = "",
+    include_all_inventory: bool = False,
+    bypass_ttl_cache: bool = False,
+    needs_revalue_only: bool = False,
+    comc_fast_path: Optional[bool] = None,
     progress_cb=None,
     log_cb=None,
 ) -> dict:
@@ -4170,7 +4175,27 @@ def execute_valuation_pricing_workflow(
     Persists standard columns to `Batch_Inventory_Manifest.csv` or `Inventory.csv` AND
     extended v0.29 fields to `batch_items_metadata.json` or `inventory_valuation_meta.json`.
     """
-    from Core.valuation_engine import price_card_batch, price_single_card
+    from Core.valuation_engine import (
+        _read_fresh_stack_cache,
+        build_stack_cache_key,
+        price_card_batch,
+        price_single_card,
+    )
+
+    mode_norm = str(mode or "").strip().lower()
+    if mode_norm == "revalue_all":
+        force_refresh = True
+        unvalued_only = False
+        include_all_inventory = True
+        bypass_ttl_cache = True
+        if comc_fast_path is None:
+            comc_fast_path = False
+    elif mode_norm in ("stale_or_needs_revalue", "needs_revalue"):
+        needs_revalue_only = True
+        unvalued_only = False
+    if bypass_ttl_cache:
+        force_refresh = True
+    eff_comc_fast = True if comc_fast_path is None else bool(comc_fast_path)
 
     req_skus = {str(s).strip() for s in (skus or []) if str(s or "").strip()}
     eff_batches_dir = Path(batches_dir) if batches_dir is not None else BATCHES_DIR
@@ -4464,10 +4489,16 @@ def execute_valuation_pricing_workflow(
             continue
         if set_filter and str(r_dict.get("Set") or "").strip().lower() != set_filter.strip().lower():
             continue
-        if unvalued_only:
+        if unvalued_only and not include_all_inventory:
             cur_raw = _safe_pos_float(r_dict.get("Raw_Price"))
             if cur_raw is not None:
                 continue
+        if needs_revalue_only and not req_skus:
+            is_nr = str(r_dict.get("Needs_Revalue") or "").strip().lower() in ("true", "1", "yes")
+            if not is_nr:
+                sk_chk = build_stack_cache_key(r_dict)
+                if _read_fresh_stack_cache(sk_chk, db_path=db_path) is not None:
+                    continue
         if rip_status:
             r_dict = apply_rip_status_to_card_dict(r_dict, rip_status)
         selected_indices.append(int(idx_r))
@@ -4475,6 +4506,18 @@ def execute_valuation_pricing_workflow(
 
     if not selected_cards:
         return {"ok": True, "success": True, "results": [], "updated_skus": [], "deduped_queries": 0, "total_cards": 0, "summary": {}}
+
+    # Prioritize Needs_Revalue=True SKUs first
+    if len(selected_cards) > 1:
+        paired = sorted(
+            zip(selected_indices, selected_cards),
+            key=lambda pair: (
+                0 if str(pair[1].get("Needs_Revalue") or "").strip().lower() in ("true", "1", "yes") else 1,
+                pair[0],
+            ),
+        )
+        selected_indices = [p[0] for p in paired]
+        selected_cards = [p[1] for p in paired]
 
     if len(selected_cards) == 1:
         one_res = price_single_card(
@@ -4487,10 +4530,11 @@ def execute_valuation_pricing_workflow(
             enable_thesaurus=enable_thesaurus,
             enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
             ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
+            comc_fast_path=eff_comc_fast,
         )
         priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
         if progress_cb:
-            progress_cb(1, 1, f"Priced {selected_cards[0].get('Player', '')}")
+            progress_cb(1, 1, f"[1/1] {selected_cards[0].get('Set', '')} #{selected_cards[0].get('Card Number', '')} {selected_cards[0].get('Player', '')} -> ${(one_res or {}).get('Market_Value', 0):.2f}")
     else:
         b_res = price_card_batch(
             selected_cards,
@@ -4503,6 +4547,7 @@ def execute_valuation_pricing_workflow(
             enable_thesaurus=enable_thesaurus,
             enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
             ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
+            comc_fast_path=eff_comc_fast,
         )
         priced_list, summary_d = _extract_batch_priced_items(b_res, len(selected_cards))
 
@@ -4523,6 +4568,12 @@ def execute_valuation_pricing_workflow(
             if col_k not in upd_df.columns:
                 upd_df[col_k] = ""
             upd_df.at[r_idx, col_k] = str(col_v)
+        if "Needs_Revalue" in upd_df.columns:
+            upd_df.at[r_idx, "Needs_Revalue"] = "False"
+        if "Needs_Revalue_Reason" in upd_df.columns:
+            upd_df.at[r_idx, "Needs_Revalue_Reason"] = ""
+        ext_u["Needs_Revalue"] = False
+        ext_u["Needs_Revalue_Reason"] = ""
         if sk_s:
             updated_skus.append(sk_s)
             meta_updates_by_sku[sk_s] = ext_u
@@ -6471,8 +6522,12 @@ def run_background_job_from_file(payload_path: Path):
             sync_set_library_download_status(rebuild_master_checklist=True)
         elif job_type in ("price_cards", "refresh_market_valuations"):
             _worker_log_cb(f"💰 Initializing {title} ({job_type})...")
+            val_mode = str(payload.get("mode") or "").strip()
+            include_all_inv = bool(payload.get("include_all_inventory", False))
+            bypass_ttl = bool(payload.get("bypass_ttl_cache", False))
+            needs_reval_only = bool(payload.get("needs_revalue_only", False))
             unvalued_only = bool(payload.get("unvalued_only", False)) or str(payload.get("scope") or "").strip().lower() == "unvalued_only"
-            force_refresh = bool(payload.get("force_refresh", False))
+            force_refresh = bool(payload.get("force_refresh", False)) or bypass_ttl or (val_mode.lower() == "revalue_all")
             offline_only = bool(payload.get("offline_only", False)) or (
                 "fetch_live_web_comps" in payload and not bool(payload.get("fetch_live_web_comps"))
             )
@@ -6503,7 +6558,7 @@ def run_background_job_from_file(payload_path: Path):
                 cp_tracker["total"] = max(1, int(t_i))
                 if msg:
                     cp_tracker["current_item"] = str(msg)
-                    _worker_log_cb(f"[{c_i}/{t_i}] {msg}")
+                    _worker_log_cb(str(msg) if str(msg).startswith("[") else f"[{c_i}/{t_i}] {msg}")
                 _wait_if_paused_or_raise_stop()
 
             wf_res = execute_valuation_pricing_workflow(
@@ -6520,6 +6575,10 @@ def run_background_job_from_file(payload_path: Path):
                 manual_deep_ai=bool(payload.get("manual_deep_ai", False)),
                 enable_auction_houses=bool(payload.get("enable_auction_houses", False)),
                 enable_thesaurus=bool(payload.get("enable_thesaurus", True)),
+                mode=val_mode,
+                include_all_inventory=include_all_inv,
+                bypass_ttl_cache=bypass_ttl,
+                needs_revalue_only=needs_reval_only,
                 progress_cb=_on_price_progress,
                 log_cb=_worker_log_cb,
             )

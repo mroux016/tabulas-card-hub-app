@@ -20,6 +20,13 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 from urllib.parse import quote_plus
 
 import requests
+try:
+    from curl_cffi import requests as _curl_requests
+except Exception:
+    _curl_requests = None  # type: ignore[assignment]
+
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_GET = requests.get
 
 import Core.config as _cfg
 from Core.graded_cards import canonicalize_grading_company, clean_grade_string, is_card_graded
@@ -187,6 +194,12 @@ _TEAM_COLOR_FALSE_POSITIVES: tuple[str, ...] = (
     "black knights",
     "green bay",
     "orangesox",
+    "gold cup",
+    "rookie cup",
+    "gold glove",
+    "silver slugger",
+    "all-star rookie",
+    "green monster",
 )
 
 _GENERIC_SUBSET_STOPWORDS = {
@@ -736,11 +749,19 @@ def evaluate_comp_candidate(
         return _reject("Vetoed: Pick Your Card")
     if re.search(r"\b(?:complete\s+your\s+set|finish\s+your\s+set|build\s+your\s+set)\b", title, re.I):
         return _reject("Vetoed: Complete Your Set")
-    if re.search(r"\b(?:lot|lots|bundle|team\s+set|starter\s+set|player\s+break|box\s+break|case\s+break|set\s+break|break)\b", title, re.I):
+    subset_low_chk = norm_card["Subset"].lower()
+    if "break" in subset_low_chk:
+        lot_pat = r"\b(?:lot|lots|bundle|team\s+set|starter\s+set|player\s+break|box\s+break|case\s+break|set\s+break)\b"
+    else:
+        lot_pat = r"\b(?:lot|lots|bundle|team\s+set|starter\s+set|player\s+break|box\s+break|case\s+break|set\s+break|break)\b"
+    if re.search(lot_pat, title, re.I):
         return _reject("Vetoed: Lot / Break")
     if re.search(r"\b(?:digital|bunt|nft)\b", title, re.I):
         return _reject("Vetoed: Digital / Bunt")
-    if re.search(r"\b(?:reprint|rp|custom|novelty)\b", title, re.I):
+    cnum_low_chk = norm_card["Card_Number"].lower()
+    if re.search(r"\b(?:reprint|custom|novelty)\b", title, re.I):
+        return _reject("Vetoed: Reprint / Custom")
+    if "rp" not in cnum_low_chk and re.search(r"(?<![#-])\brp\b(?!\s*[-#]?\d)", title, re.I):
         return _reject("Vetoed: Reprint / Custom")
     if re.search(r"\b(?:hobby\s+box|blaster\s+box|jumbo\s+box|mega\s+box|hanger\s+box|sealed\s+box|sealed\s+case|factory\s+set|\bcase\b|\bbox\b)\b", title, re.I):
         if not re.search(r"\bboxloader\b", title, re.I):
@@ -799,11 +820,16 @@ def evaluate_comp_candidate(
 
     # 5. Card Number Lock (e.g., #CDVA-CCA vetoes base #59)
     target_num = norm_card["Card_Number"].lstrip("#").strip()
+    dedup_subset = deduplicate_subset_prefix(norm_card["Set"], norm_card["Subset"])
     if target_num:
         target_num_clean = re.sub(r"[^A-Z0-9]", "", target_num.upper())
         # Strip standalone serial fractions (`#5/10`, `05/10`) without eating hyphenated card numbers (`#RIP-15 /99`)
         title_no_serial = re.sub(r"(?<![A-Za-z0-9-])#?\d{1,4}/\d{1,4}\b", " ", title)
-        hash_tokens = re.findall(r"#\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)", title_no_serial)
+        raw_hash_tokens = re.findall(r"#\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)", title_no_serial)
+        if re.search(r"\d", target_num_clean):
+            hash_tokens = [ht for ht in raw_hash_tokens if re.search(r"\d", ht)]
+        else:
+            hash_tokens = raw_hash_tokens
         if hash_tokens:
             matched_hash = any(
                 re.sub(r"[^A-Z0-9]", "", ht.upper()).lstrip("0") == target_num_clean.lstrip("0")
@@ -816,7 +842,7 @@ def evaluate_comp_candidate(
             # Alphanumeric insert/autograph card number (like CDVA-CCA): require either card code or subset words
             title_alnum = re.sub(r"[^A-Z0-9]", "", title.upper())
             sub_words = [
-                w for w in re.findall(r"[a-z]{4,}", norm_card["Subset"].lower())
+                w for w in re.findall(r"[a-z]{4,}", dedup_subset.lower())
                 if w not in _GENERIC_SUBSET_STOPWORDS and w not in ("autograph", "autographs")
             ]
             has_code = target_num_clean in title_alnum
@@ -833,7 +859,8 @@ def evaluate_comp_candidate(
         r"\b(?:auto|autograph|relic|patch|memorabilia|sn)\b", attrs, re.I
     ) and extract_print_run_int(norm_card) is None
 
-    ignore_names = player_tokens + ([norm_card["Team"]] if norm_card["Team"] else [])
+    team_words = re.findall(r"[A-Za-z]{3,}", str(norm_card["Team"] or "").lower())
+    ignore_names = player_tokens + ([norm_card["Team"]] if norm_card["Team"] else []) + team_words
     raw_listing_mods = _extract_modifiers_in_text(title, ignore_names=ignore_names)
     # Exclude product-line words that belong to the Set name itself (e.g. "Chrome" in "2026 Topps Chrome")
     listing_mods = [
@@ -887,7 +914,7 @@ def evaluate_comp_candidate(
         else:
             # Named insert without standard parallel keyword (e.g. "Rookie Design Variation")
             sub_tokens = [
-                w for w in re.findall(r"[a-z0-9]{3,}", subset.lower())
+                w for w in re.findall(r"[a-z0-9]{3,}", dedup_subset.lower())
                 if w not in _GENERIC_SUBSET_STOPWORDS
             ]
             if sub_tokens and not any(w in title.lower() for w in sub_tokens):
@@ -1120,9 +1147,120 @@ _AG_MINI_EXCLUSIONS: tuple[tuple[str, str], ...] = (
 )
 
 
+_TRAILING_SPORT_RE = re.compile(
+    r"\s+(?:Racing|Baseball|Basketball|Football|Hockey|Soccer)\b\.?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_trailing_sport(set_name: str) -> str:
+    cleaned = _TRAILING_SPORT_RE.sub("", _clean_str(set_name)).strip()
+    return cleaned or _clean_str(set_name)
+
+
+def deduplicate_subset_prefix(set_name: str, subset_name: str) -> str:
+    """
+    Strips redundant leading year/brand/set tokens from `subset_name` that already
+    appear in `set_name` (e.g., `2025 Topps Stadium Club Baseball` +
+    `2025 Stadium Club In Case of Emergency` -> `In Case of Emergency`).
+    Never strips down to empty string or strips standalone parallel color/finish words.
+    """
+    raw_sub = _clean_str(subset_name).strip("[] ")
+    if not raw_sub or raw_sub.lower() in ("base", "base set"):
+        return raw_sub
+    raw_set = _clean_str(set_name)
+    if not raw_set:
+        return raw_sub
+
+    set_tokens = {
+        re.sub(r"[^a-z0-9]", "", tok.lower())
+        for tok in _cfg.strip_accents(raw_set).split()
+    }
+    set_tokens.discard("")
+    set_tokens.update({"baseball", "basketball", "football", "hockey", "racing", "soccer"})
+
+    sub_parts = raw_sub.split()
+    strip_idx = 0
+    saw_anchor = False
+    while strip_idx < len(sub_parts):
+        tok_norm = re.sub(r"[^a-z0-9]", "", _cfg.strip_accents(sub_parts[strip_idx]).lower())
+        if not tok_norm:
+            strip_idx += 1
+            continue
+        is_year = bool(re.match(r"^(?:19|20)\d{2}$", tok_norm))
+        # Only strip leading tokens that match set_tokens if we have a year/brand/set anchor
+        # and we are not stripping a standalone parallel modifier without a preceding set prefix.
+        if tok_norm in set_tokens:
+            if is_year or tok_norm not in _SINGLEWORD_MODIFIERS or saw_anchor:
+                saw_anchor = True
+                strip_idx += 1
+                continue
+        break
+
+    if strip_idx > 0 and strip_idx < len(sub_parts):
+        remainder = " ".join(sub_parts[strip_idx:]).strip(" -:")
+        if remainder:
+            return remainder
+    return raw_sub
+
+
+def build_cross_check_links(card: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Builds deterministic pre-filled search URLs for external comp cross-checking."""
+    norm_card = normalize_card_input(card)
+    parts: list[str] = []
+    if norm_card["Set"]:
+        parts.append(_strip_trailing_sport(norm_card["Set"]))
+    if norm_card["Player"]:
+        parts.append(norm_card["Player"])
+    if norm_card["Card_Number"]:
+        parts.append(f"#{norm_card['Card_Number'].lstrip('#')}")
+    dedup_sub = deduplicate_subset_prefix(norm_card["Set"], norm_card["Subset"])
+    if dedup_sub and dedup_sub.lower() not in ("base", "base set"):
+        parts.append(dedup_sub)
+    pr = extract_print_run_int(norm_card)
+    if pr:
+        parts.append("1/1" if pr == 1 else f"/{pr}")
+    q = " ".join(p for p in parts if p).strip()
+    q_enc = quote_plus(q)
+    return [
+        {"id": "130point", "label": "130point", "url": f"https://130point.com/sales/?search={q_enc}", "query": q},
+        {"id": "ebay_sold", "label": "eBay Sold", "url": f"https://www.ebay.com/sch/i.html?_nkw={q_enc}&LH_Sold=1&LH_Complete=1", "query": q},
+        {"id": "ebay_active", "label": "eBay Active", "url": f"https://www.ebay.com/sch/i.html?_nkw={q_enc}&LH_BIN=1&_sop=15", "query": q},
+        {"id": "comc", "label": "COMC", "url": f"https://www.comc.com/Cards,sr,i100,={q_enc}", "query": q},
+        {"id": "card_ladder", "label": "Card Ladder", "url": f"https://www.cardladder.com/sales-history?q={q_enc}", "query": q},
+        {"id": "sportscardspro", "label": "SportsCardsPro", "url": f"https://www.sportscardspro.com/search-products?q={q_enc}&type=prices", "query": q},
+    ]
+
+
+def invalidate_stack_cache_key(stack_key: str, *, db_path: Optional[Path | str] = None) -> bool:
+    """Deletes stale stack & active-market cache entries for `stack_key` using WAL retry safety."""
+    sk = _clean_str(stack_key)
+    if not sk:
+        return False
+    target_db = get_valuation_db_path(db_path)
+    if not target_db.is_file() or target_db.stat().st_size == 0:
+        return False
+    removed = False
+
+    def _delete_rows() -> None:
+        nonlocal removed
+        with _connect_sqlite(target_db) as conn:
+            cur1 = conn.execute("DELETE FROM valuation_stack_cache WHERE stack_key = ?", (sk,))
+            cur2 = conn.execute("DELETE FROM ebay_active_market_cache WHERE cache_key = ?", (f"ebay_browse|{sk}",))
+            removed = bool((cur1.rowcount or 0) + (cur2.rowcount or 0))
+
+    try:
+        _run_sqlite_write_with_retry(_delete_rows)
+    except Exception:
+        return False
+    return removed
+
+
 def build_negative_keywords(
     card: Mapping[str, Any],
     checklist_subsets: Optional[Sequence[str]] = None,
+    *,
+    for_ebay_browse: bool = False,
 ) -> list[str]:
     """
     Builds automatic negative search filter tokens (`-"..."`) to block SSP/college
@@ -1179,6 +1317,10 @@ def build_negative_keywords(
         if any(ssp in s_low for ssp in ("no number", "brooklyn", "stained glass", "wood", "metal", "glossy", "superfractor", "printing plate", "red ink", "golden mirror")):
             _add_neg(f'-"{s_clean}"')
 
+    if for_ebay_browse:
+        for junk_tok in ('-"you pick"', '-"complete your set"', '-"pick your"'):
+            _add_neg(junk_tok)
+
     return negatives
 
 
@@ -1187,16 +1329,17 @@ def build_comp_search_query(
     *,
     include_negatives: bool = True,
     checklist_subsets: Optional[Sequence[str]] = None,
+    for_ebay_browse: bool = False,
 ) -> str:
     norm_card = normalize_card_input(card)
     parts: list[str] = []
     if norm_card["Set"]:
-        parts.append(norm_card["Set"])
+        parts.append(_strip_trailing_sport(norm_card["Set"]))
     if norm_card["Player"]:
         parts.append(norm_card["Player"])
     if norm_card["Card_Number"]:
         parts.append(f"#{norm_card['Card_Number'].lstrip('#')}")
-    subset = norm_card["Subset"].strip("[] ")
+    subset = deduplicate_subset_prefix(norm_card["Set"], norm_card["Subset"])
     if subset and subset.lower() not in ("base", "base set"):
         parts.append(subset)
     pr = extract_print_run_int(norm_card)
@@ -1210,19 +1353,20 @@ def build_comp_search_query(
         if comp and grade:
             parts.append(f"{comp} {grade}")
     if include_negatives:
-        parts.extend(build_negative_keywords(norm_card, checklist_subsets=checklist_subsets))
+        parts.extend(
+            build_negative_keywords(
+                norm_card,
+                checklist_subsets=checklist_subsets,
+                for_ebay_browse=for_ebay_browse,
+            )
+        )
     return " ".join(parts).strip()
 
 
 def _relax_set_and_subset_tokens(norm_card: Mapping[str, Any]) -> dict[str, Any]:
     """Normalizes TCDB set/subset/card# strings for progressive query relaxation."""
     raw_set = _clean_str(norm_card.get("Set"))
-    cleaned_set = re.sub(
-        r"\s+(?:Racing|Baseball|Basketball|Football|Hockey|Soccer)\b\.?$",
-        "",
-        raw_set,
-        flags=re.IGNORECASE,
-    ).strip()
+    cleaned_set = _strip_trailing_sport(raw_set)
     cleaned_set = re.sub(r"\s*&\s*", " ", cleaned_set)
     cleaned_set = re.sub(r"\s+", " ", cleaned_set).strip()
 
@@ -1233,7 +1377,7 @@ def _relax_set_and_subset_tokens(norm_card: Mapping[str, Any]) -> dict[str, Any]
         f1_set = re.sub(r"\bF1\b", "Formula 1", cleaned_set, flags=re.IGNORECASE)
 
     raw_num = _clean_str(norm_card.get("Card_Number") or norm_card.get("Card Number")).lstrip("#").strip()
-    raw_sub = _clean_str(norm_card.get("Subset") or norm_card.get("Subset_Parallel")).strip("[] ")
+    raw_sub = deduplicate_subset_prefix(raw_set, _clean_str(norm_card.get("Subset") or norm_card.get("Subset_Parallel")))
     is_base = not raw_sub or raw_sub.lower() in ("base", "base set")
     clean_sub = "" if is_base else re.sub(r"\s+", " ", re.sub(r"\s*&\s*", " ", raw_sub)).strip()
 
@@ -1264,11 +1408,12 @@ def build_relaxed_comp_search_queries(
     *,
     include_negatives: bool = True,
     checklist_subsets: Optional[Sequence[str]] = None,
+    for_ebay_browse: bool = False,
 ) -> list[str]:
     """
     Generates up to 3 progressively relaxed search queries when the strict Stage-0 query
-    returns `raw=0` (e.g., TCDB trailing sport suffixes, `#` prefixes, `&` punctuation,
-    `Formula 1` <-> `F1`, or long multi-word subset titles).
+    returns `raw=0` or `accepted=0` (e.g., TCDB trailing sport suffixes, `#` prefixes,
+    `&` punctuation, `Formula 1` <-> `F1`, or long multi-word subset titles).
     Downstream `filter_and_trim_comps()` still strictly vets every returned candidate.
     """
     norm_card = normalize_card_input(card)
@@ -1276,6 +1421,7 @@ def build_relaxed_comp_search_queries(
         norm_card,
         include_negatives=include_negatives,
         checklist_subsets=checklist_subsets,
+        for_ebay_browse=for_ebay_browse,
     )
     toks = _relax_set_and_subset_tokens(norm_card)
     player = _clean_str(norm_card.get("Player"))
@@ -1289,7 +1435,15 @@ def build_relaxed_comp_search_queries(
         if comp and grade:
             grade_tok = f"{comp} {grade}"
 
-    neg_all = build_negative_keywords(norm_card, checklist_subsets=checklist_subsets) if include_negatives else []
+    neg_all = (
+        build_negative_keywords(
+            norm_card,
+            checklist_subsets=checklist_subsets,
+            for_ebay_browse=for_ebay_browse,
+        )
+        if include_negatives
+        else []
+    )
     core_negs = [n for n in neg_all if n in ("-lot", "-reprint", "-digital", "-break", "-box", "-pack")]
 
     def _join(parts_in: list[str]) -> str:
@@ -1453,8 +1607,13 @@ def fetch_tier1_sold_listings(
     *,
     transport: Optional[Callable[..., Any]] = None,
     allow_relaxation: bool = True,
+    provenance_sink: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
-    """Tier 1: 130point / eBay Sold completed listings fetcher with injectable `transport` and progressive query relaxation."""
+    """
+    Tier 1: 130point / eBay Sold completed listings fetcher with `curl_cffi` browser TLS
+    impersonation, cookie warmup & proxy fallback on HTTP 403, injectable `transport`,
+    progressive query relaxation on `accepted == 0`, and structured `provenance_sink`.
+    """
     if _is_isolated_no_network_mode(transport):
         return []
 
@@ -1463,6 +1622,7 @@ def fetch_tier1_sold_listings(
     query_ebay = build_comp_search_query(norm_card, include_negatives=True)
     relaxed_130 = build_relaxed_comp_search_queries(norm_card, include_negatives=False) if allow_relaxation else []
     relaxed_ebay = build_relaxed_comp_search_queries(norm_card, include_negatives=True) if allow_relaxation else []
+    now_iso = _now_iso()
 
     def _parse_transport_resp(resp: Any, default_src: str = "130point") -> list[dict[str, Any]]:
         raw_items: list[dict[str, Any]] = []
@@ -1481,8 +1641,39 @@ def fetch_tier1_sold_listings(
                 it["source"] = default_src
         return raw_items
 
+    def _record_prov(site: str, status_s: Any, queries: list[str], raw_c: int, acc_c: int, vet_c: int, url_s: str, extra: Optional[dict[str, Any]] = None) -> None:
+        if provenance_sink is None:
+            return
+        entry = {
+            "site": site,
+            "status": str(status_s),
+            "queries_used": list(queries),
+            "raw_count": int(raw_c),
+            "accepted_count": int(acc_c),
+            "vetoed_count": int(vet_c),
+            "url": url_s,
+            "fetched_at": now_iso,
+        }
+        if extra:
+            entry.update(extra)
+        provenance_sink.append(entry)
+
+    def _dedup_append(acc_list: list[dict[str, Any]], seen_keys: set[str], items: Sequence[Mapping[str, Any]]) -> None:
+        for it in items:
+            d_it = dict(it)
+            k_it = f"{_clean_str(d_it.get('url'))}|{_clean_str(d_it.get('title')).lower()}|{d_it.get('item_price')}"
+            if k_it not in seen_keys:
+                seen_keys.add(k_it)
+                acc_list.append(d_it)
+
     if transport is not None:
+        t130_queries: list[str] = []
+        t130_cands: list[dict[str, Any]] = []
+        t130_seen: set[str] = set()
+        t130_acc_cnt = 0
+        t130_vet_cnt = 0
         for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
+            t130_queries.append(q_try)
             req = {
                 "source": "130point",
                 "method": "POST",
@@ -1492,65 +1683,245 @@ def fetch_tier1_sold_listings(
                 "card": norm_card,
                 "data": {"query": q_try, "type": "2", "subcat": "-1"},
             }
-            parsed = _parse_transport_resp(transport(req))
+            parsed = _parse_transport_resp(transport(req), default_src="130point")
             if parsed:
-                return parsed
-        return []
+                _dedup_append(t130_cands, t130_seen, parsed)
+                s_acc, s_vet = filter_and_trim_comps(norm_card, parsed)
+                t130_acc_cnt += len(s_acc)
+                t130_vet_cnt += len(s_vet)
+                if s_acc:
+                    _record_prov("130point", "200", t130_queries, len(t130_cands), t130_acc_cnt, t130_vet_cnt, f"https://130point.com/sales/?search={quote_plus(query_130)}")
+                    return t130_cands
+        _record_prov("130point", "200" if t130_cands else "0_hits", t130_queries, len(t130_cands), t130_acc_cnt, t130_vet_cnt, f"https://130point.com/sales/?search={quote_plus(query_130)}")
+        return t130_cands
 
     proxies = _select_proxy_dict()
-    headers = {
+    use_monkeypatched_requests = (requests.post is not _ORIG_REQUESTS_POST) or (requests.get is not _ORIG_REQUESTS_GET)
+    base_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/json,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site",
     }
-    for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
-        try:
-            r = requests.post(
+
+    def _open_session(proxy_dict: Optional[dict[str, str]]):
+        if not use_monkeypatched_requests and _curl_requests is not None:
+            sess = _curl_requests.Session(impersonate="chrome")
+            if proxy_dict:
+                sess.proxies = proxy_dict
+            return sess, True
+        sess_r = requests.Session()
+        if proxy_dict:
+            sess_r.proxies.update(proxy_dict)
+        return sess_r, False
+
+    def _do_post_130(sess_obj: Any, is_curl: bool, q_try: str, proxy_dict: Optional[dict[str, str]]):
+        post_hdrs = {
+            **base_headers,
+            "Origin": "https://130point.com",
+            "Referer": "https://130point.com/sales/",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        if use_monkeypatched_requests:
+            return requests.post(
                 "https://back.130point.com/sales/",
                 data={"query": q_try, "type": "2", "subcat": "-1"},
-                headers=headers,
-                proxies=proxies,
+                headers=post_hdrs,
+                proxies=proxy_dict,
                 timeout=10.0,
             )
-            parsed = _parse_sold_html_snippets(r.text) if (r.status_code == 200 and r.text) else []
-            for it in parsed:
-                it.setdefault("source", "130point")
-            _log_valuation_event(
-                f"Tier1 130point POST status={r.status_code} raw_candidates={len(parsed)} relax_stage={stage_idx} query={q_try!r}",
-                level="INFO" if r.status_code == 200 else "WARN",
-            )
-            if parsed:
-                return parsed
-            if r.status_code != 200:
-                break
-        except Exception as exc:
-            _log_valuation_event(
-                f"Tier1 130point POST error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
-                level="WARN",
-            )
-            break
+        kw = {"data": {"query": q_try, "type": "2", "subcat": "-1"}, "headers": post_hdrs, "timeout": 12.0}
+        if not is_curl and proxy_dict:
+            kw["proxies"] = proxy_dict
+        return sess_obj.post("https://back.130point.com/sales/", **kw)
 
-    for stage_idx, q_try in enumerate([query_ebay, *relaxed_ebay]):
-        try:
-            ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(q_try)}&LH_Sold=1&LH_Complete=1&_ipg=60"
-            r2 = requests.get(ebay_url, headers=headers, proxies=proxies, timeout=10.0)
-            parsed_ebay = _parse_sold_html_snippets(r2.text) if (r2.status_code == 200 and r2.text) else []
-            for it in parsed_ebay:
-                it.setdefault("source", "ebay_sold")
-            _log_valuation_event(
-                f"Tier1 eBay Sold GET status={r2.status_code} raw_candidates={len(parsed_ebay)} relax_stage={stage_idx} query={q_try!r}",
-                level="INFO" if r2.status_code == 200 else "WARN",
-            )
-            if parsed_ebay:
-                return parsed_ebay
-            if r2.status_code != 200:
+    def _do_get_ebay(sess_obj: Any, is_curl: bool, url_s: str, proxy_dict: Optional[dict[str, str]]):
+        get_hdrs = {
+            **base_headers,
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Upgrade-Insecure-Requests": "1",
+        }
+        if use_monkeypatched_requests:
+            return requests.get(url_s, headers=get_hdrs, proxies=proxy_dict, timeout=10.0)
+        kw = {"headers": get_hdrs, "timeout": 12.0}
+        if not is_curl and proxy_dict:
+            kw["proxies"] = proxy_dict
+        return sess_obj.get(url_s, **kw)
+
+    # 130point loop (curl_cffi + cookie warmup + 1 proxy/direct fallback on 403 + relax on accepted==0)
+    all_130_cands: list[dict[str, Any]] = []
+    seen_130: set[str] = set()
+    queries_130_used: list[str] = []
+    fallback_notes_130: list[str] = []
+    last_130_status: Any = 0
+    acc_130_cnt = 0
+    vet_130_cnt = 0
+    sess_130, is_curl_130 = _open_session(proxies)
+    warmed_130 = False
+    try:
+        for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
+            queries_130_used.append(q_try)
+            try:
+                r = _do_post_130(sess_130, is_curl_130, q_try, proxies)
+                last_130_status = getattr(r, "status_code", 0)
+                if last_130_status == 403 and not use_monkeypatched_requests:
+                    if not warmed_130:
+                        warmed_130 = True
+                        fallback_notes_130.append("cookie_warmup")
+                        try:
+                            sess_130.get("https://130point.com/sales/", headers=base_headers, timeout=8.0)
+                        except Exception:
+                            pass
+                        r = _do_post_130(sess_130, is_curl_130, q_try, proxies)
+                        last_130_status = getattr(r, "status_code", 0)
+                    if last_130_status == 403:
+                        alt_proxies = _select_proxy_dict()
+                        if alt_proxies != proxies or proxies is not None:
+                            use_p = alt_proxies if alt_proxies != proxies else None
+                            fallback_notes_130.append("direct_fallback" if use_p is None else "proxy_rotation")
+                            alt_sess, alt_curl = _open_session(use_p)
+                            try:
+                                r = _do_post_130(alt_sess, alt_curl, q_try, use_p)
+                                last_130_status = getattr(r, "status_code", 0)
+                            finally:
+                                try:
+                                    alt_sess.close()
+                                except Exception:
+                                    pass
+
+                parsed = _parse_sold_html_snippets(r.text) if (last_130_status == 200 and getattr(r, "text", "")) else []
+                for it in parsed:
+                    it.setdefault("source", "130point")
+                s_acc, s_vet = filter_and_trim_comps(norm_card, parsed) if parsed else ([], [])
+                acc_130_cnt += len(s_acc)
+                vet_130_cnt += len(s_vet)
+                _dedup_append(all_130_cands, seen_130, parsed)
+                _log_valuation_event(
+                    f"Tier1 130point POST status={last_130_status} raw_candidates={len(parsed)} accepted={len(s_acc)} vetoed={len(s_vet)} relax_stage={stage_idx} query={q_try!r}",
+                    level="INFO" if last_130_status == 200 else "WARN",
+                )
+                if s_acc:
+                    _record_prov(
+                        "130point",
+                        last_130_status,
+                        queries_130_used,
+                        len(all_130_cands),
+                        acc_130_cnt,
+                        vet_130_cnt,
+                        f"https://130point.com/sales/?search={quote_plus(query_130)}",
+                        {"fallback_attempts": fallback_notes_130} if fallback_notes_130 else None,
+                    )
+                    return all_130_cands
+                if last_130_status != 200:
+                    break
+            except Exception as exc:
+                last_130_status = f"error:{type(exc).__name__}"
+                _log_valuation_event(
+                    f"Tier1 130point POST error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
+                    level="WARN",
+                )
                 break
-        except Exception as exc:
-            _log_valuation_event(
-                f"Tier1 eBay Sold GET error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
-                level="WARN",
-            )
-            break
-    return []
+    finally:
+        try:
+            sess_130.close()
+        except Exception:
+            pass
+
+    _record_prov(
+        "130point",
+        last_130_status,
+        queries_130_used,
+        len(all_130_cands),
+        acc_130_cnt,
+        vet_130_cnt,
+        f"https://130point.com/sales/?search={quote_plus(query_130)}",
+        {"fallback_attempts": fallback_notes_130} if fallback_notes_130 else None,
+    )
+
+    # eBay Sold loop (curl_cffi + proxy/direct fallback on 403 + relax on accepted==0)
+    all_ebay_cands: list[dict[str, Any]] = []
+    seen_ebay: set[str] = set()
+    queries_ebay_used: list[str] = []
+    fallback_notes_ebay: list[str] = []
+    last_ebay_status: Any = 0
+    acc_ebay_cnt = 0
+    vet_ebay_cnt = 0
+    sess_eb, is_curl_eb = _open_session(proxies)
+    try:
+        for stage_idx, q_try in enumerate([query_ebay, *relaxed_ebay]):
+            queries_ebay_used.append(q_try)
+            ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(q_try)}&LH_Sold=1&LH_Complete=1&_ipg=60"
+            try:
+                r2 = _do_get_ebay(sess_eb, is_curl_eb, ebay_url, proxies)
+                last_ebay_status = getattr(r2, "status_code", 0)
+                if last_ebay_status == 403 and not use_monkeypatched_requests:
+                    alt_proxies = _select_proxy_dict()
+                    if alt_proxies != proxies or proxies is not None:
+                        use_p = alt_proxies if alt_proxies != proxies else None
+                        fallback_notes_ebay.append("direct_fallback" if use_p is None else "proxy_rotation")
+                        alt_sess, alt_curl = _open_session(use_p)
+                        try:
+                            r2 = _do_get_ebay(alt_sess, alt_curl, ebay_url, use_p)
+                            last_ebay_status = getattr(r2, "status_code", 0)
+                        finally:
+                            try:
+                                alt_sess.close()
+                            except Exception:
+                                pass
+
+                parsed_ebay = _parse_sold_html_snippets(r2.text) if (last_ebay_status == 200 and getattr(r2, "text", "")) else []
+                for it in parsed_ebay:
+                    it.setdefault("source", "ebay_sold")
+                s_acc, s_vet = filter_and_trim_comps(norm_card, parsed_ebay) if parsed_ebay else ([], [])
+                acc_ebay_cnt += len(s_acc)
+                vet_ebay_cnt += len(s_vet)
+                _dedup_append(all_ebay_cands, seen_ebay, parsed_ebay)
+                _log_valuation_event(
+                    f"Tier1 eBay Sold GET status={last_ebay_status} raw_candidates={len(parsed_ebay)} accepted={len(s_acc)} vetoed={len(s_vet)} relax_stage={stage_idx} query={q_try!r}",
+                    level="INFO" if last_ebay_status == 200 else "WARN",
+                )
+                if s_acc:
+                    _record_prov(
+                        "eBay Sold",
+                        last_ebay_status,
+                        queries_ebay_used,
+                        len(all_ebay_cands),
+                        acc_ebay_cnt,
+                        vet_ebay_cnt,
+                        ebay_url,
+                        {"fallback_attempts": fallback_notes_ebay} if fallback_notes_ebay else None,
+                    )
+                    return all_ebay_cands
+                if last_ebay_status != 200:
+                    break
+            except Exception as exc:
+                last_ebay_status = f"error:{type(exc).__name__}"
+                _log_valuation_event(
+                    f"Tier1 eBay Sold GET error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
+                    level="WARN",
+                )
+                break
+    finally:
+        try:
+            sess_eb.close()
+        except Exception:
+            pass
+
+    _record_prov(
+        "eBay Sold",
+        last_ebay_status,
+        queries_ebay_used,
+        len(all_ebay_cands),
+        acc_ebay_cnt,
+        vet_ebay_cnt,
+        f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query_ebay)}&LH_Sold=1&LH_Complete=1&_ipg=60",
+        {"fallback_attempts": fallback_notes_ebay} if fallback_notes_ebay else None,
+    )
+    return all_130_cands + all_ebay_cands
 
 
 def fetch_tier2_ebay_browse_floor(
@@ -1559,36 +1930,85 @@ def fetch_tier2_ebay_browse_floor(
     transport: Optional[Callable[..., Any]] = None,
     checklist_subsets: Optional[Sequence[str]] = None,
     allow_relaxation: bool = True,
+    provenance_sink: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """
     Tier 2: Official eBay Browse API (`OAuth2 client_credentials`) active BIN floor,
-    supply count, and accepted active listings (`active_listings`) with progressive
-    query relaxation when strict Stage-0 returns `raw=0`.
-    Activates automatically when `EBAY_CLIENT_ID` and `EBAY_CLIENT_SECRET` exist in `secret_vault`.
+    supply count, accepted active listings (`active_listings`), AND preserved `vetoed_listings`
+    with progressive query relaxation whenever `accepted == 0`.
     """
     cid = _vault.get_secret("EBAY_CLIENT_ID")
     csec = _vault.get_secret("EBAY_CLIENT_SECRET")
     if not cid or not csec:
-        return {"configured": False, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
+        return {"configured": False, "active_bin_floor": None, "active_bin_count": 0, "active_listings": [], "vetoed_listings": []}
     if _is_isolated_no_network_mode(transport):
-        return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
+        return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": [], "vetoed_listings": []}
 
-    strict_query = build_comp_search_query(card, include_negatives=True, checklist_subsets=checklist_subsets)
+    strict_query = build_comp_search_query(
+        card,
+        include_negatives=True,
+        checklist_subsets=checklist_subsets,
+        for_ebay_browse=True,
+    )
     queries_to_try = [strict_query]
     if allow_relaxation:
         queries_to_try.extend(
-            build_relaxed_comp_search_queries(card, include_negatives=True, checklist_subsets=checklist_subsets)
+            build_relaxed_comp_search_queries(
+                card,
+                include_negatives=True,
+                checklist_subsets=checklist_subsets,
+                for_ebay_browse=True,
+            )
         )
 
     norm_card = normalize_card_input(card)
+    now_iso = _now_iso()
     http_status: Any = 200
-    candidates: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    all_vetoed: list[dict[str, Any]] = []
+    seen_vetoed: set[str] = set()
+    queries_used: list[str] = []
+    total_raw = 0
     used_query = strict_query
     used_stage = 0
+
+    def _normalize_transport_items(resp: Any) -> tuple[list[dict[str, Any]], Any]:
+        st_code = 200
+        items = []
+        if isinstance(resp, Mapping):
+            if resp.get("status_code") is not None:
+                st_code = resp.get("status_code")
+            items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
+        elif isinstance(resp, list):
+            items = resp
+        cands: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, Mapping):
+                continue
+            p_val = it.get("item_price")
+            if p_val is None and isinstance(it.get("price"), Mapping):
+                p_val = it["price"].get("value")
+            elif p_val is None:
+                p_val = it.get("price")
+            ship_val = _market_engine.extract_ebay_item_shipping_cost(it)
+            cands.append(
+                {
+                    "title": it.get("title", ""),
+                    "item_price": p_val,
+                    "shipping_price": ship_val,
+                    "url": it.get("itemWebUrl") or it.get("url") or "",
+                    "source": _clean_str(it.get("source")) or "ebay_browse",
+                    "qty": int(it.get("qty") or 1),
+                    "fetched_at": now_iso,
+                }
+            )
+        return cands, st_code
 
     for stage_idx, q_try in enumerate(queries_to_try):
         used_query = q_try
         used_stage = stage_idx
+        queries_used.append(q_try)
+        stage_cands: list[dict[str, Any]] = []
         if transport is not None:
             resp = transport(
                 {
@@ -1600,46 +2020,17 @@ def fetch_tier2_ebay_browse_floor(
                     "card": norm_card,
                 }
             )
-            items = []
-            if isinstance(resp, Mapping):
-                if resp.get("status_code") is not None:
-                    http_status = resp.get("status_code")
-                items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
-            elif isinstance(resp, list):
-                items = resp
-            stage_cands: list[dict[str, Any]] = []
-            for it in items:
-                if not isinstance(it, Mapping):
-                    continue
-                p_val = it.get("item_price")
-                if p_val is None and isinstance(it.get("price"), Mapping):
-                    p_val = it["price"].get("value")
-                elif p_val is None:
-                    p_val = it.get("price")
-                ship_val = _market_engine.extract_ebay_item_shipping_cost(it)
-                stage_cands.append(
-                    {
-                        "title": it.get("title", ""),
-                        "item_price": p_val,
-                        "shipping_price": ship_val,
-                        "url": it.get("itemWebUrl") or it.get("url") or "",
-                        "source": _clean_str(it.get("source")) or "ebay_browse",
-                        "qty": int(it.get("qty") or 1),
-                    }
-                )
-            candidates = stage_cands
-            if candidates:
-                break
+            stage_cands, http_status = _normalize_transport_items(resp)
         else:
-            br = _market_engine.search_ebay_browse_active(q_try, limit=25)
+            br = _market_engine.search_ebay_browse_active(q_try, limit=50, sort="price")
             http_status = br.get("status_code") or (200 if br.get("ok") else "err")
             if not br.get("ok"):
                 _log_valuation_event(
                     f"Tier2 eBay Browse status={http_status} raw=0 accepted=0 vetoed=0 relax_stage={stage_idx} error={br.get('error') or 'failed'}",
                     level="WARN",
                 )
-                return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
-            candidates = [
+                break
+            stage_cands = [
                 {
                     "title": it.get("title", ""),
                     "item_price": it.get("item_price"),
@@ -1647,23 +2038,73 @@ def fetch_tier2_ebay_browse_floor(
                     "url": it.get("url", ""),
                     "source": _clean_str(it.get("source")) or "ebay_browse",
                     "qty": int(it.get("qty") or 1),
+                    "fetched_at": now_iso,
                 }
                 for it in (br.get("items") or [])
             ]
-            if candidates:
+            # If price-sorted top 50 returned raw>0 but 0 accepted, try relevance sort once on Stage 0
+            if stage_cands:
+                s_acc_chk, _ = filter_and_trim_comps(card, stage_cands)
+                if not s_acc_chk and stage_idx == 0:
+                    br_rel = _market_engine.search_ebay_browse_active(q_try, limit=50, sort="")
+                    if br_rel.get("ok") and br_rel.get("items"):
+                        stage_cands.extend(
+                            {
+                                "title": it.get("title", ""),
+                                "item_price": it.get("item_price"),
+                                "shipping_price": it.get("shipping_price", 0.0),
+                                "url": it.get("url", ""),
+                                "source": _clean_str(it.get("source")) or "ebay_browse",
+                                "qty": int(it.get("qty") or 1),
+                                "fetched_at": now_iso,
+                            }
+                            for it in (br_rel.get("items") or [])
+                        )
+
+        total_raw += len(stage_cands)
+        if stage_cands:
+            stage_acc, stage_vet = filter_and_trim_comps(card, stage_cands)
+            for v in stage_vet:
+                v_copy = dict(v)
+                v_copy["bucket"] = "active"
+                v_copy["fetched_at"] = now_iso
+                v_copy["listing_fingerprint"] = _valuation_store.make_listing_fingerprint(v_copy)
+                if v_copy["listing_fingerprint"] not in seen_vetoed:
+                    seen_vetoed.add(v_copy["listing_fingerprint"])
+                    all_vetoed.append(v_copy)
+            if stage_acc:
+                accepted = stage_acc
                 break
 
-    accepted, vetoed = filter_and_trim_comps(card, candidates)
     _log_valuation_event(
-        f"Tier2 eBay Browse status={http_status} raw={len(candidates)} accepted={len(accepted)} vetoed={len(vetoed)} relax_stage={used_stage} query={used_query!r}",
-        level="INFO" if (accepted or not candidates) else "WARN",
+        f"Tier2 eBay Browse status={http_status} raw={total_raw} accepted={len(accepted)} vetoed={len(all_vetoed)} relax_stage={used_stage} query={used_query!r}",
+        level="INFO" if (accepted or total_raw == 0) else "WARN",
     )
+    if provenance_sink is not None:
+        provenance_sink.append({
+            "site": "eBay Browse Active",
+            "status": str(http_status),
+            "queries_used": queries_used,
+            "raw_count": int(total_raw),
+            "accepted_count": int(len(accepted)),
+            "vetoed_count": int(len(all_vetoed)),
+            "url": f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(strict_query)}&LH_BIN=1&_sop=15",
+            "fetched_at": now_iso,
+        })
+
     if not accepted:
-        return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
+        return {
+            "configured": True,
+            "active_bin_floor": None,
+            "active_bin_count": 0,
+            "active_listings": [],
+            "vetoed_listings": all_vetoed,
+        }
     active_listings = [
         {
             **c,
             "source": _clean_str(c.get("source")) or "ebay_browse",
+            "fetched_at": now_iso,
             "total_price": round(float(c["item_price"]) + float(c.get("shipping_price") or 0.0), 2),
         }
         for c in accepted
@@ -1674,6 +2115,7 @@ def fetch_tier2_ebay_browse_floor(
         "active_bin_floor": floor_val,
         "active_bin_count": len(active_listings),
         "active_listings": active_listings,
+        "vetoed_listings": all_vetoed,
     }
 
 
@@ -2518,7 +2960,9 @@ def build_full_valuation_payload(
         "cache_ttl_seconds": ttl_days * 86400,
         "cache_hit": cache_hit,
         "cached_at": now_s,
+        "priced_at_utc": now_s,
         "expires_at": exp_s,
+        "cross_check_links": build_cross_check_links(norm_card),
         "card_summary": {
             "SKU": norm_card["SKU"],
             "Set": norm_card["Set"],
@@ -2636,7 +3080,16 @@ def _adapt_cached_payload_for_card(
         extra["v2_valuation"] = dict(cached_payload["v2_valuation"])
     if isinstance(cached_payload.get("active_listings"), list):
         extra["active_listings"] = list(cached_payload["active_listings"])
-    for c_key in ("comc_floor", "comc_calibration", "audit_flags", "audit_notes", "comc_fast_path_used"):
+    for c_key in (
+        "comc_floor",
+        "comc_calibration",
+        "audit_flags",
+        "audit_notes",
+        "comc_fast_path_used",
+        "search_provenance",
+        "cross_check_links",
+        "priced_at_utc",
+    ):
         if c_key in cached_payload and cached_payload.get(c_key) is not None:
             extra[c_key] = cached_payload[c_key]
     out = build_full_valuation_payload(
@@ -2837,6 +3290,9 @@ def price_single_card(
     comc_cross_ratio_res: Optional[dict[str, Any]] = None
     audit_flags: list[str] = []
     audit_notes: list[str] = []
+    sites_queried: list[dict[str, Any]] = []
+    tier2_vetoed: list[dict[str, Any]] = []
+    now_run_iso = _now_iso()
 
     if comc_enabled:
         try:
@@ -2932,10 +3388,16 @@ def price_single_card(
 
     if not offline_only and not comc_fast_path_used:
         # Tier 1: 130point / eBay Sold (+ optional Auction Houses) + Strict Bidirectional Comp Gate
-        raw_candidates = fetch_tier1_sold_listings(norm_card, transport=transport)
+        raw_candidates = fetch_tier1_sold_listings(norm_card, transport=transport, provenance_sink=sites_queried)
         if enable_auction_houses:
             raw_candidates.extend(fetch_auction_house_comps(norm_card, transport=transport))
         accepted_comps, vetoed_comps = filter_and_trim_comps(norm_card, raw_candidates, reference_now=reference_now)
+        for c in accepted_comps:
+            c.setdefault("fetched_at", now_run_iso)
+        for v in vetoed_comps:
+            v.setdefault("bucket", "sold")
+            v.setdefault("fetched_at", now_run_iso)
+            v.setdefault("listing_fingerprint", _valuation_store.make_listing_fingerprint(v))
         _log_valuation_event(
             f"Tier1 Comp Gate raw={len(raw_candidates)} accepted={len(accepted_comps)} vetoed={len(vetoed_comps)} sku={norm_card['SKU'] or stack_key}",
             level="WARN" if (raw_candidates and not accepted_comps) else "INFO",
@@ -2946,10 +3408,12 @@ def price_single_card(
             norm_card,
             transport=transport,
             checklist_subsets=checklist_subsets,
+            provenance_sink=sites_queried,
         )
         active_bin_floor = browse_info.get("active_bin_floor")
         active_bin_count = int(browse_info.get("active_bin_count") or 0)
         active_listings = list(browse_info.get("active_listings") or [])
+        tier2_vetoed = list(browse_info.get("vetoed_listings") or [])
 
         # Tier 3a: Pop/Gem Waterfall (CardSightAI 0-quota first -> psacard.com public -> CompsAPI fallback)
         intrinsic_tier, _ = classify_card_intrinsic_floor(norm_card, policy=pol)
@@ -3160,6 +3624,47 @@ def price_single_card(
         except Exception:
             pass
 
+    # Merge Tier 1 + Tier 2 vetoed comps and apply persistent manual include/exclude overrides
+    all_vetoed_comps: list[dict[str, Any]] = []
+    seen_vetoed_fps: set[str] = set()
+    for v_item in [*vetoed_comps, *tier2_vetoed]:
+        if not isinstance(v_item, Mapping):
+            continue
+        vd = dict(v_item)
+        vd.setdefault("fetched_at", now_run_iso)
+        vd.setdefault("bucket", "active" if str(vd.get("source") or "").lower() in ("ebay_browse", "comc_rss", "comc_card_page") else "sold")
+        fp_v = _clean_str(vd.get("listing_fingerprint")) or _valuation_store.make_listing_fingerprint(vd)
+        vd["listing_fingerprint"] = fp_v
+        if fp_v not in seen_vetoed_fps:
+            seen_vetoed_fps.add(fp_v)
+            all_vetoed_comps.append(vd)
+    vetoed_comps = all_vetoed_comps
+
+    incl_vetoed_sold_fps = _valuation_store.get_manually_included_vetoed_fingerprints(stack_key, bucket="sold", db_path=db_path)
+    incl_vetoed_act_fps = _valuation_store.get_manually_included_vetoed_fingerprints(stack_key, bucket="active", db_path=db_path)
+    if incl_vetoed_sold_fps or incl_vetoed_act_fps:
+        existing_acc_fps = {_valuation_store.make_listing_fingerprint(c) for c in accepted_comps if isinstance(c, Mapping)}
+        existing_act_fps = {_valuation_store.make_listing_fingerprint(a) for a in active_listings if isinstance(a, Mapping)}
+        for vd in vetoed_comps:
+            fp_v = vd.get("listing_fingerprint") or _valuation_store.make_listing_fingerprint(vd)
+            b_v = str(vd.get("bucket") or "sold").lower()
+            if b_v == "sold" and fp_v in incl_vetoed_sold_fps:
+                vd["user_included_override"] = True
+                if fp_v not in existing_acc_fps:
+                    promoted = dict(vd)
+                    promoted["accepted"] = True
+                    promoted["user_overridden_veto"] = True
+                    accepted_comps.append(promoted)
+                    existing_acc_fps.add(fp_v)
+            elif b_v == "active" and fp_v in incl_vetoed_act_fps:
+                vd["user_included_override"] = True
+                if fp_v not in existing_act_fps:
+                    promoted = dict(vd)
+                    promoted["accepted"] = True
+                    promoted["user_overridden_veto"] = True
+                    active_listings.append(promoted)
+                    existing_act_fps.add(fp_v)
+
     # Apply persistent per-listing user exclusions (Range 1 sold & Range 2 active)
     excl_sold_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="sold", db_path=db_path)
     excl_active_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="active", db_path=db_path)
@@ -3233,6 +3738,60 @@ def price_single_card(
         else:
             comc_floor_out["ask_premium_flagged"] = False
 
+    # Record Level-1/3/4 provenance rows alongside Tier 1/2
+    primary_query = build_comp_search_query(norm_card, include_negatives=False)
+    if comc_enabled:
+        sites_queried.append({
+            "site": "COMC RSS",
+            "status": "hit" if comc_floor is not None else "miss",
+            "queries_used": [primary_query],
+            "raw_count": int(comc_floor.get("qty") or 1) if comc_floor is not None else 0,
+            "accepted_count": 1 if comc_floor is not None else 0,
+            "vetoed_count": 0,
+            "url": str((comc_floor or {}).get("comc_url") or ""),
+            "fetched_at": now_run_iso,
+        })
+    if comc_ask_ladder:
+        sites_queried.append({
+            "site": "COMC Card Page",
+            "status": "200",
+            "queries_used": [str((comc_floor or {}).get("comc_url") or "")],
+            "raw_count": len(comc_ask_ladder),
+            "accepted_count": len(comc_ask_ladder),
+            "vetoed_count": 0,
+            "url": str((comc_floor or {}).get("comc_url") or ""),
+            "fetched_at": now_run_iso,
+        })
+    if isinstance(fallback_anchor_info, Mapping) and "thesaurus" in str(fallback_anchor_info.get("fallback_tier") or "").lower():
+        sites_queried.append({
+            "site": "Player Thesaurus",
+            "status": "hit",
+            "queries_used": [norm_card["Player"]],
+            "raw_count": len(fallback_anchor_info.get("synthesized_comps") or []),
+            "accepted_count": len(fallback_anchor_info.get("synthesized_comps") or []),
+            "vetoed_count": 0,
+            "url": "",
+            "fetched_at": now_run_iso,
+        })
+    sites_queried.append({
+        "site": "IVal v2",
+        "status": "computed",
+        "queries_used": [stack_key],
+        "raw_count": 1,
+        "accepted_count": 1,
+        "vetoed_count": 0,
+        "url": "",
+        "fetched_at": now_run_iso,
+    })
+
+    cross_links = build_cross_check_links(norm_card)
+    search_provenance = {
+        "priced_at_utc": now_run_iso,
+        "card_query_primary": primary_query,
+        "sites_queried": sites_queried,
+        "cross_check_links": cross_links,
+    }
+
     extra_v2: dict[str, Any] = {
         "v2_valuation": v2_math,
         "active_listings": active_listings,
@@ -3249,6 +3808,9 @@ def price_single_card(
         "comc_cross_ratio": comc_cross_ratio_res,
         "audit_flags": audit_flags,
         "audit_notes": audit_notes,
+        "search_provenance": search_provenance,
+        "cross_check_links": cross_links,
+        "priced_at_utc": now_run_iso,
     }
     if fallback_anchor_info is not None:
         extra_v2["fallback_anchor"] = fallback_anchor_info
@@ -3331,13 +3893,44 @@ def _recalculate_payload_with_exclusions(
     stack_key = _clean_str(base_payload.get("stack_key")) or build_stack_cache_key(norm_card)
     excl_sold_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="sold", db_path=db_path)
     excl_active_fps = _valuation_store.get_excluded_listing_fingerprints(stack_key, bucket="active", db_path=db_path)
+    incl_vetoed_sold_fps = _valuation_store.get_manually_included_vetoed_fingerprints(stack_key, bucket="sold", db_path=db_path)
+    incl_vetoed_act_fps = _valuation_store.get_manually_included_vetoed_fingerprints(stack_key, bucket="active", db_path=db_path)
+
+    raw_acc_list = [dict(c) for c in (base_payload.get("accepted_comps") or ()) if isinstance(c, Mapping)]
+    raw_act_list = [dict(a) for a in (base_payload.get("active_listings") or ()) if isinstance(a, Mapping)]
+    raw_vet_list = [dict(v) for v in (base_payload.get("vetoed_comps") or ()) if isinstance(v, Mapping)]
+
+    acc_fps = {_valuation_store.make_listing_fingerprint(c) for c in raw_acc_list}
+    act_fps = {_valuation_store.make_listing_fingerprint(a) for a in raw_act_list}
+    for vd in raw_vet_list:
+        fp_v = _clean_str(vd.get("listing_fingerprint")) or _valuation_store.make_listing_fingerprint(vd)
+        vd["listing_fingerprint"] = fp_v
+        b_v = str(vd.get("bucket") or "sold").lower()
+        if b_v == "sold" and fp_v in incl_vetoed_sold_fps and fp_v not in excl_sold_fps:
+            vd["user_included_override"] = True
+            if fp_v not in acc_fps:
+                promoted = dict(vd)
+                promoted["accepted"] = True
+                promoted["user_overridden_veto"] = True
+                raw_acc_list.append(promoted)
+                acc_fps.add(fp_v)
+        elif b_v == "active" and fp_v in incl_vetoed_act_fps and fp_v not in excl_active_fps:
+            vd["user_included_override"] = True
+            if fp_v not in act_fps:
+                promoted = dict(vd)
+                promoted["accepted"] = True
+                promoted["user_overridden_veto"] = True
+                raw_act_list.append(promoted)
+                act_fps.add(fp_v)
+        else:
+            vd["user_included_override"] = False
 
     ann_sold, inc_sold, excl_sold_cnt = _annotate_listings_with_exclusions(
-        base_payload.get("accepted_comps") or (),
+        raw_acc_list,
         excl_sold_fps,
     )
     ann_act, inc_act, excl_act_cnt = _annotate_listings_with_exclusions(
-        base_payload.get("active_listings") or (),
+        raw_act_list,
         excl_active_fps,
         default_source="ebay_browse",
     )
@@ -3430,6 +4023,9 @@ def _recalculate_payload_with_exclusions(
         "lateral_comps",
         "rationale",
         "disambiguation_confidence",
+        "search_provenance",
+        "cross_check_links",
+        "priced_at_utc",
     ):
         if carry_key in base_payload and base_payload.get(carry_key) is not None:
             extra_fields[carry_key] = base_payload[carry_key]
@@ -3439,7 +4035,7 @@ def _recalculate_payload_with_exclusions(
     rebuilt = build_full_valuation_payload(
         norm_card,
         accepted_comps=ann_sold,
-        vetoed_comps=base_payload.get("vetoed_comps") or (),
+        vetoed_comps=raw_vet_list,
         fallback_market_value=fallback_val,
         comp_source_label=source_label,
         comp_confidence=confidence,
@@ -3674,9 +4270,21 @@ def price_card_batch(
         sk = build_stack_cache_key(nc)
         groups.setdefault(sk, []).append((idx, nc))
 
+    # Prioritize stacks with Needs_Revalue=True first
+    def _stack_needs_revalue(members: list[tuple[int, dict[str, Any]]]) -> bool:
+        return any(
+            str(m[1].get("Needs_Revalue") or m[1].get("needs_revalue") or "").strip().lower() in ("true", "1", "yes")
+            for m in members
+        )
+
+    ordered_groups = sorted(
+        groups.items(),
+        key=lambda kv: (0 if _stack_needs_revalue(kv[1]) else 1),
+    )
+
     bulk_map: dict[str, dict[str, Any]] = {}
     if use_cardsight_bulk and not offline_only:
-        reps = [members[0][1] for members in groups.values()]
+        reps = [members[0][1] for _, members in ordered_groups]
         bulk_map = fetch_cardsight_bulk_pricing(reps, transport=transport, db_path=db_path)
 
     ordered_results: list[Optional[dict[str, Any]]] = [None] * len(cards)
@@ -3684,15 +4292,9 @@ def price_card_batch(
     cache_hits = 0
     network_lookups = 0
 
-    total_stacks = len(groups)
-    for stack_idx, (sk, members) in enumerate(groups.items(), start=1):
+    total_stacks = len(ordered_groups)
+    for stack_idx, (sk, members) in enumerate(ordered_groups, start=1):
         rep_idx, rep_card = members[0]
-        if progress_cb is not None:
-            try:
-                progress_cb(stack_idx, total_stacks, f"{rep_card['Set']} #{rep_card['Card_Number']} {rep_card['Player']}".strip())
-            except Exception:
-                pass
-
         rep_result = price_single_card(
             rep_card,
             force_refresh=force_refresh,
@@ -3710,6 +4312,26 @@ def price_card_batch(
             comc_fast_path=comc_fast_path,
             allow_on_demand_comc_enrich=False,
         )
+        if progress_cb is not None:
+            try:
+                prov_d = rep_result.get("search_provenance") if isinstance(rep_result.get("search_provenance"), Mapping) else {}
+                sites_q = prov_d.get("sites_queried") if isinstance(prov_d.get("sites_queried"), list) else []
+                sites_str = ",".join(
+                    f"{s.get('site')}:{s.get('status')}" for s in sites_q if isinstance(s, Mapping)
+                ) or ("cache" if rep_result.get("cache_hit") else "local")
+                q_str = str(prov_d.get("card_query_primary") or f"{rep_card['Set']} #{rep_card['Card_Number']} {rep_card['Player']}").strip()
+                sold_cnt = len([c for c in (rep_result.get("accepted_comps") or []) if not (isinstance(c, Mapping) and c.get("user_excluded"))])
+                act_cnt = len([a for a in (rep_result.get("active_listings") or []) if not (isinstance(a, Mapping) and a.get("user_excluded"))])
+                mkt_val_f = _to_float(rep_result.get("Market_Value") or rep_result.get("Raw_Price"), 0.0)
+                sub_lbl = rep_card["Subset"] or "Base"
+                verbose_msg = (
+                    f"[{stack_idx}/{total_stacks}] {rep_card['Set']} #{rep_card['Card_Number']} "
+                    f"{rep_card['Player']} [{sub_lbl}] | sites={sites_str} | query={q_str} | "
+                    f"sold={sold_cnt} active={act_cnt} -> ${mkt_val_f:.2f}"
+                )
+                progress_cb(stack_idx, total_stacks, verbose_msg)
+            except Exception:
+                pass
         if rep_result.get("cache_hit"):
             cache_hits += len(members)
         else:

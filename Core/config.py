@@ -1150,6 +1150,19 @@ INVENTORY_COLUMNS = [
     "Source_Batch",
 ]
 
+ATTRIBUTE_AND_REVALUE_COLUMNS = [
+    "Is_Auto",
+    "Auto_Type",
+    "Is_Relic",
+    "Relic_Type",
+    "Is_Rookie",
+    "Manual_Attr_Override",
+    "Manual_Attr_Override_Fields",
+    "Manual_Attr_Override_Note",
+    "Needs_Revalue",
+    "Needs_Revalue_Reason",
+]
+
 # Runtime flags
 RUNTIME_CONFIG = {
     "scanner_dpi": 600,

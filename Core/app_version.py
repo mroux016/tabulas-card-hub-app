@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.30.0-beta.8"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.9"
 DEFAULT_FALLBACK_DATE = "2026-12-17"
 DEFAULT_FALLBACK_TITLE = (
-    "SQLite WAL Lock Elimination, In-Flight Duplicate-Job Guard & Instant Click-Lock, Deterministic dGPU Pinning & COMC Sync Toast Clarity"
+    "Force Revalue All & Direct Comp Editing, Tier-1 curl_cffi 403 & Tier-2 Veto Fixes, Full Valuation Provenance, Card-Number-First Checklist Attributes & Instant Log Sync"
 )
 
 _PRE_STAGE_RANKS = {

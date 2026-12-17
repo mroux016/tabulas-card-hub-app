@@ -1706,6 +1706,10 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     assert st_sf == 200 and b_sf.get("ok") is True
     hit("POST", "/api/market/active-supply/refresh", {"skus": ["1000001"], "limit": 1})
     hit("POST", "/api/devtools/refresh-pack-odds", {"fetch_online": False})
+    hit("POST", "/api/values-comps/direct-edit", {"sku": "1000001", "market_value": 5.0, "rec_sale_price": 7.0})
+    hit("POST", "/api/checklist/resolve-attributes", {"set": "2026 Topps Baseball", "card_number": "1", "subset": "Base"})
+    hit("POST", "/api/inventory/audit-attributes", {"dry_run": True, "apply_fixes": False})
+    hit("POST", "/api/devtools/sync-logs-now", {})
     sample_pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").decode("ascii")
     st_po, b_po = hit(
         "POST",

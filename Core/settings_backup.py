@@ -25,8 +25,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 import Core.app_version as _app_ver
@@ -1075,3 +1076,238 @@ def import_snapshot(
     res["applied"] = True
     res["diff"] = diff
     return res
+
+
+# ==============================================================================
+# Instant Daily Log Snapshot & rclone Sync to Google Drive (v0.30.0-beta.9)
+# ==============================================================================
+_LOG_SYNC_LOCK = threading.Lock()
+_LAST_LOG_SYNC_STATE: dict[str, Any] = {}
+_LOG_SYNC_ALLOWED_EXTS: frozenset[str] = frozenset({".log", ".json", ".txt", ".md"})
+
+
+def locate_rclone_binary() -> Optional[Path]:
+    """Finds `rclone.exe` on PATH or standard WinGet install locations."""
+    found = shutil.which("rclone")
+    if found and Path(found).is_file():
+        return Path(found)
+    local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+    if local_app:
+        winget_link = Path(local_app) / "Microsoft" / "WinGet" / "Links" / "rclone.exe"
+        if winget_link.is_file():
+            return winget_link
+        pkgs_dir = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+        if pkgs_dir.is_dir():
+            for p in pkgs_dir.glob("Rclone.Rclone*"):
+                for exe in p.rglob("rclone.exe"):
+                    if exe.is_file():
+                        return exe
+    return None
+
+
+def locate_rclone_config() -> Optional[Path]:
+    """Finds `rclone.conf` via `RCLONE_CONFIG` or `%APPDATA%\\rclone\\rclone.conf`."""
+    env_conf = str(os.environ.get("RCLONE_CONFIG") or "").strip()
+    if env_conf and Path(env_conf).is_file():
+        return Path(env_conf)
+    appdata = str(os.environ.get("APPDATA") or "").strip()
+    if appdata:
+        cand = Path(appdata) / "rclone" / "rclone.conf"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def sync_daily_logs_to_gdrive(
+    *,
+    date_str: Optional[str] = None,
+    sandbox_mode: Optional[bool] = None,
+    logs_root: Optional[Path | str] = None,
+    stage_root: Optional[Path | str] = None,
+    rclone_bin: Optional[Path | str] = None,
+    rclone_conf: Optional[Path | str] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """
+    Snapshots new/changed daily logs into `%TEMP%/tabulas_log_sync_stage/<date_str>`
+    via pure-Python file copy (preventing MD5/active-write errors on live worker logs),
+    then runs `rclone copy <stage_dir> gdrive:Tabulas Card Hub/Log Digests/[Sandbox/]<date_str>`.
+    """
+    import subprocess
+    import tempfile
+    import time
+    from datetime import datetime as _dt, timezone as _tz
+
+    if not _LOG_SYNC_LOCK.acquire(blocking=False):
+        return {
+            "ok": False,
+            "success": False,
+            "already_running": True,
+            "status_code": 409,
+            "error": "Log sync is already running.",
+            "message": "Log sync is already running.",
+        }
+
+    t0 = time.perf_counter()
+    try:
+        eff_date = str(date_str or _dt.now().strftime("%Y-%m-%d")).strip()
+        is_sb = _is_sandbox_mode_active() if sandbox_mode is None else bool(sandbox_mode)
+
+        if logs_root is not None:
+            src_day_dir = Path(logs_root) / eff_date
+            if not src_day_dir.is_dir() and Path(logs_root).name == eff_date:
+                src_day_dir = Path(logs_root)
+        else:
+            from Core.master_logger import get_daily_log_dir
+
+            src_day_dir = get_daily_log_dir(dt=_dt.strptime(eff_date, "%Y-%m-%d")) if re.match(r"^\d{4}-\d{2}-\d{2}$", eff_date) else get_daily_log_dir()
+
+        base_stage = Path(stage_root) if stage_root is not None else (Path(tempfile.gettempdir()) / "tabulas_log_sync_stage")
+        stage_dir = (base_stage / "sandbox" / eff_date) if is_sb else (base_stage / eff_date)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        manifest_p = stage_dir / ".sync_manifest.json"
+        prev_manifest: dict[str, list[int]] = {}
+        if manifest_p.is_file():
+            try:
+                loaded_m = json.loads(manifest_p.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_m, dict):
+                    prev_manifest = loaded_m
+            except Exception:
+                prev_manifest = {}
+
+        synced_files = 0
+        total_files = 0
+        new_manifest: dict[str, list[int]] = dict(prev_manifest)
+
+        if src_day_dir.is_dir():
+            for entry in sorted(src_day_dir.iterdir()):
+                if not entry.is_file() or entry.suffix.lower() not in _LOG_SYNC_ALLOWED_EXTS:
+                    continue
+                total_files += 1
+                try:
+                    st = entry.stat()
+                    sig = [int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))]
+                except Exception:
+                    continue
+                dst_file = stage_dir / entry.name
+                if prev_manifest.get(entry.name) == sig and dst_file.is_file():
+                    continue
+                tmp_dst = stage_dir / f".{entry.name}.tmp_{os.getpid()}"
+                try:
+                    with open(entry, "rb") as fh_in, open(tmp_dst, "wb") as fh_out:
+                        shutil.copyfileobj(fh_in, fh_out, length=65536)
+                    os.replace(tmp_dst, dst_file)
+                    new_manifest[entry.name] = sig
+                    synced_files += 1
+                except Exception:
+                    try:
+                        if tmp_dst.exists():
+                            tmp_dst.unlink()
+                    except Exception:
+                        pass
+
+        _cfg.atomic_write_text(manifest_p, json.dumps(new_manifest, indent=2), encoding="utf-8")
+
+        remote_dest = (
+            f"gdrive:Tabulas Card Hub/Log Digests/Sandbox/{eff_date}"
+            if is_sb
+            else f"gdrive:Tabulas Card Hub/Log Digests/{eff_date}"
+        )
+
+        # Offline pytest guard: never invoke live rclone subprocess during isolated tests unless runner is mocked
+        if runner is None and str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            last_utc = _dt.now(_tz.utc).isoformat(timespec="seconds")
+            return {
+                "ok": True,
+                "success": True,
+                "skipped_live_rclone": True,
+                "synced_files": synced_files,
+                "total_files": total_files,
+                "stage_dir": str(stage_dir),
+                "remote_dest": remote_dest,
+                "sandbox_mode": is_sb,
+                "elapsed_ms": elapsed_ms,
+                "last_synced_at_utc": last_utc,
+                "message": f"Staged {synced_files}/{total_files} log file(s) (live rclone skipped in isolated test).",
+            }
+
+        exe_p = Path(rclone_bin) if rclone_bin is not None else locate_rclone_binary()
+        if exe_p is None or (runner is None and not exe_p.is_file()):
+            return {
+                "ok": False,
+                "success": False,
+                "error": "rclone_not_found",
+                "message": "rclone.exe not found on PATH or WinGet Links. Install rclone (`winget install Rclone.Rclone`) and configure the `gdrive:` remote.",
+                "synced_files": synced_files,
+                "total_files": total_files,
+                "remote_dest": remote_dest,
+            }
+
+        conf_p = Path(rclone_conf) if rclone_conf is not None else locate_rclone_config()
+        if conf_p is not None and (runner is not None or conf_p.is_file()):
+            pass
+        elif runner is None:
+            return {
+                "ok": False,
+                "success": False,
+                "error": "rclone_config_missing",
+                "message": "rclone.conf not found in %APPDATA%\\rclone\\rclone.conf. Run `rclone config` to set up the `gdrive:` remote.",
+                "synced_files": synced_files,
+                "total_files": total_files,
+                "remote_dest": remote_dest,
+            }
+
+        cmd = [
+            str(exe_p),
+            "copy",
+            str(stage_dir),
+            remote_dest,
+            "--fast-list",
+            "--transfers",
+            "4",
+            "--checkers",
+            "8",
+            "--exclude",
+            ".sync_manifest.json",
+            "--exclude",
+            ".*.tmp_*",
+        ]
+        if conf_p is not None:
+            cmd.extend(["--config", str(conf_p)])
+
+        exec_fn = runner if runner is not None else subprocess.run
+        proc = exec_fn(cmd, capture_output=True, text=True, timeout=120)
+        rc = int(getattr(proc, "returncode", 0) or 0)
+        if rc != 0:
+            err_txt = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"rclone exited with code {rc}").strip()
+            return {
+                "ok": False,
+                "success": False,
+                "error": "rclone_failed",
+                "message": f"rclone sync failed (exit {rc}): {err_txt[:300]}",
+                "synced_files": synced_files,
+                "total_files": total_files,
+                "remote_dest": remote_dest,
+                "sandbox_mode": is_sb,
+            }
+
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        last_utc = _dt.now(_tz.utc).isoformat(timespec="seconds")
+        res = {
+            "ok": True,
+            "success": True,
+            "synced_files": synced_files,
+            "total_files": total_files,
+            "stage_dir": str(stage_dir),
+            "remote_dest": remote_dest,
+            "sandbox_mode": is_sb,
+            "elapsed_ms": elapsed_ms,
+            "last_synced_at_utc": last_utc,
+            "message": f"Synced {synced_files} changed ({total_files} total) log file(s) to {remote_dest} in {elapsed_ms}ms.",
+        }
+        _LAST_LOG_SYNC_STATE.update(res)
+        return res
+    finally:
+        _LOG_SYNC_LOCK.release()

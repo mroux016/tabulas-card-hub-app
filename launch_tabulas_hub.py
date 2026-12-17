@@ -2366,7 +2366,7 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
     v2_audit_full = None
     if top_sku:
         try:
-            from Core.valuation_engine import _annotate_listings_with_exclusions, build_stack_cache_key, get_card_valuation_audit
+            from Core.valuation_engine import _annotate_listings_with_exclusions, build_cross_check_links, build_stack_cache_key, get_card_valuation_audit
             from Core.valuation_store import (
                 build_v2_valuation_source_rows,
                 get_excluded_listing_fingerprints,
@@ -2385,7 +2385,7 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
 
     if v2_audit_full is not None:
         try:
-            from Core.valuation_engine import _annotate_listings_with_exclusions, build_stack_cache_key
+            from Core.valuation_engine import _annotate_listings_with_exclusions, build_cross_check_links, build_stack_cache_key
             from Core.valuation_store import build_v2_valuation_source_rows, get_excluded_listing_fingerprints
 
             eff_sk = str(v2_audit_full.get("stack_key") or "").strip() or (
@@ -2416,6 +2416,20 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
             detail["ival_usd"] = v2_audit_full.get("ival_usd") if v2_audit_full.get("ival_usd") is not None else v2_math_sub.get("ival_usd")
             detail["comc_floor"] = v2_audit_full.get("comc_floor")
             detail["comc_ask_ladder"] = v2_audit_full.get("comc_ask_ladder") or []
+            detail["vetoed_comps"] = list(v2_audit_full.get("vetoed_comps") or [])
+            detail["search_provenance"] = v2_audit_full.get("search_provenance") or {}
+            from Core.valuation_engine import build_cross_check_links as _build_xcheck_links
+            detail["cross_check_links"] = (
+                v2_audit_full.get("cross_check_links")
+                or (detail["search_provenance"].get("cross_check_links") if isinstance(detail["search_provenance"], dict) else None)
+                or (_build_xcheck_links(rep_rec) if isinstance(rep_rec, dict) else [])
+            )
+            detail["priced_at_utc"] = str(
+                v2_audit_full.get("priced_at_utc")
+                or v2_audit_full.get("cached_at")
+                or v2_audit_full.get("audit_updated_at")
+                or ""
+            ).strip()
             if ann_sold:
                 merged_comps: list[dict] = []
                 seen_fps: set[str] = set()
@@ -6713,6 +6727,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 r["gyr_ratio"] = v2_s.get("gyr_ratio")
                 r["rec_sale_price"] = rec_m.get("Rec_Sale_Price") or v2_s.get("tier_b_usd")
                 r["recommended_action"] = rec_m.get("Recommended_Action") or ""
+                r["needs_revalue"] = str(rec_m.get("Needs_Revalue") or "").strip().lower() in ("true", "1", "yes")
+                r["needs_revalue_reason"] = str(rec_m.get("Needs_Revalue_Reason") or "").strip()
+                r["priced_at_utc"] = str(v2_s.get("updated_at") or rec_m.get("Last_Priced_At") or "").strip()
 
             sets_opt = sorted({str(r.get("set_name") or "").strip() for r in all_rows if r.get("set_name")})
             subsets_opt = sorted({str(r.get("subset") or "").strip() for r in all_rows if r.get("subset")})
@@ -8186,7 +8203,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 or "HIGH"
             )
 
-            from Core.valuation_engine import _annotate_listings_with_exclusions, build_stack_cache_key
+            from Core.valuation_engine import _annotate_listings_with_exclusions, build_cross_check_links, build_stack_cache_key
             from Core.valuation_store import (
                 build_v2_valuation_source_rows,
                 build_values_card_key,
@@ -8224,6 +8241,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "user_excluded_sold_count": excl_sold_cnt,
                     "v2_source_rows": v2_source_rows,
                     "valuation_history": val_history,
+                    "search_provenance": audit_d.get("search_provenance") or {},
+                    "cross_check_links": (
+                        audit_d.get("cross_check_links")
+                        or (audit_d.get("search_provenance") or {}).get("cross_check_links")
+                        or build_cross_check_links(eff_card)
+                    ),
+                    "priced_at_utc": str(
+                        audit_d.get("priced_at_utc")
+                        or audit_d.get("cached_at")
+                        or audit_d.get("audit_updated_at")
+                        or ""
+                    ).strip(),
                     "is_rip_card": bool(audit_d.get("is_rip_card") or audit_d.get("Is_Rip_Card") or is_rip_c),
                     "rip_status": rip_status,
                     "market_value": round(mkt_val, 2),
@@ -9129,10 +9158,19 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/inventory" and isinstance(payload, list):
             import pandas as pd
-            from Core.database import load_inventory_df, normalize_set_name, save_inventory_df, sync_inventory_copy_numbers_and_files
+            import cli as _cli_mod
+            from Core.database import (
+                load_inventory_df,
+                normalize_set_name,
+                save_inventory_df,
+                sync_card_attributes_with_checklist,
+                sync_inventory_copy_numbers_and_files,
+            )
+            from Core.valuation_engine import build_stack_cache_key, invalidate_stack_cache_key
             from Core.vision_grader import recalculate_dataframe_multi_grader_roi
 
             inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+            meta_revalue_updates: dict[str, dict] = {}
             with interprocess_file_lock(inv_lock, timeout=30.0):
                 prev_df = load_inventory_df()
                 prev_by_sku = {str(r["SKU"]).strip(): r.to_dict() for _, r in prev_df.iterrows() if str(r.get("SKU", "")).strip()} if not prev_df.empty else {}
@@ -9143,6 +9181,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         in_df["Set"] = in_df["Set"].map(normalize_set_name)
                     recalc_indices = []
                     manual_price_overrides: dict[int, tuple[str | None, str | None]] = {}
+                    val_affecting_fields = (
+                        "Set", "Subset", "Card Number", "Player", "Print Run",
+                        "Is_Auto", "Auto_Type", "Is_Relic", "Relic_Type", "Is_Rookie", "Attributes",
+                    )
+                    diff_tracked_fields = val_affecting_fields + (
+                        "Team", "Raw_Price", "Rec_Sale_Price", "Manual_Attr_Override", "Manual_Attr_Override_Note",
+                    )
 
                     for idx_r, row_r in in_df.iterrows():
                         sku_s = str(row_r.get("SKU") or "").strip()
@@ -9156,6 +9201,28 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             if in_raw or in_rec:
                                 manual_price_overrides[idx_r] = (in_raw if in_raw else None, in_rec if in_rec else None)
                         else:
+                            # Auto-sync checklist attributes when Set, Card Number, or Subset changed (unless Manual_Attr_Override confirmed)
+                            row_dict_cur = row_r.to_dict()
+                            id_triple_changed = (
+                                normalize_set_name(row_dict_cur.get("Set")) != normalize_set_name(prev_r.get("Set"))
+                                or str(row_dict_cur.get("Subset") or "").strip() != str(prev_r.get("Subset") or "").strip()
+                                or str(row_dict_cur.get("Card Number") or "").strip().lstrip("#") != str(prev_r.get("Card Number") or "").strip().lstrip("#")
+                            )
+                            manual_ovr_confirmed = str(row_dict_cur.get("Manual_Attr_Override") or "").strip().lower() in ("true", "1", "yes")
+                            if id_triple_changed and not manual_ovr_confirmed:
+                                sync_res = sync_card_attributes_with_checklist(row_dict_cur, prev_row=prev_r, confirm_deviation=False)
+                                if sync_res.get("synced_from_checklist"):
+                                    synced_r = sync_res["row"]
+                                    for sk_col in (
+                                        "Subset", "Print Run", "Is_Auto", "Auto_Type", "Is_Relic",
+                                        "Relic_Type", "Is_Rookie", "Attributes", "Player", "Team",
+                                        "Manual_Attr_Override", "Manual_Attr_Override_Fields", "Manual_Attr_Override_Note",
+                                    ):
+                                        if sk_col not in in_df.columns:
+                                            in_df[sk_col] = ""
+                                        in_df.at[idx_r, sk_col] = str(synced_r.get(sk_col) or "")
+                                    row_r = in_df.loc[idx_r]
+
                             label_fields_changed = (
                                 normalize_set_name(row_r.get("Set")) != normalize_set_name(prev_r.get("Set"))
                                 or str(row_r.get("Subset") or "").strip() != str(prev_r.get("Subset") or "").strip()
@@ -9219,10 +9286,67 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         if keep_rec is not None:
                             in_df.at[idx_r, "Rec_Sale_Price"] = keep_rec
 
+                    # Field-diff save logging, Auto-Revalue flagging, stack cache invalidation, and training label capture
+                    for idx_r, row_r in in_df.iterrows():
+                        sku_s = str(row_r.get("SKU") or "").strip()
+                        prev_r = prev_by_sku.get(sku_s)
+                        if not sku_s or prev_r is None:
+                            continue
+                        row_dict_after = row_r.to_dict()
+                        diffs_list: list[str] = []
+                        val_changed_cols: list[str] = []
+                        for df_col in diff_tracked_fields:
+                            old_v = str(prev_r.get(df_col) or "").strip()
+                            new_v = str(row_dict_after.get(df_col) or "").strip()
+                            if df_col == "Card Number":
+                                old_v = old_v.lstrip("#")
+                                new_v = new_v.lstrip("#")
+                            if old_v != new_v:
+                                diffs_list.append(f"{df_col}: {old_v!r} -> {new_v!r}")
+                                if df_col in val_affecting_fields:
+                                    val_changed_cols.append(df_col)
+                        if diffs_list:
+                            _log_ui_action_to_file("Inventory", f"Saved SKU {sku_s}", ", ".join(diffs_list))
+                        if val_changed_cols:
+                            reason_s = f"Edited: {', '.join(val_changed_cols)}"
+                            if "Needs_Revalue" not in in_df.columns:
+                                in_df["Needs_Revalue"] = "False"
+                            if "Needs_Revalue_Reason" not in in_df.columns:
+                                in_df["Needs_Revalue_Reason"] = ""
+                            in_df.at[idx_r, "Needs_Revalue"] = "True"
+                            in_df.at[idx_r, "Needs_Revalue_Reason"] = reason_s
+                            meta_revalue_updates[sku_s] = {
+                                "Needs_Revalue": True,
+                                "Needs_Revalue_Reason": reason_s,
+                            }
+                            try:
+                                invalidate_stack_cache_key(build_stack_cache_key(prev_r), db_path=_DEFAULT_VALUATION_DB_PATH)
+                                invalidate_stack_cache_key(build_stack_cache_key(row_dict_after), db_path=_DEFAULT_VALUATION_DB_PATH)
+                            except Exception:
+                                pass
+                            try:
+                                from Core.vision_grader import record_attribute_training_label
+
+                                is_a = str(row_dict_after.get("Is_Auto") or "").strip().lower() in ("true", "1", "yes")
+                                is_rel = str(row_dict_after.get("Is_Relic") or "").strip().lower() in ("true", "1", "yes")
+                                has_pr = bool(str(row_dict_after.get("Print Run") or "").strip())
+                                if is_a or is_rel or has_pr:
+                                    record_attribute_training_label(row_dict_after, source="inventory_edit")
+                            except Exception:
+                                pass
+
                 from Core.database import sanitize_inventory_csv_columns
 
                 synced_df, renamed_cnt = sync_inventory_copy_numbers_and_files(in_df, previous_inv_df=prev_df)
                 saved_df = save_inventory_df(sanitize_inventory_csv_columns(synced_df))
+                if meta_revalue_updates:
+                    try:
+                        _cli_mod.upsert_inventory_valuation_meta(
+                            meta_revalue_updates,
+                            _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                        )
+                    except Exception:
+                        pass
                 with _MEM_CACHE_LOCK:
                     _INV_MEM_CACHE["mtime"] = -1.0
             self._send_json({"success": True, "count": len(saved_df), "renamedFiles": renamed_cnt, "rows": saved_df.to_dict(orient="records")})
@@ -9232,6 +9356,51 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             from Core.database import delete_inventory_skus, load_inventory_df
             res_del = delete_inventory_skus([str(s).strip() for s in (payload.get("skus") or []) if str(s).strip()], delete_card_images=bool(payload.get("deleteCardImages", False)))
             self._send_json({"success": True, **res_del, "rows": load_inventory_df().to_dict(orient="records")})
+            return
+
+        if route == "/api/checklist/resolve-attributes" and isinstance(payload, dict):
+            from Core.database import detect_checklist_attribute_deviations, resolve_checklist_attributes
+
+            set_s = str(payload.get("set") or payload.get("Set") or "").strip()
+            cnum_s = str(payload.get("card_number") or payload.get("Card_Number") or payload.get("Card Number") or "").strip()
+            sub_s = str(payload.get("subset") or payload.get("Subset") or payload.get("Subset_Parallel") or "").strip()
+            chk_attrs = resolve_checklist_attributes(set_s, cnum_s, sub_s)
+            cur_card = payload.get("current_card") if isinstance(payload.get("current_card"), dict) else None
+            devs = detect_checklist_attribute_deviations(cur_card, chk_attrs) if cur_card else []
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "checklist_attrs": chk_attrs,
+                    "deviations": devs,
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/inventory/audit-attributes" and isinstance(payload, dict):
+            from Core.database import audit_inventory_attributes_against_checklist
+
+            apply_fixes = bool(payload.get("apply_fixes", False))
+            if payload.get("dry_run") is True and "apply_fixes" not in payload:
+                apply_fixes = False
+            raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else None
+            skus_arg = [str(s).strip() for s in (raw_skus or []) if str(s or "").strip()] or None
+            aud_res = audit_inventory_attributes_against_checklist(
+                skus=skus_arg,
+                apply_fixes=apply_fixes,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+            )
+            if apply_fixes and aud_res.get("fixed_count"):
+                _log_ui_action_to_file(
+                    "Inventory",
+                    "Checklist Attribute Audit Sync",
+                    f"Synced {aud_res['fixed_count']} SKU(s): {', '.join((aud_res.get('fixed_skus') or [])[:20])}",
+                )
+                with _MEM_CACHE_LOCK:
+                    _INV_MEM_CACHE["mtime"] = -1.0
+                _bump_revision("inventory")
+            self._send_json(aud_res, no_cache=True)
             return
 
         if route == "/api/dev/prototypes/rebuild":
@@ -10985,6 +11154,305 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
             detail = _build_hydrated_values_comps_detail(card_key_v or sku_v, records)
             self._send_json({"success": True, "override": ov_res, "detail": detail})
+            return
+
+        if route == "/api/values-comps/direct-edit" and isinstance(payload, dict):
+            from datetime import timezone as _tz
+            import cli as _cli_mod
+            from Core.database import load_inventory_df, sanitize_inventory_csv_columns, save_inventory_df
+            from Core.pricing_policy import (
+                calculate_bundle_and_net_profit,
+                calculate_grading_ev_and_roi,
+                calculate_shipping_tier,
+                load_pricing_policy,
+            )
+            from Core.valuation_engine import (
+                _write_stack_cache,
+                build_full_valuation_payload,
+                get_card_valuation_audit,
+                normalize_card_input,
+                record_card_valuation_audit,
+            )
+            from Core.valuation_store import (
+                build_v2_valuation_source_rows,
+                build_values_card_key,
+                clear_manual_value,
+                get_valuation_history,
+                make_listing_fingerprint,
+                record_v2_valuation_history_snapshot,
+                set_manual_value,
+            )
+
+            sku_v = str(payload.get("sku") or payload.get("SKU") or "").strip()
+            card_key_v = str(payload.get("card_key") or "").strip()
+            apply_all = bool(payload.get("apply_to_all_copies", False))
+            if not sku_v:
+                self._send_json({"ok": False, "success": False, "error": "sku is required"}, status=400, no_cache=True)
+                return
+
+            inv_df = load_inventory_df()
+            if inv_df is None or inv_df.empty:
+                self._send_json({"ok": False, "success": False, "error": "Inventory is empty"}, status=404, no_cache=True)
+                return
+
+            records = inv_df.to_dict(orient="records")
+            target_row = next((r for r in records if str(r.get("SKU") or "").strip().upper() == sku_v.upper()), None)
+            if target_row is None:
+                self._send_json({"ok": False, "success": False, "error": f"SKU {sku_v} not found in Inventory"}, status=404, no_cache=True)
+                return
+
+            target_skus = [sku_v]
+            if apply_all:
+                ck_match = build_values_card_key(target_row)
+                target_skus = [
+                    str(r.get("SKU") or "").strip()
+                    for r in records
+                    if str(r.get("Status") or "").strip().lower() != "sold"
+                    and build_values_card_key(r) == ck_match
+                    and str(r.get("SKU") or "").strip()
+                ] or [sku_v]
+
+            pol = load_pricing_policy()
+            from datetime import datetime as _dt_utc
+            now_utc_iso = _dt_utc.now(_tz.utc).isoformat(timespec="seconds")
+            norm_card = normalize_card_input(target_row)
+            existing_audit = get_card_valuation_audit(sku_v, card_fallback=target_row, db_path=_DEFAULT_VALUATION_DB_PATH) or {}
+            acc_comps = [dict(c) for c in (existing_audit.get("accepted_comps") or []) if isinstance(c, dict)]
+            act_list = [dict(a) for a in (existing_audit.get("active_listings") or []) if isinstance(a, dict)]
+            vet_list = [dict(v) for v in (existing_audit.get("vetoed_comps") or []) if isinstance(v, dict)]
+
+            # Optional manual comp addition
+            manual_comp = payload.get("manual_comp") if isinstance(payload.get("manual_comp"), dict) else None
+            added_comp_note = ""
+            if manual_comp and (manual_comp.get("price_usd") is not None or manual_comp.get("price") is not None):
+                try:
+                    c_price = round(float(manual_comp.get("price_usd") if manual_comp.get("price_usd") is not None else manual_comp.get("price")), 2)
+                except Exception:
+                    c_price = 0.0
+                try:
+                    c_ship = max(0.0, round(float(manual_comp.get("shipping_usd") or manual_comp.get("shipping_price") or 0.0), 2))
+                except Exception:
+                    c_ship = 0.0
+                if c_price > 0:
+                    c_bucket = str(manual_comp.get("bucket") or "sold").strip().lower()
+                    c_site = str(manual_comp.get("source_site") or manual_comp.get("source") or "manual_comp").strip()
+                    c_title = str(manual_comp.get("title") or f"{norm_card['Set']} #{norm_card['Card_Number']} {norm_card['Player']}").strip()
+                    c_url = str(manual_comp.get("url") or "").strip()
+                    c_date = str(manual_comp.get("sale_date") or manual_comp.get("date") or now_utc_iso[:10]).strip()
+                    new_comp = {
+                        "title": c_title,
+                        "item_price": c_price,
+                        "shipping_price": c_ship,
+                        "total_price": round(c_price + c_ship, 2),
+                        "sale_date": c_date,
+                        "fetched_at": now_utc_iso,
+                        "url": c_url,
+                        "source": c_site,
+                        "venue": c_site,
+                        "qty": 1,
+                        "recency_weight": 2.0,
+                        "manual_verified_comp": True,
+                    }
+                    new_comp["listing_fingerprint"] = make_listing_fingerprint(new_comp)
+                    if c_bucket == "active":
+                        act_list.append(new_comp)
+                    else:
+                        acc_comps.append(new_comp)
+                    added_comp_note = f"Added manual {c_bucket} comp ${c_price:.2f} ({c_site})"
+
+            # Parse direct numeric overrides
+            def _opt_float(val):
+                if val is None or str(val).strip() == "":
+                    return None
+                try:
+                    return round(float(str(val).replace("$", "").replace(",", "").strip()), 2)
+                except Exception:
+                    return None
+
+            in_mkt = _opt_float(payload.get("market_value") if "market_value" in payload else payload.get("Raw_Price"))
+            in_rec = _opt_float(payload.get("rec_sale_price") if "rec_sale_price" in payload else payload.get("Rec_Sale_Price"))
+            in_ovr = _opt_float(payload.get("manual_price_override") if "manual_price_override" in payload else payload.get("Manual_Price_Override"))
+            clear_ovr = bool(payload.get("clear_manual_override", False))
+            apply_tier = str(payload.get("apply_tier") or "").strip()
+            note_s = str(payload.get("note") or added_comp_note or "Direct Values & Comps edit").strip()
+
+            rebuilt = build_full_valuation_payload(
+                norm_card,
+                accepted_comps=acc_comps,
+                vetoed_comps=vet_list,
+                fallback_market_value=in_mkt if in_mkt is not None else _opt_float(target_row.get("Raw_Price")),
+                comp_source_label=(
+                    "Manual Override"
+                    if in_ovr is not None
+                    else (
+                        f"✓ Verified Sold ({len(acc_comps)})"
+                        if acc_comps
+                        else (str(existing_audit.get("Valuation_Source") or target_row.get("Valuation_Source") or "Manual"))
+                    )
+                ),
+                comp_confidence="manual_override" if (in_ovr is not None or in_mkt is not None) else str(existing_audit.get("Comp_Confidence") or "manual_edit"),
+                active_bin_floor=min((float(a.get("total_price") or a.get("item_price") or 0) for a in act_list if float(a.get("total_price") or a.get("item_price") or 0) > 0), default=existing_audit.get("active_bin_floor")),
+                active_bin_count=len(act_list) if act_list else int(existing_audit.get("active_bin_count") or 0),
+                psa10_pop=existing_audit.get("psa10_pop"),
+                total_pop=existing_audit.get("total_pop"),
+                gem_rate=existing_audit.get("gem_rate"),
+                policy=pol,
+                extra_fields={
+                    "active_listings": act_list,
+                    "search_provenance": existing_audit.get("search_provenance") or {},
+                    "cross_check_links": existing_audit.get("cross_check_links") or [],
+                    "priced_at_utc": now_utc_iso,
+                },
+            )
+
+            eff_mkt = in_ovr if in_ovr is not None else (in_mkt if in_mkt is not None else _opt_float(rebuilt.get("Market_Value")) or 0.0)
+            if apply_tier and rebuilt.get("v2_valuation"):
+                rt = (rebuilt["v2_valuation"].get("recommended_list_prices") or {})
+                tier_map = {
+                    "tier_a": rt.get("quick_liquidation_usd"),
+                    "quick_liquidation_usd": rt.get("quick_liquidation_usd"),
+                    "tier_b": rt.get("market_clearing_bin_obo_usd"),
+                    "market_clearing_bin_obo_usd": rt.get("market_clearing_bin_obo_usd"),
+                    "tier_c": rt.get("patient_breakout_ask_usd"),
+                    "patient_breakout_ask_usd": rt.get("patient_breakout_ask_usd"),
+                }
+                if tier_map.get(apply_tier) is not None:
+                    in_rec = round(float(tier_map[apply_tier]), 2)
+            eff_rec = in_rec if in_rec is not None else (_opt_float(rebuilt.get("Rec_Sale_Price")) or eff_mkt)
+
+            grading_ev = calculate_grading_ev_and_roi(
+                max(eff_mkt, 0.20),
+                projected_psa9=_opt_float(rebuilt.get("Projected_PSA9")),
+                projected_psa10=_opt_float(rebuilt.get("Projected_PSA10")),
+                projected_bgs95=_opt_float(rebuilt.get("BGS_9_5_Price")),
+                card=norm_card,
+                psa10_pop=rebuilt.get("psa10_pop"),
+                total_pop=rebuilt.get("total_pop"),
+                gem_rate=rebuilt.get("gem_rate"),
+                policy=pol,
+            )
+            ship_inf = calculate_shipping_tier(max(eff_rec, 0.20), card=norm_card, policy=pol)
+            prof_inf = calculate_bundle_and_net_profit(max(eff_rec, 0.20), card=norm_card, policy=pol)
+
+            rebuilt["Raw_Price"] = round(eff_mkt, 2)
+            rebuilt["Market_Value"] = round(eff_mkt, 2)
+            rebuilt["Est_Value"] = round(eff_mkt, 2)
+            rebuilt["Rec_Sale_Price"] = round(eff_rec, 2)
+            rebuilt["Suggested_List_Price"] = round(eff_rec, 2)
+            rebuilt["PSA_9_Price"] = grading_ev["PSA_9_Price"]
+            rebuilt["BGS_9_5_Price"] = grading_ev["BGS_9_5_Price"]
+            rebuilt["PSA_10_Price"] = grading_ev["PSA_10_Price"]
+            rebuilt["Est_Graded_PSA"] = grading_ev["Est_Graded_PSA"]
+            rebuilt["Est_Graded_BGS"] = grading_ev["Est_Graded_BGS"]
+            rebuilt["EV_PSA"] = grading_ev["EV_PSA"]
+            rebuilt["EV_BGS"] = grading_ev["EV_BGS"]
+            rebuilt["Best_Grader"] = grading_ev["Best_Grader"]
+            rebuilt["Max_Net_Gain"] = grading_ev["Max_Net_Gain"]
+            rebuilt["Recommended_Action"] = grading_ev["Recommended_Action"]
+            rebuilt["Grading_Net_EV"] = grading_ev["Grading_Net_EV"]
+            rebuilt["Grading_Net_Gain"] = grading_ev["Grading_Net_Gain"]
+            rebuilt["Grading_ROI_Pct"] = grading_ev["Grading_ROI_Pct"]
+            rebuilt["Shipping_Tier"] = ship_inf["shipping_tier"]
+            rebuilt["Net_Pocket_Profit"] = prof_inf["net_pocket_profit"]
+            rebuilt["priced_at_utc"] = now_utc_iso
+            rebuilt["cached_at"] = now_utc_iso
+            if in_ovr is not None:
+                rebuilt["Valuation_Source"] = "Manual"
+                rebuilt["Comp_Source"] = "Manual"
+            elif in_mkt is not None and not acc_comps:
+                rebuilt["Valuation_Source"] = "Manual"
+                rebuilt["Comp_Source"] = "Manual"
+
+            if clear_ovr:
+                for p_sku in target_skus:
+                    clear_manual_value(p_sku)
+            elif in_ovr is not None:
+                set_manual_value(
+                    sku_v,
+                    in_ovr,
+                    grade_context="raw",
+                    note=note_s,
+                    card_record=target_row,
+                    propagate_skus=target_skus if len(target_skus) > 1 else None,
+                )
+
+            field_diffs: list[str] = []
+            inv_lock = Path(INVENTORY_FILE).with_suffix(".csv.lock")
+            meta_updates: dict[str, dict] = {}
+            target_set = {s.upper() for s in target_skus}
+            updated_card_out: dict = {}
+            with interprocess_file_lock(inv_lock, timeout=30.0):
+                fresh_df = load_inventory_df()
+                fresh_df = sanitize_inventory_csv_columns(fresh_df)
+                for idx_r, r_i in fresh_df.iterrows():
+                    s_cur = str(r_i.get("SKU") or "").strip()
+                    if s_cur.upper() not in target_set:
+                        continue
+                    prev_raw_s = str(r_i.get("Raw_Price") or "").strip()
+                    prev_rec_s = str(r_i.get("Rec_Sale_Price") or "").strip()
+                    csv_u, ext_u = _cli_mod.normalize_priced_card_fields(r_i.to_dict(), rebuilt)
+                    csv_u["Raw_Price"] = f"{eff_mkt:.2f}"
+                    csv_u["Rec_Sale_Price"] = f"{eff_rec:.2f}"
+                    if apply_tier:
+                        ext_u["applied_tier"] = apply_tier
+                        ext_u["applied_tier_price"] = round(eff_rec, 2)
+                        ext_u["manual_tier_override"] = True
+                    ext_u["Needs_Revalue"] = False
+                    ext_u["Needs_Revalue_Reason"] = ""
+                    ext_u["Last_Priced_At"] = now_utc_iso
+                    for ck, cv in csv_u.items():
+                        if isinstance(cv, (dict, list)):
+                            continue
+                        if ck not in fresh_df.columns:
+                            fresh_df[ck] = ""
+                        fresh_df.at[idx_r, ck] = str(cv)
+                    if "Needs_Revalue" in fresh_df.columns:
+                        fresh_df.at[idx_r, "Needs_Revalue"] = "False"
+                    if "Needs_Revalue_Reason" in fresh_df.columns:
+                        fresh_df.at[idx_r, "Needs_Revalue_Reason"] = ""
+                    meta_updates[s_cur] = ext_u
+                    if s_cur.upper() == sku_v.upper():
+                        if prev_raw_s != csv_u["Raw_Price"]:
+                            field_diffs.append(f"Raw_Price: {prev_raw_s!r} -> {csv_u['Raw_Price']!r}")
+                        if prev_rec_s != csv_u["Rec_Sale_Price"]:
+                            field_diffs.append(f"Rec_Sale_Price: {prev_rec_s!r} -> {csv_u['Rec_Sale_Price']!r}")
+                        updated_card_out = {**r_i.to_dict(), **csv_u, **ext_u}
+                save_inventory_df(fresh_df)
+
+            _cli_mod.upsert_inventory_valuation_meta(meta_updates, _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR))
+            _write_stack_cache(norm_card, rebuilt, db_path=_DEFAULT_VALUATION_DB_PATH)
+            for t_sku in target_skus:
+                sku_aud = {**rebuilt, "SKU": t_sku}
+                record_card_valuation_audit(t_sku, sku_aud, db_path=_DEFAULT_VALUATION_DB_PATH)
+                record_v2_valuation_history_snapshot(t_sku, target_row, sku_aud, note=note_s, force=True)
+
+            if added_comp_note:
+                field_diffs.append(added_comp_note)
+            if field_diffs:
+                _log_ui_action_to_file("Values & Comps", f"Direct Edit SKU {sku_v}", "; ".join(field_diffs))
+
+            with _MEM_CACHE_LOCK:
+                _INV_MEM_CACHE["mtime"] = -1.0
+            _bump_revision("inventory")
+
+            inv_after = load_inventory_df()
+            records_after = inv_after.to_dict(orient="records") if inv_after is not None and not inv_after.empty else []
+            detail_out = _build_hydrated_values_comps_detail(card_key_v or sku_v, records_after)
+            rebuilt["v2_source_rows"] = build_v2_valuation_source_rows(target_row, rebuilt)
+            rebuilt["valuation_history"] = get_valuation_history(sku_v, card_key=build_values_card_key(target_row))
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "sku": sku_v,
+                    "updated_skus": target_skus,
+                    "field_diffs": field_diffs,
+                    "detail": detail_out,
+                    "audit": rebuilt,
+                    "updated_card": updated_card_out,
+                },
+                no_cache=True,
+            )
             return
 
         if route == "/api/inventory/grading-info" and isinstance(payload, dict):
@@ -13640,6 +14108,24 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(exc)}, status=400)
                 return
 
+        if route == "/api/devtools/sync-logs-now":
+            from Core.settings_backup import sync_daily_logs_to_gdrive
+
+            p_dict = payload if isinstance(payload, dict) else {}
+            sync_res = sync_daily_logs_to_gdrive(
+                date_str=str(p_dict.get("date_str") or p_dict.get("date") or "").strip() or None,
+            )
+            if sync_res.get("already_running"):
+                self._send_json(sync_res, status=409, no_cache=True)
+                return
+            if not sync_res.get("ok"):
+                _log_ui_action_to_file("DevTools", "Sync Logs Now Failed", str(sync_res.get("message") or sync_res.get("error") or ""))
+                self._send_json(sync_res, status=500, no_cache=True)
+                return
+            _log_ui_action_to_file("DevTools", "Sync Logs Now", str(sync_res.get("message") or ""))
+            self._send_json(sync_res, no_cache=True)
+            return
+
         if route == "/api/devtools/refresh-pack-odds":
             from Core.pack_odds_engine import refresh_all_pack_odds
             p_dict = payload if isinstance(payload, dict) else {}
@@ -14613,8 +15099,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 ad_hoc_cards = [dict(payload["card"])]
 
             force_ref = bool(payload.get("force_refresh", False))
+            val_mode = str(payload.get("mode") or "").strip()
+            include_all_inv = bool(payload.get("include_all_inventory", False))
+            bypass_ttl = bool(payload.get("bypass_ttl_cache", False))
+            needs_reval_only = bool(payload.get("needs_revalue_only", False))
+            if val_mode.lower() == "revalue_all" or bypass_ttl:
+                force_ref = True
             offline_only = bool(payload.get("offline_only", False))
             unvalued_only = bool(payload.get("unvalued_only", False)) or str(payload.get("scope") or "").strip().lower() == "unvalued_only"
+            if val_mode.lower() == "revalue_all":
+                unvalued_only = False
+                include_all_inv = True
+                bypass_ttl = True
             set_filter = str(payload.get("set_filter") or payload.get("set_name") or "").strip()
             rip_status_ovr = str(payload.get("rip_status") or payload.get("Rip_Status") or "").strip() or None
             apply_to_stack = bool(payload.get("apply_to_stack", True))
@@ -14657,6 +15153,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     manual_deep_ai=manual_deep_ai,
                     enable_auction_houses=enable_auction_houses,
                     enable_thesaurus=enable_thesaurus,
+                    mode=val_mode,
+                    include_all_inventory=include_all_inv,
+                    bypass_ttl_cache=bypass_ttl,
+                    needs_revalue_only=needs_reval_only,
                 )
                 if not wf_res.get("ok", True):
                     self._send_json(wf_res, status=404, no_cache=True)
@@ -14699,6 +15199,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "manual_deep_ai": manual_deep_ai,
                 "enable_auction_houses": enable_auction_houses,
                 "enable_thesaurus": enable_thesaurus,
+                "mode": val_mode,
+                "include_all_inventory": include_all_inv,
+                "bypass_ttl_cache": bypass_ttl,
+                "needs_revalue_only": needs_reval_only,
             }
             res_job = _cli_mod.start_or_queue_background_job(
                 job_type="price_cards",
@@ -14761,7 +15265,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "item_price": payload.get("item_price") if payload.get("item_price") is not None else payload.get("price_usd"),
                 }
             excluded_flag = bool(payload.get("excluded", True))
-            reason_s = str(payload.get("reason") or ("user_excluded" if excluded_flag else "user_included")).strip()
+            from_vetoed_flag = bool(payload.get("from_vetoed", False))
+            reason_s = str(payload.get("reason") or ("user_included_vetoed" if (not excluded_flag and from_vetoed_flag) else ("user_excluded" if excluded_flag else "user_included"))).strip()
 
             card_row, source_kind, resolved_batch = _resolve_card_by_sku_across_hub(sku_s, batch_name=b_name)
             eff_batch = resolved_batch or b_name
@@ -14781,6 +15286,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 bucket=bucket_s,
                 excluded=excluded_flag,
                 reason=reason_s,
+                from_vetoed=from_vetoed_flag,
                 db_path=_DEFAULT_VALUATION_DB_PATH,
             )
             recalc = recalculate_card_valuation_from_audit(

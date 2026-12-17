@@ -4211,15 +4211,31 @@ def _process_batch_v2_locked(
                                 attr_str = str(r_s["Attributes"])
                             break
             det_pr_scan = format_print_run(id_res.get("detected_serial_denom") or id_res.get("Print_Run") or "")
+            sig_low = str(ocr_reasons or "").lower()
+            compat_res = vg.enforce_checklist_attribute_compatibility(
+                {
+                    "Set": set_name,
+                    "Subset_Parallel": chosen_sub,
+                    "Card_Number": cnum_str,
+                    "Print_Run": checklist_pr_val,
+                    "Attributes": attr_str,
+                },
+                checklist_rows=sib_rows if "sib_rows" in locals() and sib_rows else None,
+                detected_serial=det_pr_scan,
+                ocr_auto_signal=("auto" in sig_low and "no auto" not in sig_low),
+                ocr_relic_signal=("relic" in sig_low or "patch" in sig_low),
+            )
             if canonical_subset_key(chosen_sub, set_name) == "BASE":
                 pr_val = ""
-            elif det_pr_scan:
-                pr_val = checklist_pr_val or det_pr_scan
-            elif clean_locked_subset and checklist_pr_val:
-                pr_val = checklist_pr_val
             else:
-                # NEVER populate Print_Run on an unnumbered scan!
-                pr_val = ""
+                pr_val = str(compat_res.get("Print_Run") or checklist_pr_val or "")
+            attr_str = str(compat_res.get("Attributes") or attr_str)
+            compat_is_auto = "True" if compat_res.get("Is_Auto") else "False"
+            compat_auto_type = str(compat_res.get("Auto_Type") or "")
+            compat_is_relic = "True" if compat_res.get("Is_Relic") else "False"
+            compat_relic_type = str(compat_res.get("Relic_Type") or "")
+            compat_is_rookie = "True" if compat_res.get("Is_Rookie") else "False"
+            ocr_signal_conflicts = list(compat_res.get("ocr_signal_conflict") or [])
 
             if _slice_mode and cur_slice_meta is not None and str(cur_slice_meta.get("preassigned_sku") or "").strip():
                 sku_str = str(cur_slice_meta["preassigned_sku"]).strip()
@@ -4546,6 +4562,12 @@ def _process_batch_v2_locked(
                 "Team": team_name,
                 "Print_Run": format_print_run(pr_val),
                 "Attributes": attr_str,
+                "Is_Auto": compat_is_auto,
+                "Auto_Type": compat_auto_type,
+                "Is_Relic": compat_is_relic,
+                "Relic_Type": compat_relic_type,
+                "Is_Rookie": compat_is_rookie,
+                "OCR_Signal_Conflict": " | ".join(ocr_signal_conflicts) if ocr_signal_conflicts else "",
                 "Copy_Number": str(copy_num),
                 **grade_info,
                 "Raw_Price": "",

@@ -1972,6 +1972,22 @@ def get_excluded_listing_fingerprints(
     return {str(r["listing_fingerprint"]) for r in rows if r.get("listing_fingerprint")}
 
 
+def get_manually_included_vetoed_fingerprints(
+    stack_key: str,
+    *,
+    bucket: Optional[str] = None,
+    db_path: Optional[Path | str] = None,
+) -> set[str]:
+    rows = list_listing_exclusions(stack_key, bucket=bucket, only_excluded=False, db_path=db_path)
+    return {
+        str(r["listing_fingerprint"])
+        for r in rows
+        if r.get("listing_fingerprint")
+        and int(r.get("excluded") or 0) == 0
+        and _clean_str(r.get("reason")) == "user_included_vetoed"
+    }
+
+
 def set_listing_exclusion(
     stack_key: str,
     listing: Mapping[str, Any],
@@ -1979,6 +1995,7 @@ def set_listing_exclusion(
     bucket: str = "active",
     excluded: bool = True,
     reason: str = "user_excluded",
+    from_vetoed: bool = False,
     db_path: Optional[Path | str] = None,
 ) -> dict[str, Any]:
     sk = _clean_str(stack_key)
@@ -1995,7 +2012,10 @@ def set_listing_exclusion(
         raw_p = listing.get("item_price") if listing.get("item_price") is not None else listing.get("price")
     price_usd = _to_float_or_none(raw_p)
     excl_int = 1 if bool(excluded) else 0
-    reason_s = _clean_str(reason) or ("user_excluded" if excl_int else "user_included")
+    if not excl_int and from_vetoed:
+        reason_s = "user_included_vetoed"
+    else:
+        reason_s = _clean_str(reason) or ("user_excluded" if excl_int else "user_included")
     now_s = _now_iso()
 
     def _write_excl() -> dict[str, Any]:
@@ -2057,7 +2077,12 @@ def build_v2_valuation_source_rows(
     included_sold = [c for c in accepted_all if not bool(c.get("user_excluded"))]
     active_all = [a for a in (audit.get("active_listings") or []) if isinstance(a, Mapping)]
     included_active = [a for a in active_all if not bool(a.get("user_excluded"))]
-    fetched_at = _clean_str(audit.get("cached_at") or audit.get("audit_updated_at") or audit.get("Last_Priced_At"))
+    fetched_at = _clean_str(
+        audit.get("priced_at_utc")
+        or audit.get("cached_at")
+        or audit.get("audit_updated_at")
+        or audit.get("Last_Priced_At")
+    ) or _now_iso()
 
     rows: list[dict[str, Any]] = []
 
@@ -2265,6 +2290,10 @@ def build_v2_valuation_source_rows(
             "enabled": True,
         })
 
+    for r_row in rows:
+        if not _clean_str(r_row.get("fetched_at")):
+            r_row["fetched_at"] = fetched_at
+        r_row.setdefault("priced_at_utc", r_row["fetched_at"])
     return rows
 
 

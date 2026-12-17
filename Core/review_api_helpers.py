@@ -1092,6 +1092,29 @@ def _fast_deferred_batch_update_inner(
             if "Print Run" in fieldnames:
                 row["Print Run"] = pr_final
             row["Attributes"] = attr_final
+            # Sync Is_Auto, Auto_Type, Is_Relic, Relic_Type, Is_Rookie from Card-Number-First checklist resolver
+            try:
+                from Core.database import resolve_checklist_attributes
+
+                if set_changed_in_save or subset_changed_in_save or cnum_changed_in_save:
+                    chk_attr = resolve_checklist_attributes(set_name, cnum_final, final_sub)
+                    if chk_attr.get("found"):
+                        for a_col in ("Is_Auto", "Auto_Type", "Is_Relic", "Relic_Type", "Is_Rookie"):
+                            if a_col not in fieldnames:
+                                fieldnames.append(a_col)
+                        row["Is_Auto"] = "True" if chk_attr["Is_Auto"] else "False"
+                        row["Auto_Type"] = str(chk_attr.get("Auto_Type") or "")
+                        row["Is_Relic"] = "True" if chk_attr["Is_Relic"] else "False"
+                        row["Relic_Type"] = str(chk_attr.get("Relic_Type") or "")
+                        row["Is_Rookie"] = "True" if chk_attr["Is_Rookie"] else "False"
+                        if not explicit_pr_in_payload:
+                            row["Print_Run"] = str(chk_attr.get("Print_Run") or "")
+                            if "Print Run" in fieldnames:
+                                row["Print Run"] = row["Print_Run"]
+                        if chk_attr.get("Attributes"):
+                            row["Attributes"] = str(chk_attr["Attributes"])
+            except Exception:
+                pass
             try:
                 _upd_tax = classify_subset_taxonomy(
                     final_sub,
@@ -10253,6 +10276,35 @@ def fast_deep_dive_save(
                     pass
             updated_card_out = hydrate_card_dict(row_d, batch_name, m_entry)
         elif inv_p is not None:
+            try:
+                if any(
+                    k in meta_src
+                    for k in (
+                        "Set", "Subset_Parallel", "Subset", "Card_Number", "Card Number",
+                        "Player", "Print_Run", "Print Run", "Is_Auto", "Auto_Type",
+                        "Is_Relic", "Relic_Type", "Is_Rookie", "Attributes",
+                    )
+                ):
+                    for nr_c in ("Needs_Revalue", "Needs_Revalue_Reason"):
+                        if nr_c not in fieldnames:
+                            fieldnames.append(nr_c)
+                    row_d["Needs_Revalue"] = "True"
+                    row_d["Needs_Revalue_Reason"] = "Deep-Dive metadata edit"
+                    from Core.valuation_engine import build_stack_cache_key, invalidate_stack_cache_key
+
+                    invalidate_stack_cache_key(build_stack_cache_key(row_d))
+                    try:
+                        from Core.vision_grader import record_attribute_training_label
+
+                        is_a = str(row_d.get("Is_Auto") or "").strip().lower() in ("true", "1", "yes")
+                        is_rel = str(row_d.get("Is_Relic") or "").strip().lower() in ("true", "1", "yes")
+                        has_pr = bool(str(row_d.get("Print Run") or row_d.get("Print_Run") or "").strip())
+                        if is_a or is_rel or has_pr:
+                            record_attribute_training_label(row_d, source="deep_dive")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             _write_inventory_csv_fast(inv_p, fieldnames, rows, idx_map)
             _rmw_stack.close()
             updated_card_out = dict(row_d)
@@ -10756,6 +10808,20 @@ def _guided_apply_identity(
     row["Card_Number"] = f"#{str(cand.get('card_number') or '').lstrip('#')}"
     if str(cand.get("player") or "").strip():
         row["Player"] = str(cand.get("player")).strip()
+    try:
+        from Core.database import resolve_checklist_attributes
+
+        chk_attr = resolve_checklist_attributes(row["Set"], row["Card_Number"], row["Subset_Parallel"])
+        if chk_attr.get("found"):
+            row["Print_Run"] = str(chk_attr.get("Print_Run") or "")
+            row["Attributes"] = str(chk_attr.get("Attributes") or "")
+            row["Is_Auto"] = "True" if chk_attr["Is_Auto"] else "False"
+            row["Auto_Type"] = str(chk_attr.get("Auto_Type") or "")
+            row["Is_Relic"] = "True" if chk_attr["Is_Relic"] else "False"
+            row["Relic_Type"] = str(chk_attr.get("Relic_Type") or "")
+            row["Is_Rookie"] = "True" if chk_attr["Is_Rookie"] else "False"
+    except Exception:
+        pass
     row["Manual_Override"] = "True"
     row["Unknown_Card"] = "False"
     m_entry["manual_override"] = True
@@ -11456,6 +11522,32 @@ def bulk_update_batch_cards(
                 if "Print Run" in fieldnames:
                     row["Print Run"] = ""
                 m_e["explicit_print_run_cleared"] = True
+
+            if (has_set or has_sub) and not has_pr:
+                try:
+                    from Core.database import resolve_checklist_attributes
+
+                    chk_b = resolve_checklist_attributes(
+                        cur_set,
+                        str(row.get("Card_Number") or row.get("Card Number") or "").strip().lstrip("#"),
+                        cur_sub,
+                    )
+                    if chk_b.get("found"):
+                        row["Print_Run"] = str(chk_b.get("Print_Run") or "")
+                        if "Print Run" in fieldnames:
+                            row["Print Run"] = row["Print_Run"]
+                        if not has_attr:
+                            row["Attributes"] = str(chk_b.get("Attributes") or "")
+                        for a_col in ("Is_Auto", "Auto_Type", "Is_Relic", "Relic_Type", "Is_Rookie"):
+                            if a_col not in fieldnames:
+                                fieldnames.append(a_col)
+                        row["Is_Auto"] = "True" if chk_b["Is_Auto"] else "False"
+                        row["Auto_Type"] = str(chk_b.get("Auto_Type") or "")
+                        row["Is_Relic"] = "True" if chk_b["Is_Relic"] else "False"
+                        row["Relic_Type"] = str(chk_b.get("Relic_Type") or "")
+                        row["Is_Rookie"] = "True" if chk_b["Is_Rookie"] else "False"
+                except Exception:
+                    pass
 
             if has_review:
                 if rev_is_confirmed:

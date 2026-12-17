@@ -3728,6 +3728,7 @@ def search_ebay_browse_active(
     limit: int = 50,
     timeout: float = 10.0,
     token: Optional[str] = None,
+    sort: Optional[str] = "price",
 ) -> dict[str, Any]:
     """
     Queries eBay Browse API (`item_summary/search`) filtered to Fixed-Price BIN listings
@@ -3775,9 +3776,11 @@ def search_ebay_browse_active(
         "q": q_clean,
         "category_ids": cat_str,
         "filter": "buyingOptions:{FIXED_PRICE}",
-        "sort": "price",
         "limit": lim_str,
     }
+    sort_str = str(sort or "").strip()
+    if sort_str:
+        params["sort"] = sort_str
 
     _, browse_url, _, _ = _resolve_ebay_endpoints(_vault.get_secret("EBAY_CLIENT_ID"))
 

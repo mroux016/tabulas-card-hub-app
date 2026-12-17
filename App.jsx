@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.8";
+const APP_VERSION = "0.30.0-beta.9";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -17773,8 +17773,26 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
   const [compApplyAllCopies, setCompApplyAllCopies] = useState(false);
   const [savingComp, setSavingComp] = useState(false);
 
+  const [directEditOpen, setDirectEditOpen] = useState(false);
+  const [directMarketVal, setDirectMarketVal] = useState('');
+  const [directRecVal, setDirectRecVal] = useState('');
+  const [directOvrVal, setDirectOvrVal] = useState('');
+  const [directApplyAll, setDirectApplyAll] = useState(false);
+  const [directCompSite, setDirectCompSite] = useState('eBay');
+  const [directCompBucket, setDirectCompBucket] = useState('sold');
+  const [directCompTitle, setDirectCompTitle] = useState('');
+  const [directCompUrl, setDirectCompUrl] = useState('');
+  const [directCompPrice, setDirectCompPrice] = useState('');
+  const [savingDirectEdit, setSavingDirectEdit] = useState(false);
+  const [showVetoed, setShowVetoed] = useState(false);
+  const [needsRevalueOnly, setNeedsRevalueOnly] = useState(false);
+
   const unvaluedCardsCount = useMemo(
     () => rows.filter((r) => !(Number(r.highest_value) > 0) || Number(r.unvalued_copy_count || 0) > 0).length,
+    [rows]
+  );
+  const needsRevalueCount = useMemo(
+    () => rows.filter((r) => Boolean(r.needs_revalue)).length,
     [rows]
   );
 
@@ -17924,12 +17942,12 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       .finally(() => setFlaggingMismatch(false));
   };
 
-  const handleToggleDetailListingExclusion = (listing, bucket = 'active') => {
+  const handleToggleDetailListingExclusion = (listing, bucket = 'active', fromVetoed = false) => {
     const skuUse = activeCopy?.sku;
     if (!skuUse || !listing || togglingListingFp) return;
     const fp = String(listing.listing_fingerprint || listing.url || listing.title || '');
     setTogglingListingFp(fp);
-    const nextExcluded = !Boolean(listing.user_excluded);
+    const nextExcluded = fromVetoed ? false : !Boolean(listing.user_excluded);
     fetch(`${NODE_API_BASE}/valuation/listing-exclusion`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -17939,6 +17957,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
         bucket,
         listing,
         excluded: nextExcluded,
+        from_vetoed: Boolean(fromVetoed),
       }),
     })
       .then((r) => r.json())
@@ -18159,12 +18178,84 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
 
   const handleRefreshExistingValues = () => {
     const scopeLabel = setFilter ? ` (${setFilter})` : '';
-    startBulkValuationJob(`Refresh Existing Values${scopeLabel}`, {
-      force_refresh: true,
+    startBulkValuationJob(`Refresh Stale / Needs Revalue${scopeLabel}`, {
+      mode: 'stale_or_needs_revalue',
+      needs_revalue_only: true,
       fetch_live_web_comps: true,
       refresh_grading_tiers: true,
       ...(setFilter ? { set_filter: setFilter } : {}),
     }, 'refresh');
+  };
+
+  const handleRevalueAllCards = () => {
+    const scopeLabel = setFilter ? ` (${setFilter})` : '';
+    startBulkValuationJob(`Revalue All Cards (Force)${scopeLabel}`, {
+      mode: 'revalue_all',
+      force_refresh: true,
+      unvalued_only: false,
+      include_all_inventory: true,
+      bypass_ttl_cache: true,
+      fetch_live_web_comps: true,
+      refresh_grading_tiers: true,
+      ...(setFilter ? { set_filter: setFilter } : {}),
+    }, 'revalue_all');
+  };
+
+  const openDirectEditPanel = (cp) => {
+    if (!cp) return;
+    setDirectMarketVal(cp.raw_value != null ? String(cp.raw_value) : '');
+    setDirectRecVal(cp.rec_sale_price != null ? String(cp.rec_sale_price) : (cp.active_value != null ? String(cp.active_value) : ''));
+    setDirectOvrVal(cp.manual_override?.amount != null ? String(cp.manual_override.amount) : '');
+    setDirectApplyAll(false);
+    setDirectCompTitle('');
+    setDirectCompUrl('');
+    setDirectCompPrice('');
+    setDirectEditOpen((v) => !v);
+  };
+
+  const submitDirectEdit = (tierOverride = '') => {
+    const skuUse = activeCopy?.sku;
+    if (!skuUse || savingDirectEdit) return;
+    setSavingDirectEdit(true);
+    const body = {
+      sku: skuUse,
+      card_key: detail?.card_key || selectedCardKey,
+      apply_to_all_copies: directApplyAll,
+    };
+    if (String(directMarketVal || '').trim() !== '') body.market_value = Number(directMarketVal);
+    if (String(directRecVal || '').trim() !== '') body.rec_sale_price = Number(directRecVal);
+    if (String(directOvrVal || '').trim() !== '') body.manual_price_override = Number(directOvrVal);
+    if (tierOverride) body.apply_tier = tierOverride;
+    if (String(directCompPrice || '').trim() !== '' && Number(directCompPrice) > 0) {
+      body.manual_comp = {
+        source_site: directCompSite || 'Manual',
+        bucket: directCompBucket || 'sold',
+        title: directCompTitle || `${detail?.card_summary?.set_name || ''} #${detail?.card_summary?.card_number || ''} ${detail?.card_summary?.player || ''}`.trim(),
+        url: directCompUrl || '',
+        price_usd: Number(directCompPrice),
+      };
+    }
+    fetch(`${NODE_API_BASE}/values-comps/direct-edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          if (res.detail) setDetail(res.detail);
+          setDirectCompPrice('');
+          setDirectCompTitle('');
+          setDirectCompUrl('');
+          fetchList();
+          if (typeof onInventoryUpdated === 'function') onInventoryUpdated();
+          pushNotification('Values & Comps Saved', `Updated SKU ${skuUse} & recalculated Grading EV.`, 'Valuation', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Direct Edit Failed', res?.error || 'Could not save value edit.', 'Valuation', 'warning');
+        }
+      })
+      .catch((e) => pushNotification('Direct Edit Error', e?.message || 'Network error', 'Valuation', 'error'))
+      .finally(() => setSavingDirectEdit(false));
   };
 
   const handlePurgeMismatchedComps = () => {
@@ -18629,6 +18720,14 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   </button>
                   <button
                     type="button"
+                    onClick={() => openDirectEditPanel(activeCopy)}
+                    className="px-3 py-1.5 rounded-xl bg-teal-950/80 hover:bg-teal-900 border border-teal-600 text-teal-200 text-xs font-bold"
+                    title="Edit Market Value, Rec Sale Price, Tier A/B/C, or add a verified manual comp right here"
+                  >
+                    {directEditOpen ? '▲ Close Direct Edit' : '✏️ Edit Values & Comps'}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => openManualModalForCopy(activeCopy)}
                     className="px-3 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700 text-emerald-200 text-xs font-bold"
                   >
@@ -18743,6 +18842,56 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                 </div>
               )}
 
+              {directEditOpen && activeCopy && (
+                <div className="rounded-xl bg-teal-950/25 border border-teal-600/60 p-3.5 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-bold text-teal-200">✏️ Direct Values &amp; Comps Editor (SKU {activeCopy.sku})</div>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                      <input type="checkbox" checked={directApplyAll} onChange={(e) => setDirectApplyAll(e.target.checked)} className="rounded border-slate-600 bg-slate-950" />
+                      <span>Apply to all active copies</span>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <div>
+                      <label className="block text-[10px] text-slate-400 font-bold mb-0.5">Market Value ($)</label>
+                      <input type="number" step="0.01" value={directMarketVal} onChange={(e) => setDirectMarketVal(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-400 font-bold mb-0.5">Rec Sale Price ($)</label>
+                      <input type="number" step="0.01" value={directRecVal} onChange={(e) => setDirectRecVal(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-400 font-bold mb-0.5">Manual Override ($)</label>
+                      <input type="number" step="0.01" value={directOvrVal} onChange={(e) => setDirectOvrVal(e.target.value)} placeholder="Optional" className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono" />
+                    </div>
+                    <div className="flex items-end gap-1">
+                      <button type="button" disabled={savingDirectEdit} onClick={() => submitDirectEdit('tier_a')} className="flex-1 px-2 py-1.5 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-700 text-amber-200 font-bold text-[10.5px]" title="Apply Tier A Quick Liquidation">Tier A</button>
+                      <button type="button" disabled={savingDirectEdit} onClick={() => submitDirectEdit('tier_b')} className="flex-1 px-2 py-1.5 rounded-lg bg-sky-950/80 hover:bg-sky-900 border border-sky-700 text-sky-200 font-bold text-[10.5px]" title="Apply Tier B Market-Clearing BIN/OBO">Tier B</button>
+                      <button type="button" disabled={savingDirectEdit} onClick={() => submitDirectEdit('tier_c')} className="flex-1 px-2 py-1.5 rounded-lg bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700 text-indigo-200 font-bold text-[10.5px]" title="Apply Tier C Patient Breakout Ask">Tier C</button>
+                    </div>
+                  </div>
+                  <div className="border-t border-teal-800/40 pt-2.5 space-y-1.5">
+                    <div className="text-[11px] font-bold text-teal-300">+ Add Verified Manual Comp (Optional)</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
+                      <input value={directCompSite} onChange={(e) => setDirectCompSite(e.target.value)} placeholder="Site (eBay, 130pt)" className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px]" />
+                      <select value={directCompBucket} onChange={(e) => setDirectCompBucket(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px]">
+                        <option value="sold">Sold Comp</option>
+                        <option value="active">Active Listing</option>
+                      </select>
+                      <input value={directCompTitle} onChange={(e) => setDirectCompTitle(e.target.value)} placeholder="Listing Title" className="sm:col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px]" />
+                      <input value={directCompUrl} onChange={(e) => setDirectCompUrl(e.target.value)} placeholder="https://..." className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-[11px]" />
+                      <input type="number" step="0.01" value={directCompPrice} onChange={(e) => setDirectCompPrice(e.target.value)} placeholder="Price $" className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-[11px]" />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button type="button" onClick={() => setDirectEditOpen(false)} className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 text-xs font-semibold">Cancel</button>
+                    <button type="button" disabled={savingDirectEdit} onClick={() => submitDirectEdit('')} className="px-3.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold disabled:opacity-50">
+                      {savingDirectEdit ? '⏳ Saving...' : '💾 Save Values & Recalculate EV'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1">
                 <div className="lg:col-span-7">
                   {renderThreeImages(activeCopy, false)}
@@ -18774,6 +18923,15 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                   </div>
                   <div className="space-y-1 text-[11px] pt-1 border-t border-slate-800">
                     <div className="flex justify-between"><span className="text-slate-400">Source:</span><span className="font-semibold text-slate-200">{activeCopy.value_source || 'Uncomped'}</span></div>
+                    {(() => {
+                      const ts = formatLocalTimestampWithUtc(detail?.priced_at_utc || activeCopy.last_updated || activeCopy.Last_Priced_At);
+                      return (
+                        <div className="flex justify-between" title={ts.utc ? `UTC: ${ts.utc}` : ''}>
+                          <span className="text-slate-400">Priced At:</span>
+                          <span className="font-mono text-slate-300">{ts.local}</span>
+                        </div>
+                      );
+                    })()}
                     <div className="flex justify-between"><span className="text-slate-400">Status / Hold:</span><span>{activeCopy.status || 'In Stock'} • {activeCopy.hold_tag || '—'}</span></div>
                     {!activeCopy.is_graded && (
                       <div className="flex justify-between"><span className="text-slate-400">Centering:</span><span className="font-mono">L/R {activeCopy.centering_lr || '—'} • T/B {activeCopy.centering_tb || '—'}</span></div>
@@ -18817,9 +18975,11 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/80">
-                      {(activeCopy.history || []).slice().reverse().map((h, i) => (
+                      {(activeCopy.history || []).slice().reverse().map((h, i) => {
+                        const hTs = formatLocalTimestampWithUtc(h.timestamp);
+                        return (
                         <tr key={`${h.timestamp || i}-${i}`} className="hover:bg-slate-900/60">
-                          <td className="p-2 font-mono text-slate-300">{String(h.timestamp || '').slice(0, 10) || '—'}</td>
+                          <td className="p-2 font-mono text-slate-300 whitespace-nowrap" title={hTs.utc ? `UTC: ${hTs.utc}` : ''}>{hTs.short}</td>
                           <td className="p-2 font-mono font-bold text-sky-300">{fmtMoney(h.active_value)}</td>
                           <td className="p-2 font-mono text-emerald-300">{fmtMoney(h.raw_value)}</td>
                           <td className="p-2 font-mono text-amber-300">{fmtMoney(h.psa_value)}</td>
@@ -18827,7 +18987,8 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                           <td className="p-2 uppercase text-[10px] font-bold text-slate-300">{h.value_kind || '—'}</td>
                           <td className="p-2 text-slate-400 truncate max-w-[160px]" title={h.note || h.source || ''}>{h.source || '—'}</td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -19031,6 +19192,131 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                           : detail?.direct_url
                             ? 'Current valuation comes from the verified Price Guide card page (no individual completed-auction rows recorded yet).'
                             : 'No individual sold comps recorded yet. Click "Refresh Value" above to pull live verified comps.'}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* SITES & SEARCH TERMS USED + CROSS-CHECK LINKS + VETOED LISTINGS */}
+            {(() => {
+              const provObj = detail?.search_provenance || {};
+              const sitesQ = Array.isArray(provObj.sites_queried) ? provObj.sites_queried : [];
+              const xLinks = Array.isArray(detail?.cross_check_links) && detail.cross_check_links.length > 0
+                ? detail.cross_check_links
+                : (Array.isArray(provObj.cross_check_links) ? provObj.cross_check_links : []);
+              const vetoedList = Array.isArray(detail?.vetoed_comps) ? detail.vetoed_comps : [];
+              const pricedTs = formatLocalTimestampWithUtc(detail?.priced_at_utc || provObj.priced_at_utc);
+              return (
+                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-white">🔍 Sites &amp; Search Terms Used</h3>
+                    <span className="text-[11px] font-mono text-slate-400" title={pricedTs.utc ? `UTC: ${pricedTs.utc}` : ''}>
+                      Priced: {pricedTs.local}
+                    </span>
+                  </div>
+                  {xLinks.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] bg-slate-950/75 border border-slate-800 rounded-xl px-3 py-2">
+                      <span className="font-bold text-slate-400 mr-1">Cross-Check On:</span>
+                      {xLinks.map((lk, idx) => (
+                        <React.Fragment key={lk.id || lk.label || idx}>
+                          {idx > 0 && <span className="text-slate-600">•</span>}
+                          <a href={lk.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold" title={lk.query || lk.url}>
+                            {lk.label} ↗
+                          </a>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  )}
+                  {sitesQ.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                      {sitesQ.map((sq, idx) => {
+                        const sqTs = formatLocalTimestampWithUtc(sq.fetched_at);
+                        return (
+                          <div key={`${sq.site || idx}-${idx}`} className="rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-200">{sq.site}</span>
+                              <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                                <span className={`px-1.5 py-0.5 rounded border ${String(sq.status) === '200' || String(sq.status) === 'hit' || String(sq.status) === 'computed' ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300' : 'bg-amber-950/80 border-amber-700 text-amber-300'}`}>
+                                  {sq.status}
+                                </span>
+                                <span className="text-slate-400">raw:{sq.raw_count ?? 0} acc:{sq.accepted_count ?? 0} vet:{sq.vetoed_count ?? 0}</span>
+                              </div>
+                            </div>
+                            {Array.isArray(sq.queries_used) && sq.queries_used.length > 0 && (
+                              <div className="font-mono text-[10px] text-sky-300/90 break-all">
+                                {sq.queries_used.join(' | ')}
+                              </div>
+                            )}
+                            <div className="text-[9.5px] text-slate-500 font-mono" title={sqTs.utc ? `UTC: ${sqTs.utc}` : ''}>
+                              {sqTs.local}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {vetoedList.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowVetoed((v) => !v)}
+                        className="text-xs font-bold text-amber-300 hover:underline"
+                      >
+                        🛡️ {showVetoed ? 'Hide' : 'Show'} Vetoed Listings ({vetoedList.length})
+                      </button>
+                      {showVetoed && (
+                        <div className="overflow-x-auto max-h-56 overflow-y-auto rounded-xl border border-slate-800">
+                          <table className="w-full text-left text-[11px]">
+                            <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                              <tr>
+                                <th className="p-2">Vetoed Title</th>
+                                <th className="p-2">Veto Reason</th>
+                                <th className="p-2">Source</th>
+                                <th className="p-2 text-right">Total</th>
+                                <th className="p-2 text-right">Override</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/80">
+                              {vetoedList.map((v, idx) => {
+                                const fp = String(v.listing_fingerprint || v.url || v.title || idx);
+                                const isIncOvr = Boolean(v.user_included_override);
+                                const vBucket = String(v.bucket || 'sold').toLowerCase() === 'active' ? 'active' : 'sold';
+                                return (
+                                  <tr key={`${fp}-${idx}`} className="hover:bg-slate-900/60">
+                                    <td className="p-2 max-w-[260px] truncate">
+                                      {v.url ? (
+                                        <a href={v.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline">
+                                          {v.title || 'Listing'} ↗
+                                        </a>
+                                      ) : (
+                                        <span className="text-slate-300">{v.title || 'Listing'}</span>
+                                      )}
+                                    </td>
+                                    <td className="p-2 font-mono text-rose-300 text-[10px]">{v.veto_reason || 'Vetoed'}</td>
+                                    <td className="p-2 text-slate-400">{v.source || '—'}</td>
+                                    <td className="p-2 font-mono text-right text-slate-300">{fmtMoney(v.total_price ?? v.item_price)}</td>
+                                    <td className="p-2 text-right">
+                                      <button
+                                        type="button"
+                                        disabled={togglingListingFp === fp}
+                                        onClick={() => handleToggleDetailListingExclusion(v, vBucket, !isIncOvr)}
+                                        className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                          isIncOvr
+                                            ? 'bg-emerald-950 border-emerald-600 text-emerald-200'
+                                            : 'bg-sky-950/80 hover:bg-sky-900 border-sky-700 text-sky-200'
+                                        }`}
+                                      >
+                                        {togglingListingFp === fp ? '...' : (isIncOvr ? '✓ Included' : 'Include Override')}
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -19409,12 +19695,23 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               type="button"
               disabled={isBulkValStarting}
               onClick={handleRefreshExistingValues}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold disabled:opacity-50 ${skin.accentBtn}`}
-              title={setFilter ? `Force-refresh valuations for ${setFilter}` : 'Force-refresh valuations across active inventory'}
+              className="px-3 py-1.5 rounded-xl bg-sky-900/90 hover:bg-sky-800 border border-sky-600/80 text-sky-100 text-xs font-bold disabled:opacity-50"
+              title="Refresh only expired TTL or Needs Revalue cards (prioritizing Needs Revalue first)"
             >
               {startingBulkScope === 'refresh'
                 ? '⏳ Starting...'
-                : `🔄 Refresh Existing Values${setFilter ? ' (Set)' : ''}`}
+                : `⚡ Refresh Stale / Needs Revalue${needsRevalueCount > 0 ? ` (${needsRevalueCount})` : ''}`}
+            </button>
+            <button
+              type="button"
+              disabled={isBulkValStarting}
+              onClick={handleRevalueAllCards}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold disabled:opacity-50 ${skin.accentBtn}`}
+              title={setFilter ? `Force revalue 100% of active cards in ${setFilter} (bypasses TTL cache)` : 'Force revalue 100% of active inventory cards (valued + unvalued, bypasses TTL cache)'}
+            >
+              {startingBulkScope === 'revalue_all'
+                ? '⏳ Starting...'
+                : `🔄 Revalue All Cards (Force)${setFilter ? ' (Set)' : ''}`}
             </button>
             <button
               type="button"
@@ -19473,6 +19770,14 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
             <option value="graded">Has Graded Slab</option>
           </select>
         </div>
+        {needsRevalueCount > 0 && (
+          <div className="flex items-center gap-2 text-xs">
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-950/60 border border-amber-700/70 text-amber-200 cursor-pointer select-none" title="Show only cards flagged Needs Revalue after identity/attribute edits">
+              <input type="checkbox" checked={needsRevalueOnly} onChange={(e) => setNeedsRevalueOnly(e.target.checked)} className="rounded border-amber-600 bg-slate-950" />
+              <span className="font-bold">⚠️ Needs Revalue Only ({needsRevalueCount})</span>
+            </label>
+          </div>
+        )}
 
         {/* SORTABLE CARD-LEVEL TABLE */}
         <div className="overflow-x-auto rounded-xl border border-slate-800">
@@ -19497,7 +19802,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               {!loadingList && rows.length === 0 && (
                 <tr><td colSpan={columns.length} className="p-6 text-center text-slate-500">No cards match the current filters.</td></tr>
               )}
-              {!loadingList && rows.map((r) => (
+              {!loadingList && (needsRevalueOnly ? rows.filter((r) => r.needs_revalue) : rows).map((r) => (
                 <tr
                   key={r.card_key}
                   onClick={() => fetchDetail(r.card_key)}
@@ -21899,15 +22204,96 @@ function resolveActionRoiBadge(card) {
   return { label: act.includes('💵') ? act : '💵 Sell Raw', cls: 'bg-emerald-950/80 border-emerald-700/70 text-emerald-200' };
 }
 
-function formatTtlTierBadge(tierRaw) {
+function formatLocalTimestampWithUtc(isoStr) {
+  const raw = String(isoStr || '').trim();
+  if (!raw) return { local: '—', short: '—', utc: '' };
+  try {
+    const dt = new Date(raw.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(raw) ? raw : `${raw}Z`);
+    if (Number.isNaN(dt.getTime())) return { local: raw, short: raw, utc: raw };
+    const local = dt.toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const short = dt.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return { local, short, utc: dt.toISOString() };
+  } catch (e) {
+    return { local: raw, short: raw, utc: raw };
+  }
+}
+
+function formatTtlTierBadge(tierRaw, card = null) {
   const t = String(tierRaw || '').toLowerCase();
+  const statusStr = String(card?.Status || card?.status || '').toLowerCase();
+  const isListed = statusStr.includes('listed') || statusStr.includes('active');
+  const pr = String(card?.['Print Run'] || card?.Print_Run || '').trim();
+  const isAuto = String(card?.Is_Auto || '').toLowerCase() === 'true';
+  const isRelic = String(card?.Is_Relic || '').toLowerCase() === 'true';
   if (t.includes('hot') || t.startsWith('3d')) {
-    return { label: '🔥 3d Hot', cls: 'bg-orange-950/90 border-orange-500/80 text-orange-200' };
+    const reasons = [];
+    if (isListed) reasons.push('Listed status');
+    if (pr) reasons.push(`serial ${pr}`);
+    if (isAuto) reasons.push('Autograph');
+    if (isRelic) reasons.push('Relic');
+    const why = reasons.length ? ` (${reasons.join(', ')})` : ' (current-year rookie, listed, or high-velocity card)';
+    return {
+      label: '🔥 3d Hot',
+      cls: 'bg-orange-950/90 border-orange-500/80 text-orange-200',
+      title: `Hot TTL (3 days): Auto-refreshes every 3 days${why}.`,
+    };
   }
   if (t.includes('active') || t.startsWith('7d')) {
-    return { label: '⚡ 7d Active', cls: 'bg-sky-950/90 border-sky-500/80 text-sky-200' };
+    return {
+      label: '⚡ 7d Active',
+      cls: 'bg-sky-950/90 border-sky-500/80 text-sky-200',
+      title: 'Active TTL (7 days): Parallel, graded slab, or card >= $5.00 — refreshes every 7 days.',
+    };
   }
-  return { label: '🛡️ 30d Stable', cls: 'bg-slate-900 border-slate-600 text-slate-200' };
+  return {
+    label: '🛡️ 30d Stable',
+    cls: 'bg-slate-900 border-slate-600 text-slate-200',
+    title: 'Stable TTL (30 days): Unlisted base/insert card under $5.00 — cached for 30 days to conserve API quota.',
+  };
+}
+
+function getAttributeBadgeTooltip(kind, card = null) {
+  const k = String(kind || '').toLowerCase();
+  const cnum = String(card?.['Card Number'] || card?.Card_Number || card?.card_number || '').replace(/^#/, '');
+  const sub = String(card?.Subset || card?.Subset_Parallel || card?.subset || 'Base');
+  if (k === 'needs_revalue') {
+    const rsn = String(card?.Needs_Revalue_Reason || card?.needs_revalue_reason || '').trim();
+    return `Needs Revalue: Card identity or attributes changed${rsn ? ` (${rsn})` : ''}. Run Refresh Stale / Needs Revalue or Revalue All to update comps.`;
+  }
+  if (k === 'manual_override') {
+    return 'Manual Price Override: User-pinned valuation overrides automated market comps until cleared.';
+  }
+  if (k === 'manual_attr_override') {
+    const note = String(card?.Manual_Attr_Override_Note || '').trim();
+    return `Manual Attribute Override: User confirmed deviation from checklist truth${note ? ` (${note})` : ''}. Excluded from automatic checklist resets.`;
+  }
+  if (k === 'stale_90d') {
+    return 'Stale Sold Comps (>90 days): Most recent verified sale is over 90 days old; check active BIN listings or run a refresh.';
+  }
+  if (k === 'auto') {
+    return `Autograph (AU): Verified autograph card${cnum ? ` (#${cnum} ${sub})` : ''}.`;
+  }
+  if (k === 'relic') {
+    return `Relic / Memorabilia (MEM): Verified game-used or memorabilia card${cnum ? ` (#${cnum} ${sub})` : ''}.`;
+  }
+  if (k === 'rc') {
+    return `Rookie Card (RC): Official rookie-year checklist designation${cnum ? ` (#${cnum})` : ''}.`;
+  }
+  if (k === 'sp' || k === 'ssp') {
+    return `${k.toUpperCase()}: Short-print / variation checklist card — verify exact parallel & photo before pricing.`;
+  }
+  return '';
 }
 
 function resolveV2MethodAndRiskBadges(row) {
@@ -21916,24 +22302,42 @@ function resolveV2MethodAndRiskBadges(row) {
   const fb = String(row.fallback_tier || '').trim();
   const src = String(row.Valuation_Source || row.Comp_Source || row.value_source || '').trim();
   const srcLow = src.toLowerCase();
+  const isStale = Boolean(row.sold_stale_warning || row.stale_warning);
+  const needsReval = String(row.Needs_Revalue ?? row.needs_revalue ?? '').toLowerCase() === 'true' || row.needs_revalue === true;
+  if (needsReval) {
+    pills.push({
+      label: 'Needs Revalue',
+      cls: 'bg-amber-950/90 border-amber-500/80 text-amber-200',
+      title: getAttributeBadgeTooltip('needs_revalue', row),
+    });
+  }
   if (srcLow.includes('ai (') || srcLow.includes('ai grounded') || srcLow.includes('gemini') || src.includes('🧠')) {
-    pills.push({ label: 'AI Verified', cls: 'bg-fuchsia-950/90 border-fuchsia-500/80 text-fuchsia-200', title: 'Disambiguated / verified via Gemini 4 AI Pipeline' });
+    pills.push({ label: 'AI Verified', cls: 'bg-fuchsia-950/90 border-fuchsia-500/80 text-fuchsia-200', title: 'Gemini 4 AI Pipeline: Grounded web search disambiguation & comp synthesis.' });
   } else if (fb === 'Exact_Card' || fb === 'exact' || srcLow.includes('verified sold')) {
-    pills.push({ label: 'Exact', cls: 'bg-emerald-950/85 border-emerald-600/75 text-emerald-200', title: 'Exact card realized sold comps' });
+    pills.push({ label: 'Exact', cls: 'bg-emerald-950/85 border-emerald-600/75 text-emerald-200', title: 'Exact Card Comps: Valued from verified realized sales matching Set, Card #, and Parallel.' });
+  } else if (fb === 'COMC_RSS_Floor' || srcLow.includes('comc')) {
+    pills.push({ label: 'COMC Floor', cls: 'bg-teal-950/85 border-teal-600/75 text-teal-200', title: 'COMC Level-1 Floor: Lowest active COMC ask net of $0.50 shipping & handling.' });
   } else if (fb === 'Intra_Player_Ladder') {
-    pills.push({ label: 'Ladder', cls: 'bg-cyan-950/85 border-cyan-600/75 text-cyan-200', title: 'Intra-Player Ladder serial curve' });
+    pills.push({ label: 'Ladder', cls: 'bg-cyan-950/85 border-cyan-600/75 text-cyan-200', title: 'Intra-Player Ladder: Serial print-run scarcity curve interpolated from this player\'s other parallels.' });
   } else if (fb === 'Thesaurus_Cross_Player') {
-    pills.push({ label: 'Thesaurus', cls: 'bg-indigo-950/85 border-indigo-500/80 text-indigo-200', title: 'Position-Locked Cross-Player Thesaurus anchor' });
+    pills.push({ label: 'Thesaurus', cls: 'bg-indigo-950/85 border-indigo-500/80 text-indigo-200', title: 'Cross-Player Thesaurus: Position-locked peer player valuation anchor.' });
   } else if (fb === 'Model_Scarcity' || fb === 'internal_ival' || srcLow.includes('ival') || srcLow.includes('est.')) {
-    pills.push({ label: 'IVal', cls: 'bg-sky-950/85 border-sky-700/75 text-sky-200', title: '5-Factor Intrinsic Valuation (IVal)' });
+    pills.push({ label: 'IVal v2', cls: 'bg-sky-950/85 border-sky-700/75 text-sky-200', title: 'IVal v2 (5-Factor Model): Intrinsic value estimated from set tier, player index, print run, attributes, and condition.' });
+  }
+  if (isStale) {
+    pills.push({
+      label: '90d Stale',
+      cls: 'bg-amber-950/80 border-amber-700/70 text-amber-300',
+      title: getAttributeBadgeTooltip('stale_90d', row),
+    });
   }
   const popRisk = String(row.pop_dilution_risk || '').toUpperCase();
   if (popRisk === 'HIGH') {
     const gyrVal = row.gyr_ratio != null ? Number(row.gyr_ratio).toFixed(2) : '';
     pills.push({
-      label: 'Pop-Dilution HIGH',
+      label: 'Pop Trap',
       cls: 'bg-rose-950/90 border-rose-500/80 text-rose-200',
-      title: `High Grading Yield Ratio pop-dilution risk${gyrVal ? ` (GYR ${gyrVal}x)` : ''}`,
+      title: `Pop-Dilution Trap (HIGH): High PSA 10 population / Grading Yield Ratio${gyrVal ? ` (GYR ${gyrVal}x)` : ''} — slabbing may yield negative ROI.`,
     });
   }
   return pills;
@@ -23602,11 +24006,11 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
       .finally(() => setApplyingTier(false));
   };
 
-  const handleToggleListingExclusion = (listing, bucket = 'active') => {
+  const handleToggleListingExclusion = (listing, bucket = 'active', fromVetoed = false) => {
     if (!sku || !listing || togglingListingFp) return;
     const fp = String(listing.listing_fingerprint || listing.url || listing.title || '');
     setTogglingListingFp(fp);
-    const nextExcluded = !Boolean(listing.user_excluded);
+    const nextExcluded = fromVetoed ? false : !Boolean(listing.user_excluded);
     fetch(`${NODE_API_BASE}/valuation/listing-exclusion`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -23617,6 +24021,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
         bucket,
         listing,
         excluded: nextExcluded,
+        from_vetoed: Boolean(fromVetoed),
       }),
     })
       .then((r) => r.json())
@@ -23674,7 +24079,13 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const gyrVal = audit?.gyr_ratio ?? grading.gyr_ratio ?? v2Math.gyr_ratio;
   const estPsaNum = parseFloat(String(cardObj.Est_PSA ?? cardObj.Est_Grade ?? '9'));
   const lowGradeGuarded = Number.isFinite(estPsaNum) && estPsaNum < 7.0;
-  const ttlBadge = formatTtlTierBadge(audit?.Cache_TTL_Tier || audit?.cache_ttl_tier);
+  const ttlBadge = formatTtlTierBadge(audit?.Cache_TTL_Tier || audit?.cache_ttl_tier, cardObj);
+  const drawerPricedTs = formatLocalTimestampWithUtc(audit?.priced_at_utc || audit?.cached_at || audit?.audit_updated_at);
+  const drawerProv = audit?.search_provenance || {};
+  const drawerSitesQ = Array.isArray(drawerProv.sites_queried) ? drawerProv.sites_queried : [];
+  const drawerXLinks = Array.isArray(audit?.cross_check_links) && audit.cross_check_links.length > 0
+    ? audit.cross_check_links
+    : (Array.isArray(drawerProv.cross_check_links) ? drawerProv.cross_check_links : []);
   const isRip = Boolean(audit?.is_rip_card || isRipCardRow(cardObj));
   const curRip = String(audit?.rip_status || resolveCardRipStatus(cardObj));
 
@@ -23711,15 +24122,15 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-extrabold text-white">📊 Comp Audit &amp; Grading ROI Drawer</h3>
               <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-sky-300 font-bold">SKU {sku}</span>
-              <span className={`px-2 py-0.5 rounded-full border font-bold text-[10.5px] ${ttlBadge.cls}`}>{ttlBadge.label}</span>
+              <span title={ttlBadge.title} className={`px-2 py-0.5 rounded-full border font-bold text-[10.5px] ${ttlBadge.cls}`}>{ttlBadge.label}</span>
             </div>
             <div className="text-slate-300 font-semibold">
               {cardObj.Set || '—'} • #{cardObj.Card_Number || cardObj['Card Number'] || '—'} {cardObj.Player || ''} [{cardObj.Subset_Parallel || cardObj.Subset || 'Base'}]
               {(cardObj.Print_Run || cardObj['Print Run']) ? ` /${String(cardObj.Print_Run || cardObj['Print Run']).replace(/^[/]/, '')}` : ''}
             </div>
-            <div className="text-[10.5px] font-mono text-slate-400">
+            <div className="text-[10.5px] font-mono text-slate-400" title={drawerPricedTs.utc ? `UTC: ${drawerPricedTs.utc}` : ''}>
               Source: <span className="text-emerald-300">{audit?.Comp_Source || audit?.Valuation_Source || cardObj.Valuation_Source || 'Uncomped'}</span>
-              {audit?.cached_at ? ` • Cached: ${audit.cached_at}` : ''}
+              {drawerPricedTs.local !== '—' ? ` • Priced: ${drawerPricedTs.local}` : ''}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -24324,15 +24735,27 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                           <th className="p-2">Rejected Listing Title</th>
                           <th className="p-2">Exact Veto Badge</th>
                           <th className="p-2 text-right">Price</th>
+                          <th className="p-2 text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/80">
                         {vetoed.map((vc, idx) => {
                           const rawReason = String(vc.veto_reason || vc.reason || 'Mismatch').trim();
                           const badgeText = rawReason.toLowerCase().startsWith('vetoed:') ? rawReason : `Vetoed: ${rawReason}`;
+                          const fp = String(vc.listing_fingerprint || vc.url || vc.title || idx);
+                          const isIncOvr = Boolean(vc.user_included_override);
+                          const vBucket = String(vc.bucket || 'sold').toLowerCase() === 'active' ? 'active' : 'sold';
                           return (
-                            <tr key={idx}>
-                              <td className="p-2 max-w-xs truncate text-slate-400">{vc.title || 'Rejected Listing'}</td>
+                            <tr key={`${fp}-${idx}`}>
+                              <td className="p-2 max-w-xs truncate text-slate-400">
+                                {vc.url ? (
+                                  <a href={vc.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline">
+                                    {vc.title || 'Rejected Listing'} ↗
+                                  </a>
+                                ) : (
+                                  <span>{vc.title || 'Rejected Listing'}</span>
+                                )}
+                              </td>
                               <td className="p-2">
                                 <span className="px-2 py-0.5 rounded-full bg-rose-950/90 border border-rose-600/80 text-rose-200 font-bold text-[10px] whitespace-nowrap">
                                   {badgeText}
@@ -24340,6 +24763,20 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                               </td>
                               <td className="p-2 font-mono text-slate-500 text-right">
                                 {vc.item_price || vc.price ? `$${safeNum(vc.item_price ?? vc.price, 0).toFixed(2)}` : '—'}
+                              </td>
+                              <td className="p-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={togglingListingFp === fp}
+                                  onClick={() => handleToggleListingExclusion(vc, vBucket, !isIncOvr)}
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                                    isIncOvr
+                                      ? 'bg-emerald-950 border-emerald-600 text-emerald-200'
+                                      : 'bg-sky-950/80 hover:bg-sky-900 border-sky-700 text-sky-200'
+                                  }`}
+                                >
+                                  {togglingListingFp === fp ? '...' : (isIncOvr ? '✓ Included' : 'Include')}
+                                </button>
                               </td>
                             </tr>
                           );
@@ -24350,6 +24787,43 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                 )
               )}
             </div>
+
+            {/* SITES & SEARCH TERMS USED + CROSS-CHECK LINKS */}
+            {(drawerXLinks.length > 0 || drawerSitesQ.length > 0) && (
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                {drawerXLinks.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] bg-slate-950/80 border border-slate-800 rounded-xl px-2.5 py-2">
+                    <span className="font-bold text-slate-400 mr-1">Cross-Check On:</span>
+                    {drawerXLinks.map((lk, idx) => (
+                      <React.Fragment key={lk.id || lk.label || idx}>
+                        {idx > 0 && <span className="text-slate-600">•</span>}
+                        <a href={lk.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold" title={lk.query || lk.url}>
+                          {lk.label} ↗
+                        </a>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+                {drawerSitesQ.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="font-bold text-slate-300 text-[11px]">🔍 Sites &amp; Search Terms Used</div>
+                    <div className="space-y-1">
+                      {drawerSitesQ.map((sq, idx) => (
+                        <div key={`${sq.site || idx}-${idx}`} className="p-2 rounded-lg bg-slate-950/80 border border-slate-800 text-[10.5px] space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-200">{sq.site}</span>
+                            <span className="font-mono text-[10px] text-slate-400">{sq.status} • raw:{sq.raw_count ?? 0} acc:{sq.accepted_count ?? 0} vet:{sq.vetoed_count ?? 0}</span>
+                          </div>
+                          {Array.isArray(sq.queries_used) && sq.queries_used.length > 0 && (
+                            <div className="font-mono text-[10px] text-sky-300/90 break-all">{sq.queries_used.join(' | ')}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* BOTTOM VALUATIONS / SOURCES & HISTORY SNAPSHOTS */}
             {(v2SourceRows.length > 0 || valHistory.length > 0) && (
@@ -24373,6 +24847,10 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                               {Number(src.comp_count || 0) > 0 && <span className="ml-1.5 text-[10px] text-slate-400 font-normal">({src.comp_count})</span>}
                               {src.note && <span className="ml-1.5 text-[10px] text-slate-400 font-normal">• {src.note}</span>}
                             </div>
+                            {src.fetched_at && (() => {
+                              const sTs = formatLocalTimestampWithUtc(src.fetched_at);
+                              return <div className="text-[9.5px] font-mono text-slate-500" title={sTs.utc ? `UTC: ${sTs.utc}` : ''}>{sTs.short}</div>;
+                            })()}
                           </>
                         );
                         return href ? (
@@ -24402,14 +24880,17 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/80">
-                          {valHistory.slice().reverse().slice(0, 10).map((h, i) => (
+                          {valHistory.slice().reverse().slice(0, 10).map((h, i) => {
+                            const hTs = formatLocalTimestampWithUtc(h.timestamp);
+                            return (
                             <tr key={`${h.timestamp || i}-${i}`}>
-                              <td className="p-1.5 font-mono text-slate-400">{String(h.timestamp || '').slice(0, 10) || '—'}</td>
+                              <td className="p-1.5 font-mono text-slate-400 whitespace-nowrap" title={hTs.utc ? `UTC: ${hTs.utc}` : ''}>{hTs.short}</td>
                               <td className="p-1.5 font-mono text-emerald-300">{h.raw_value != null ? `$${safeNum(h.raw_value, 0).toFixed(2)}` : '—'}</td>
                               <td className="p-1.5 font-mono text-sky-300">{h.active_value != null ? `$${safeNum(h.active_value, 0).toFixed(2)}` : '—'}</td>
                               <td className="p-1.5 text-slate-300 truncate max-w-[180px]" title={h.note || h.source || ''}>{h.source || '—'}</td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -30558,6 +31039,106 @@ function App() {
   const [rawMigApplying, setRawMigApplying] = useState(false);
   const [rawMigResult, setRawMigResult] = useState(null);
   const [rawMigError, setRawMigError] = useState('');
+
+  const [syncLogsNowBusy, setSyncLogsNowBusy] = useState(false);
+  const [lastLogsSyncedAt, setLastLogsSyncedAt] = useState('');
+  const syncLogsNowRef = useRef(false);
+
+  const [attrAuditModalOpen, setAttrAuditModalOpen] = useState(false);
+  const [attrAuditLoading, setAttrAuditLoading] = useState(false);
+  const [attrAuditApplying, setAttrAuditApplying] = useState(false);
+  const [attrAuditData, setAttrAuditData] = useState(null);
+  const [attrAuditSelectedSkus, setAttrAuditSelectedSkus] = useState({});
+
+  const [deviationModal, setDeviationModal] = useState(null);
+  const [deviationNote, setDeviationNote] = useState('');
+
+  const handleSyncLogsNow = () => {
+    if (syncLogsNowRef.current || syncLogsNowBusy) return;
+    syncLogsNowRef.current = true;
+    setSyncLogsNowBusy(true);
+    fetch(`${NODE_API_BASE}/devtools/sync-logs-now`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running) {
+          pushNotification('Log Sync Already Running', res?.message || 'Log sync is already in progress.', 'DevTools', 'info', { toastOnly: true });
+        } else if (res && res.ok) {
+          const nowStr = new Date().toLocaleTimeString([], { hour12: false });
+          setLastLogsSyncedAt(nowStr);
+          pushNotification(
+            '☁️ Logs Synced to Google Drive',
+            res.message || `Synced ${res.synced_files ?? 0} changed (${res.total_files ?? 0} total) log file(s) in ${res.elapsed_ms ?? 0}ms.`,
+            'DevTools',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('Log Sync Failed', res?.message || res?.error || 'Could not sync logs to Google Drive.', 'DevTools', 'error');
+        }
+      })
+      .catch((err) => pushNotification('Log Sync Error', err?.message || 'Network error syncing logs.', 'DevTools', 'error'))
+      .finally(() => {
+        syncLogsNowRef.current = false;
+        setSyncLogsNowBusy(false);
+      });
+  };
+
+  const openAttrAuditModal = () => {
+    setAttrAuditModalOpen(true);
+    setAttrAuditLoading(true);
+    setAttrAuditData(null);
+    fetch(`${NODE_API_BASE}/inventory/audit-attributes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: true, apply_fixes: false }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        setAttrAuditData(res || {});
+        const sel = {};
+        for (const m of (res?.mismatches || [])) {
+          if (m?.sku) sel[m.sku] = true;
+        }
+        setAttrAuditSelectedSkus(sel);
+      })
+      .catch((e) => pushNotification('Attribute Audit Error', e?.message || 'Could not audit attributes.', 'Inventory', 'error'))
+      .finally(() => setAttrAuditLoading(false));
+  };
+
+  const applyAttrAuditFixes = (allMismatches = false) => {
+    const skusToFix = allMismatches
+      ? (attrAuditData?.mismatches || []).map((m) => m.sku).filter(Boolean)
+      : Object.keys(attrAuditSelectedSkus).filter((k) => attrAuditSelectedSkus[k]);
+    if (skusToFix.length === 0 || attrAuditApplying) return;
+    setAttrAuditApplying(true);
+    fetch(`${NODE_API_BASE}/inventory/audit-attributes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: false, apply_fixes: true, skus: skusToFix }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          pushNotification(
+            'Checklist Attributes Synced',
+            `Synced ${res.fixed_count || 0} SKU(s) to checklist truth and flagged Needs Revalue.`,
+            'Inventory',
+            'success',
+            { toastOnly: true }
+          );
+          setAttrAuditModalOpen(false);
+          refreshAllHubData();
+        } else {
+          pushNotification('Attribute Sync Failed', res?.error || 'Could not apply attribute fixes.', 'Inventory', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Attribute Sync Error', e?.message || 'Network error', 'Inventory', 'error'))
+      .finally(() => setAttrAuditApplying(false));
+  };
 
   const runRawOriginalsMigration = (applyChanges) => {
     setRawMigError('');
@@ -40587,6 +41168,14 @@ function App() {
                       ✨ Auto-Assign Price ({selectedInvSkus.length > 0 ? selectedInvSkus.length : filteredInventory.length})
                     </button>
                     <button
+                      type="button"
+                      onClick={openAttrAuditModal}
+                      title="Scan non-overridden inventory SKUs against checklists using Card Number as primary anchor and fix stale Auto/Relic/Print Run mismatches"
+                      className="px-2.5 py-1.5 rounded-xl bg-teal-950/80 hover:bg-teal-900 border border-teal-700 text-teal-200 font-bold text-xs"
+                    >
+                      🔍 Audit Attributes vs Checklist
+                    </button>
+                    <button
                       onClick={() => {
                         if (selectedInvSkus.length === 0) return;
                         fetch(`${NODE_API_BASE}/inventory/delete`, {
@@ -41415,17 +42004,63 @@ function App() {
                 if (mainScrollRef.current) mainScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
               };
 
-              const saveSingleInvCard = (updatedRow, advanceDeepDive = false) => {
-                const nextInv = inventory.map((row) => (row.SKU === updatedRow.SKU ? { ...row, ...updatedRow } : row));
-                return persistInventoryToDisk(nextInv, `Saved SKU ${updatedRow.SKU}`).then((ok) => {
-                  if (ok) {
-                    setInvEditorDrafts((prev) => { const cp = { ...prev }; delete cp[updatedRow.SKU]; return cp; });
-                    if (advanceDeepDive) {
-                      setInvEditorIdx((i) => Math.min(Math.max(0, searchedEdCards.length - 1), i + 1));
+              const saveSingleInvCard = (updatedRow, advanceDeepDive = false, confirmedDeviation = false) => {
+                const origRow = inventory.find((r) => r.SKU === updatedRow.SKU) || {};
+                const idChanged = (
+                  normalizeSetName(updatedRow.Set || '') !== normalizeSetName(origRow.Set || '')
+                  || String(updatedRow.Subset || '').trim() !== String(origRow.Subset || '').trim()
+                  || String(updatedRow['Card Number'] || '').replace(/^#/, '').trim() !== String(origRow['Card Number'] || '').replace(/^#/, '').trim()
+                );
+                const commitSave = (finalRow) => {
+                  const nextInv = inventory.map((row) => (row.SKU === finalRow.SKU ? { ...row, ...finalRow } : row));
+                  return persistInventoryToDisk(nextInv, `Saved SKU ${finalRow.SKU}`).then((ok) => {
+                    if (ok) {
+                      setInvEditorDrafts((prev) => { const cp = { ...prev }; delete cp[finalRow.SKU]; return cp; });
+                      if (advanceDeepDive) {
+                        setInvEditorIdx((i) => Math.min(Math.max(0, searchedEdCards.length - 1), i + 1));
+                      }
                     }
-                  }
-                  return ok;
-                });
+                    return ok;
+                  });
+                };
+                if (confirmedDeviation || idChanged) {
+                  return commitSave(updatedRow);
+                }
+                const attrFieldsChanged = (
+                  String(updatedRow.Is_Auto ?? 'False') !== String(origRow.Is_Auto ?? 'False')
+                  || String(updatedRow.Is_Relic ?? 'False') !== String(origRow.Is_Relic ?? 'False')
+                  || String(updatedRow['Print Run'] ?? '').trim() !== String(origRow['Print Run'] ?? '').trim()
+                  || String(updatedRow.Is_Rookie ?? 'False') !== String(origRow.Is_Rookie ?? 'False')
+                );
+                if (!attrFieldsChanged) {
+                  return commitSave(updatedRow);
+                }
+                return fetch(`${NODE_API_BASE}/checklist/resolve-attributes`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    set: updatedRow.Set,
+                    card_number: updatedRow['Card Number'],
+                    subset: updatedRow.Subset,
+                    current_card: updatedRow,
+                  }),
+                })
+                  .then((r) => r.json())
+                  .then((res) => {
+                    const devs = Array.isArray(res?.deviations) ? res.deviations : [];
+                    if (devs.length > 0) {
+                      setDeviationNote(String(updatedRow.Manual_Attr_Override_Note || ''));
+                      setDeviationModal({
+                        updatedRow,
+                        advanceDeepDive,
+                        deviations: devs,
+                        checklistAttrs: res.checklist_attrs || {},
+                      });
+                      return false;
+                    }
+                    return commitSave(updatedRow);
+                  })
+                  .catch(() => commitSave(updatedRow));
               };
 
               const saveAllDirtyInvCards = () => {
@@ -48024,6 +48659,21 @@ function App() {
                       {impactBadge('process')}
                       <button
                         type="button"
+                        data-testid="devtools-sync-logs-btn"
+                        disabled={syncLogsNowBusy}
+                        onClick={handleSyncLogsNow}
+                        title="Snapshots today's active logs into %TEMP% staging and uploads new/changed files to Google Drive (Tabulas Card Hub/Log Digests/<date>)"
+                        className="px-2.5 py-1 rounded-lg border bg-emerald-950/90 hover:bg-emerald-900 border-emerald-500/70 text-emerald-100 font-bold transition disabled:opacity-50"
+                      >
+                        {syncLogsNowBusy ? '⏳ Syncing Logs...' : '☁️ Sync Logs Now'}
+                      </button>
+                      {lastLogsSyncedAt && (
+                        <span className="text-[10px] font-mono text-emerald-300/90">
+                          Last synced: {lastLogsSyncedAt}
+                        </span>
+                      )}
+                      <button
+                        type="button"
                         onClick={triggerHardRefreshUI}
                         title="Bypass browser cache and reload the latest App.jsx UI (Ctrl+Shift+R / Ctrl+F5)"
                         className="px-2.5 py-1 rounded-lg border bg-cyan-950/90 hover:bg-cyan-900 border-cyan-500/70 text-cyan-100 font-bold transition"
@@ -49510,6 +50160,154 @@ function App() {
         </div>
       </div>
       </div>
+
+      {attrAuditModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setAttrAuditModalOpen(false)}
+        >
+          <div
+            className={`w-full max-w-4xl max-h-[85vh] ${skin.cardBg} border border-teal-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden text-xs`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className={`px-4 py-3 border-b ${skin.border} flex items-center justify-between gap-2`}>
+              <div>
+                <div className="text-sm font-extrabold text-teal-200">🔍 Inventory Checklist Attribute Audit</div>
+                <div className="text-[11px] text-slate-400">
+                  Compares non-overridden SKUs against Set Checklists using Card Number as primary anchor. Fixed SKUs are automatically marked Needs Revalue.
+                </div>
+              </div>
+              <button type="button" onClick={() => setAttrAuditModalOpen(false)} className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 font-bold">✕</button>
+            </div>
+            <div className="p-4 flex-1 overflow-y-auto space-y-3">
+              {attrAuditLoading ? (
+                <div className="py-8 text-center text-slate-400">⏳ Scanning inventory against checklists...</div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
+                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">Scanned: {attrAuditData?.scanned ?? 0}</span>
+                    <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700 text-amber-200">Mismatches: {attrAuditData?.mismatch_count ?? 0}</span>
+                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-400">Overridden Skipped: {attrAuditData?.skipped_overridden ?? 0}</span>
+                  </div>
+                  {(attrAuditData?.mismatches || []).length === 0 ? (
+                    <div className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-700/60 text-emerald-200 font-semibold">
+                      ✅ All non-overridden inventory SKUs match checklist attributes!
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-slate-800">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-950 text-slate-400">
+                          <tr>
+                            <th className="p-2">Fix</th>
+                            <th className="p-2">SKU</th>
+                            <th className="p-2">Card</th>
+                            <th className="p-2">Field Diffs (Current &rarr; Checklist)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/80">
+                          {(attrAuditData?.mismatches || []).map((m) => (
+                            <tr key={m.sku} className="hover:bg-slate-900/60">
+                              <td className="p-2">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(attrAuditSelectedSkus[m.sku])}
+                                  onChange={(e) => setAttrAuditSelectedSkus((p) => ({ ...p, [m.sku]: e.target.checked }))}
+                                />
+                              </td>
+                              <td className="p-2 font-mono text-sky-300 font-bold">{m.sku}</td>
+                              <td className="p-2 text-slate-200">
+                                {m.set} #{m.card_number} {m.player} [{m.subset}]
+                              </td>
+                              <td className="p-2 font-mono text-[10.5px] space-y-0.5">
+                                {Object.entries(m.diffs || {}).map(([fld, d]) => (
+                                  <div key={fld}>
+                                    <span className="text-slate-400">{fld}:</span>{' '}
+                                    <span className="text-rose-300">{String(d.current ?? '') || '""'}</span>{' '}
+                                    &rarr;{' '}
+                                    <span className="text-emerald-300 font-bold">{String(d.checklist ?? '') || '""'}</span>
+                                  </div>
+                                ))}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+            {(attrAuditData?.mismatches || []).length > 0 && (
+              <div className={`px-4 py-3 border-t ${skin.border} flex justify-end gap-2`}>
+                <button type="button" onClick={() => setAttrAuditModalOpen(false)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 font-semibold">Cancel</button>
+                <button type="button" disabled={attrAuditApplying} onClick={() => applyAttrAuditFixes(false)} className="px-3.5 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 text-white font-bold disabled:opacity-50">
+                  {attrAuditApplying ? '⏳ Syncing...' : 'Sync Selected'}
+                </button>
+                <button type="button" disabled={attrAuditApplying} onClick={() => applyAttrAuditFixes(true)} className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold disabled:opacity-50">
+                  {attrAuditApplying ? '⏳ Syncing...' : `Fix All (${attrAuditData?.mismatch_count ?? 0})`}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {deviationModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setDeviationModal(null)}
+        >
+          <div
+            className={`w-full max-w-lg ${skin.cardBg} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-3 text-xs`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-sm font-extrabold text-amber-300">⚠️ Confirm Deviation from Checklist</div>
+            <p className="text-slate-300">
+              Your edited attributes for SKU <span className="font-mono font-bold text-sky-300">{deviationModal.updatedRow?.SKU}</span> differ from the official checklist row. Confirming will set <code className="text-amber-200">Manual_Attr_Override = True</code> so future checklist syncs preserve your override.
+            </p>
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 font-mono text-[11px]">
+              {(deviationModal.deviations || []).map((d, i) => (
+                <div key={i} className="flex justify-between gap-2">
+                  <span className="text-slate-400">{d.field}:</span>
+                  <span>
+                    Checklist <span className="text-emerald-300">{String(d.checklist_value ?? '') || '""'}</span> vs Manual <span className="text-amber-300 font-bold">{String(d.manual_value ?? '') || '""'}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div>
+              <label className="block text-[10.5px] text-slate-400 font-bold mb-1">Override Note (Optional, e.g. &quot;In-person signing&quot;)</label>
+              <input
+                value={deviationNote}
+                onChange={(e) => setDeviationNote(e.target.value)}
+                placeholder="In-person signing"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setDeviationModal(null)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 font-semibold">Cancel</button>
+              <button
+                type="button"
+                onClick={() => {
+                  const modal = deviationModal;
+                  setDeviationModal(null);
+                  const confirmedRow = {
+                    ...modal.updatedRow,
+                    Manual_Attr_Override: 'True',
+                    Manual_Attr_Override_Fields: (modal.deviations || []).map((d) => d.field).join(','),
+                    Manual_Attr_Override_Note: deviationNote.trim(),
+                  };
+                  const nextInv = inventory.map((row) => (row.SKU === confirmedRow.SKU ? { ...row, ...confirmedRow } : row));
+                  persistInventoryToDisk(nextInv, `Saved SKU ${confirmedRow.SKU} (Manual Attr Override)`);
+                }}
+                className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-extrabold"
+              >
+                Confirm Manual Override
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showLogsModal && (
         <div

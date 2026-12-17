@@ -2,6 +2,20 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.9] — 2026-12-17 — Force Revalue All & Direct Comp Editing, Tier-1 `curl_cffi` 403 & Tier-2 Veto Fixes, Full Valuation Provenance, Card-Number-First Checklist Attributes & Instant Log Sync
+
+### Features & Improvements
+- **Force Revalue All & Direct Values & Comps Editing (`cli.py`, `Core/valuation_engine.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added `mode: "revalue_all"` (`force_refresh=True`, `unvalued_only=False`, `include_all_inventory=True`, `bypass_ttl_cache=True`) prioritizing `Needs_Revalue=True` stacks first with verbose Live Monitor progress, plus `POST /api/values-comps/direct-edit` and inline Values & Comps editing for `Market_Value`, `Rec_Sale_Price`, `Manual_Price_Override`, Tiers A/B/C, and verified manual comps with immediate Grading EV recalculation.
+- **Full Valuation Provenance, Timestamps & Cross-Check Links (`Core/valuation_engine.py`, `Core/valuation_store.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Persisted `priced_at_utc`, `search_provenance` (`sites_queried` with exact queries, HTTP/hit status, raw/accepted/vetoed counts), and deterministic `cross_check_links` (`130point`, `eBay Sold`, `eBay Active`, `COMC`, `Card Ladder`, `SportsCardsPro`); added local Date & Time + UTC tooltips across all values, sources, and history entries; and enabled one-click `Include Override` (`from_vetoed=true`) on vetoed listings.
+- **Card-Number-First Checklist Attributes, Deviation Trap, Field-Diff Logging & Bulk Audit (`Core/config.py`, `Core/database.py`, `Core/review_api_helpers.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added `resolve_checklist_attributes()`, `sync_card_attributes_with_checklist()`, `audit_inventory_attributes_against_checklist()`, `POST /api/checklist/resolve-attributes`, and `POST /api/inventory/audit-attributes`; auto-synced attributes on Set/Card Number/Subset changes; added the Confirm Deviation from Checklist modal (`Manual_Attr_Override`); logged exact field diffs to `ui_actions.log`; and flagged `Needs_Revalue=True` with stack cache invalidation on identity/attribute edits.
+- **Instant Dev Tools Log Sync & Contextual Tooltips (`Core/settings_backup.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added `sync_daily_logs_to_gdrive()` and `POST /api/devtools/sync-logs-now` (409 lock guard, `%TEMP%` incremental snapshot staging, Prod vs Sandbox `gdrive:` targets) with a top-header `Sync Logs Now` button in Dev Tools, plus plain-English contextual tooltips on all TTL, status, and valuation badges.
+
+### Bug Fixes
+- **Tier-1 403 Bot-Blocking, Tier-2 25/25 Over-Vetoing & Subset Prefix Duplication (`Core/valuation_engine.py`, `Core/market_engine.py`)**: Routed live Tier-1 130point & eBay Sold requests through `curl_cffi` Chrome TLS impersonation with cookie warmup and proxy/direct fallback on 403; added `deduplicate_subset_prefix()` and `_strip_trailing_sport()` to eliminate duplicated year/set prefixes; triggered progressive query relaxation whenever `accepted == 0`; and fixed `#RP-10` reprint false vetoes, pure-alpha `#` hashtag vetoes, team-word color vetoes, and `sort="price"` `$0.99 You Pick` saturation.
+- **Card ID Auto / Serial / Relic Compatibility Guard & Training Label Capture (`Core/vision_grader.py`, `Core/batch_processor.py`)**: Added `validate_serial_stamp_token()` (rejecting dates like `5/23/2025` and game scores like `7-5`), `enforce_checklist_attribute_compatibility()` (preventing OCR from stamping phantom `/N`, `Is_Auto`, or `Is_Relic` onto non-matching checklist cards while preserving `ocr_signal_conflict`), and opt-in `record_attribute_training_label()` (`Cache/Training_Data/attribute_labels.jsonl`).
+
+---
+
 ## [v0.30.0-beta.8] — 2026-12-17 — SQLite WAL Lock Elimination, In-Flight Duplicate-Job Guard & Instant Click-Lock, Deterministic dGPU Pinning & COMC Sync Toast Clarity
 
 ### Bug Fixes

@@ -13,7 +13,7 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 import json
 from concurrent.futures import ThreadPoolExecutor
 from Core.card_geometry import (
@@ -5047,16 +5047,47 @@ def _extract_subset_print_run_denom(subset_name: str, expected_pr: str = "") -> 
     return ""
 
 
+def validate_serial_stamp_token(raw_text: str) -> Optional[tuple[int, int]]:
+    r"""
+    Strictly validates a stamped serial number token (`^\d{1,4}\s*/\s*\d{1,4}$` with `1 <= num <= den <= 2050`),
+    rejecting dates (`5/23/2025`), hyphenated game scores (`7-5`), heights, and milestone ratios.
+    """
+    txt = str(raw_text or "").strip().lstrip("#").strip()
+    if not txt:
+        return None
+    m = re.match(r"^(\d{1,4})\s*/\s*(\d{1,4})$", txt)
+    if not m:
+        return None
+    raw_num, raw_den = m.group(1), m.group(2)
+    num, den = int(raw_num), int(raw_den)
+    if not (1 <= num <= den <= 2050):
+        return None
+    if num in (5, 6, 7) and 0 <= den <= 11 and len(raw_num) == 1 and not raw_den.startswith("0"):
+        return None
+    if num == den and den in (10, 15, 20, 25, 30, 40, 50) and not raw_num.startswith("0"):
+        return None
+    if 1 <= num <= 12 and 1 <= den <= 31 and den not in (1, 5, 10, 15, 25):
+        return None
+    if den in (2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027):
+        if len(raw_num) >= 3 or raw_num.startswith("0") or num >= 13:
+            return (num, den)
+        return None
+    if den in _COMMON_PRINT_RUN_DENOMS or (den >= 32 and len(raw_num) == len(raw_den) and raw_num.startswith("0")):
+        return (num, den)
+    return None
+
+
 def _parse_serial_denominator_from_lines(lines: list[str]) -> Optional[str]:
     joined = " ".join(str(x or "") for x in (lines or []))
     if not joined:
         return None
-    # Strip explicit full dates like 04/12/2026 or 11/18/99 so birthdates/stat dates are never mistaken for SNs
-    cleaned = re.sub(r"\b\d{1,2}\s*/\s*\d{1,2}\s*/\s*\d{2,4}\b", " ", joined)
-    for m in re.finditer(r"\b(\d{1,4})\s*/\s*(\d{1,4})\b", cleaned):
+    # Strip explicit full dates (`04/12/2026`, `5/23/2025`, `2025/05/23`) and hyphenated scores (`7-5`)
+    cleaned = re.sub(r"\b\d{1,4}\s*/\s*\d{1,2}\s*/\s*\d{2,4}\b", " ", joined)
+    cleaned = re.sub(r"\b\d{1,3}\s*-\s*\d{1,3}\b", " ", cleaned)
+    for m in re.finditer(r"(?<![0-9/-])(\d{1,4})\s*/\s*(\d{1,4})(?![0-9/-])", cleaned):
         raw_num, raw_den = m.group(1), m.group(2)
-        num, den = int(raw_num), int(raw_den)
-        if not (1 <= num <= den <= 2050):
+        parsed_pair = validate_serial_stamp_token(f"{raw_num}/{raw_den}")
+        if parsed_pair is None:
             continue
         ctx_around = cleaned[max(0, m.start() - 22) : min(len(cleaned), m.end() + 22)].upper()
         # Reject dates, heights (e.g. 6/2), and batting/pitching stat lines in context
@@ -5065,27 +5096,167 @@ def _parse_serial_denominator_from_lines(lines: list[str]) -> Optional[str]:
             for k in (
                 "BORN", "DATE", "DOB", "HT", "HEIGHT", "FT", "WT", "WEIGHT",
                 "BATTING", "AT THE PLATE", "H/AB", "AVG", "RBI", "HR", "SB", "BB", "SO", "IP", "ER", "W-L",
-                "CLUB", "SEASON", "STEAL", "HOMER", "GAME",
+                "CLUB", "SEASON", "STEAL", "HOMER", "GAME", "SCORE", "FINAL",
             )
         ):
             continue
-        # Reject heights like 5/10, 5/11, 6/0..6/9, 7/0..7/3 unless zero-padded (e.g. 006/010)
-        if num in (5, 6, 7) and 0 <= den <= 11 and len(raw_num) == 1 and not raw_den.startswith("0"):
-            continue
-        # Reject baseball milestone ratios like 20/20, 30/30, 40/40, 50/50 unless zero-padded or 1/1
-        if num == den and den in (10, 15, 20, 25, 30, 40, 50) and not raw_num.startswith("0"):
-            continue
-        # Reject month/day pairs (e.g. 3/11, 03/11, 5/14) regardless of zero-padding unless denominator is a known hobby print run
-        if 1 <= num <= 12 and 1 <= den <= 31 and den not in (1, 5, 10, 15, 25):
-            continue
-        # Allow Gold year-numbered stamps (e.g. 0412/2026, 42/2025, 1845/2026) while rejecting 4/2026 month/year fragments
-        if den in (2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027):
-            if len(raw_num) >= 3 or raw_num.startswith("0") or num >= 13:
-                return str(den)
-            continue
-        if den in _COMMON_PRINT_RUN_DENOMS or (den >= 32 and len(raw_num) == len(raw_den) and raw_num.startswith("0")):
-            return str(den)
+        return str(parsed_pair[1])
     return None
+
+
+def enforce_checklist_attribute_compatibility(
+    card_row: Mapping[str, Any],
+    *,
+    checklist_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    checklist_df: Optional[Any] = None,
+    detected_serial: str = "",
+    ocr_auto_signal: bool = False,
+    ocr_relic_signal: bool = False,
+) -> dict[str, Any]:
+    """
+    Checklist Compatibility Guard for Card ID & Reprocess:
+    OCR/heuristic auto, relic, or serial detections MUST NEVER stamp `Is_Auto=True`,
+    `Is_Relic=True`, or a slash `Print_Run` onto a card when `(Set, Card_Number)` has
+    no matching auto/relic/serial-numbered entry on the checklist.
+    Keeps checklist attributes clean and attaches non-destructive `ocr_signal_conflict` notes.
+    """
+    from Core.database import (
+        derive_canonical_attributes_from_checklist_row,
+        resolve_checklist_attributes,
+    )
+
+    set_s = str(card_row.get("Set") or "").strip()
+    cnum_s = str(card_row.get("Card_Number") or card_row.get("Card Number") or "").strip().lstrip("#")
+    sub_s = str(card_row.get("Subset_Parallel") or card_row.get("Subset") or "Base").strip() or "Base"
+
+    chk_resolved = resolve_checklist_attributes(set_s, cnum_s, sub_s, checklist_df=checklist_df)
+    rows_pool: list[dict[str, Any]] = [dict(r) for r in (checklist_rows or ()) if isinstance(r, Mapping)]
+    if not rows_pool and checklist_df is not None and not getattr(checklist_df, "empty", True):
+        try:
+            c_col = checklist_df["Card Number"].fillna("").astype(str).str.strip().str.lstrip("#").str.lower()
+            s_col = checklist_df["Set"].fillna("").astype(str).map(normalize_set_name)
+            m_rows = checklist_df[(s_col == normalize_set_name(set_s)) & (c_col == cnum_s.lower())]
+            rows_pool = m_rows.to_dict(orient="records")
+        except Exception:
+            rows_pool = []
+
+    has_chk_auto = bool(chk_resolved.get("Is_Auto"))
+    has_chk_relic = bool(chk_resolved.get("Is_Relic"))
+    chk_prs: set[str] = set()
+    if chk_resolved.get("Print_Run"):
+        chk_prs.add(format_print_run(chk_resolved["Print_Run"]))
+    for rr in rows_pool:
+        der = derive_canonical_attributes_from_checklist_row(rr, set_name=set_s)
+        if der["Is_Auto"]:
+            has_chk_auto = True
+        if der["Is_Relic"]:
+            has_chk_relic = True
+        if der["Print_Run"]:
+            chk_prs.add(format_print_run(der["Print_Run"]))
+
+    conflicts: list[str] = []
+    det_pr_clean = format_print_run(detected_serial or "")
+    row_pr_clean = format_print_run(card_row.get("Print_Run") or card_row.get("Print Run") or "")
+
+    # Never allow unverified OCR serial to stamp a slash Print_Run when checklist has no matching serial entry
+    final_pr = chk_resolved.get("Print_Run") or ""
+    if det_pr_clean:
+        if det_pr_clean in chk_prs:
+            final_pr = det_pr_clean
+        elif chk_resolved.get("found"):
+            conflicts.append(f"OCR serial '{det_pr_clean}' rejected (not in checklist for #{cnum_s})")
+        elif row_pr_clean and validate_serial_stamp_token(f"1/{row_pr_clean.lstrip('/')}") is not None:
+            final_pr = row_pr_clean
+
+    final_auto = bool(chk_resolved.get("Is_Auto")) if chk_resolved.get("found") else False
+    if ocr_auto_signal and not has_chk_auto and chk_resolved.get("found"):
+        conflicts.append(f"OCR auto signal ignored (checklist #{cnum_s} has no Auto entry)")
+
+    final_relic = bool(chk_resolved.get("Is_Relic")) if chk_resolved.get("found") else False
+    if ocr_relic_signal and not has_chk_relic and chk_resolved.get("found"):
+        conflicts.append(f"OCR relic signal ignored (checklist #{cnum_s} has no Relic entry)")
+
+    return {
+        "Print_Run": final_pr,
+        "Is_Auto": final_auto,
+        "Auto_Type": str(chk_resolved.get("Auto_Type") or "") if final_auto else "",
+        "Is_Relic": final_relic,
+        "Relic_Type": str(chk_resolved.get("Relic_Type") or "") if final_relic else "",
+        "Is_Rookie": bool(chk_resolved.get("Is_Rookie")),
+        "Attributes": str(chk_resolved.get("Attributes") or card_row.get("Attributes") or ""),
+        "ocr_signal_conflict": conflicts,
+    }
+
+
+def record_attribute_training_label(
+    card_row: Mapping[str, Any],
+    *,
+    confirmed_attributes: Optional[Mapping[str, Any]] = None,
+    source: str = "guided_review",
+    enabled: Optional[bool] = None,
+    training_file: Optional[Path | str] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Opt-in lightweight training-sample logger (`Cache/Training_Data/attribute_labels.jsonl`)
+    whenever a user confirms a real Auto, Relic, or Serial-Numbered card.
+    """
+    if enabled is False:
+        return None
+    if enabled is None:
+        try:
+            from Core.settings_backup import load_ui_preferences
+
+            prefs = load_ui_preferences()
+            if prefs.get("capture_attribute_training_labels") is False:
+                return None
+        except Exception:
+            pass
+
+    merged = dict(card_row)
+    if isinstance(confirmed_attributes, Mapping):
+        merged.update(dict(confirmed_attributes))
+
+    is_auto = str(merged.get("Is_Auto") or "").strip().lower() in ("true", "1", "yes")
+    is_relic = str(merged.get("Is_Relic") or "").strip().lower() in ("true", "1", "yes")
+    pr_s = format_print_run(merged.get("Print Run") or merged.get("Print_Run") or "")
+    if not (is_auto or is_relic or pr_s):
+        return None
+
+    import Core.config as _cfg
+    from datetime import timezone
+
+    if training_file is not None:
+        target = Path(training_file)
+    else:
+        test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
+        if test_vault_env and not _cfg._is_temp_override_path(_cfg.get_live_base_dir()):
+            target = Path(test_vault_env) / "Training_Data" / "attribute_labels.jsonl"
+        else:
+            target = _cfg.resolve_sandbox_write_path(_cfg.get_live_base_dir() / "Cache" / "Training_Data" / "attribute_labels.jsonl")
+
+    target = _cfg.assert_sandbox_write_allowed(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source": str(source or "guided_review"),
+        "sku": str(merged.get("SKU") or "").strip(),
+        "set": str(merged.get("Set") or "").strip(),
+        "subset": str(merged.get("Subset_Parallel") or merged.get("Subset") or "Base").strip(),
+        "card_number": str(merged.get("Card Number") or merged.get("Card_Number") or "").strip().lstrip("#"),
+        "player": str(merged.get("Player") or "").strip(),
+        "is_auto": is_auto,
+        "auto_type": str(merged.get("Auto_Type") or "").strip(),
+        "is_relic": is_relic,
+        "relic_type": str(merged.get("Relic_Type") or "").strip(),
+        "print_run": pr_s,
+        "front_file": str(merged.get("Front_File") or "").strip(),
+        "back_file": str(merged.get("Back_File") or "").strip(),
+    }
+    lock_p = target.with_suffix(".jsonl.lock")
+    with _cfg.interprocess_file_lock(lock_p, timeout=10.0):
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
 
 
 def extract_stamped_serial_print_run(
