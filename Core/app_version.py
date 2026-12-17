@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.29.0-beta.16"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.1"
 DEFAULT_FALLBACK_DATE = "2026-12-16"
 DEFAULT_FALLBACK_TITLE = (
-    "Phase A–D + Pre-Prod Polish: Backend Stability, Capability-Scoped Proxy Health & Daily Log Digest, Sandbox Read-Through & Drive Isolation, Snapshot Debounce, Cold-Boot Unblocking & Nav-Rail Paint Palette"
+    "Valuation Engine v2 Phase 1: SQLite v2 Schema, 5-Factor Calibrated IVal, Dual Ranges & 3-Tier List Prices, GYR Pop-Dilution, Portfolio-Balanced Floors & SlabSquatch ETL"
 )
 
 _PRE_STAGE_RANKS = {

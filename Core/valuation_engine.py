@@ -388,7 +388,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_scarcity_set ON scarcity_sales_anchors(set_norm);
         """
     )
-    _valuation_store.ensure_active_market_schema(conn)
+    _valuation_store.ensure_v2_valuation_schema(conn)
 
 
 # ==============================================================================

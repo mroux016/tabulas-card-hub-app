@@ -3,6 +3,24 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.1",
+      "date": "2026-12-16",
+      "title": "Valuation Engine v2 Phase 1: SQLite v2 Schema, 5-Factor Calibrated IVal, Dual Ranges & 3-Tier List Prices, GYR Pop-Dilution, Portfolio-Balanced Floors & SlabSquatch ETL",
+      "summary": "Phase 1 of Valuation Engine v2 (v0.30.0-beta.1): adds idempotent SQLite v2 schema & additive card_valuation_audit migration, independent 5-factor calibrated IVal, separate completed_sales_range & current_listings_range with explicit 3-tier list prices and 0% STR stale-comp bridging, tiered eBay $0.30/$0.40 fees, GYR pop-dilution risk distinct from Low-Gem Pop Trap with < 7.0 grade guard, cross-subsidized Dynamic Portfolio-Balanced Floors, and automated SlabSquatch .xlsx/.csv ETL, watched-folder SHA-256 deduplication & RSS feed hook.",
+      "sections": {
+        "Features & Improvements": [
+          "SQLite v2 Schema & Idempotent Migration (Core/valuation_store.py, Core/valuation_engine.py): Added `ensure_v2_valuation_schema(conn)` creating `player_thesaurus_clusters`, `player_benchmark_medians`, `ai_token_budget_ledger`, and `slab_squatch_ingest_log` under WAL mode (`busy_timeout=5000`), plus additive `PRAGMA table_info` + `ALTER TABLE` columns on `card_valuation_audit` and `has_slabsquatch_source_hash` / `record_slabsquatch_ingest` / `list_slabsquatch_ingests` helpers.",
+          "Independent 5-Factor Calibrated IVal & Tiered eBay Fees (Core/pricing_policy.py): Implemented `compute_calibrated_ival()` (brand tier secondary medians, sub-linear print-run scarcity via serial/pack_odds_engine/tier defaults, On-Card/Cut/Sticker auto & Game-Used/Player-Worn/Event-Worn/Unassociated relic & role multipliers with `gamma` compounding and serial-chase flags, role-dampened `player_index`, and gem-rate-scaled `condition_multiplier` across PSA/BGS/SGC/CGC), `calculate_ebay_order_fee()` ($0.30 <= $10.00 / $0.40 > $10.00), and `normalize_venue_comp_price()` (Goldin 22%, Fanatics/PWCC/Heritage 20%, Alt 6%, MySlabs 2%).",
+          "Unified Dual-Range Valuation Math, GYR Pop-Dilution & < 7.0 Grade Guard (Core/pricing_policy.py): Implemented `compute_valuation_math()` with separate `completed_sales_range` and `current_listings_range`, `str_pct` & `liquidity_tier` (HIGH/MODERATE/ILLIQUID), explicit 3-tier list prices (`quick_liquidation_usd`, `market_clearing_bin_obo_usd`, `patient_breakout_ask_usd`) with 0% STR stale-comp bridging, `compute_gyr_and_pop_dilution()` (`gyr_ratio` + `pop_dilution_risk` distinct from Low-Gem `Pop Trap`), `< 7.0` pre-grade EV guard, optional DugoutVault cache fee resolution, and all 14 canonical CSV columns.",
+          "Dynamic Portfolio-Balanced Floor (Core/pricing_policy.py): Implemented `compute_portfolio_balanced_floors()` pooling surplus profit from higher-value hits (>= $5.00 / parallels / autos / serials / slabs) to cross-subsidize amortized COGS/overhead on sub-$1.00 raw base commons so commons clear at market/bundle floors.",
+          "Automated SlabSquatch .xlsx/.csv ETL, Watched Folder & RSS Hook (Core/pack_odds_engine.py, Core/maintenance_scheduler.py): Added `parse_slabsquatch_spreadsheet()`, `ingest_pack_odds_file()`, `scan_and_ingest_slabsquatch_folder()` (`Data/Checklists_and_Resources/SlabSquatch_Imports/`, SHA-256 deduplicated and wired into `refresh_pack_odds`), and isolated-safe `check_slabsquatch_rss_feed()`."
+        ],
+        "Tests": [
+          "Phase 1 Valuation Math & ETL Suite (tests/test_v030_valuation_math_and_etl.py): Added 6 isolated tests covering SQLite v2 migration, 5-factor IVal, dual ranges + 0% STR bridge + venue/eBay fees + GYR, < 7.0 grade guard, portfolio cross-subsidy, and SlabSquatch .xlsx/.csv ETL + watched-folder SHA-256 dedup + mocked RSS alerts; all 51 tests across Phase 1 and existing valuation/pack-odds/scheduler suites pass."
+        ]
+      }
+    },
+    {
       "version": "0.29.0-beta.16",
       "date": "2026-12-16",
       "title": "Phase A–D + Pre-Prod Polish: Backend Stability, Capability-Scoped Proxy Health & Daily Log Digest, Sandbox Read-Through & Drive Isolation, Snapshot Debounce, Cold-Boot Unblocking & Nav-Rail Paint Palette",

@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.29.0-beta.16";
+const APP_VERSION = "0.30.0-beta.1";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {

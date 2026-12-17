@@ -22,6 +22,7 @@ from collections import OrderedDict
 import csv
 from datetime import datetime
 from difflib import SequenceMatcher
+import hashlib
 import io
 import json
 import math
@@ -30,7 +31,8 @@ from pathlib import Path
 import re
 from statistics import median
 import threading
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Union
+import xml.etree.ElementTree as ET
 
 import Core.config as _cfg
 
@@ -166,6 +168,18 @@ def get_pack_odds_csv_path(store_path: Optional[Path | str] = None) -> Path:
     return get_pack_odds_json_path(store_path).with_suffix(".csv")
 
 
+def get_slabsquatch_imports_dir(imports_dir: Optional[Path | str] = None) -> Path:
+    """Resolves `Data/Checklists_and_Resources/SlabSquatch_Imports` dynamically via `Core.config`."""
+    if imports_dir is not None:
+        return Path(imports_dir)
+    cfg_dir = Path(getattr(_cfg, "CHECKLIST_DIR", _ORIG_CHECKLIST_DIR))
+    if cfg_dir != _ORIG_CHECKLIST_DIR:
+        return cfg_dir / "SlabSquatch_Imports"
+    return _cfg.resolve_sandbox_write_path(
+        _cfg.get_live_base_dir() / "Data" / "Checklists_and_Resources" / "SlabSquatch_Imports"
+    )
+
+
 def _empty_store() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -246,6 +260,7 @@ def save_pack_odds_store(
         "Odds_By_Format",
         "Source",
         "Updated_At",
+        "Format_EV_Summary",
     ]
     csv_rows: list[dict[str, Any]] = []
     for set_key in sorted(out_store["sets"].keys()):
@@ -254,6 +269,8 @@ def save_pack_odds_store(
             continue
         set_disp = str(set_rec.get("set_name") or set_key)
         set_upd = str(set_rec.get("updated_at") or now_iso)
+        fmt_ev_map = set_rec.get("format_ev") if isinstance(set_rec.get("format_ev"), dict) else {}
+        fmt_ev_str = "; ".join(f"{k}: {v}" for k, v in sorted(fmt_ev_map.items())) if fmt_ev_map else ""
         subs_map = set_rec.get("subsets") or {}
         ordered_subs = sorted(
             (s for s in subs_map.values() if isinstance(s, dict)),
@@ -273,6 +290,7 @@ def save_pack_odds_store(
                 "Odds_By_Format": odds_str,
                 "Source": str(sub_rec.get("source") or set_rec.get("source") or ""),
                 "Updated_At": set_upd,
+                "Format_EV_Summary": fmt_ev_str,
             })
 
     buf = io.StringIO()
@@ -1344,10 +1362,578 @@ def refresh_all_pack_odds(
     }
 
 
+# ==============================================================================
+# 6. SLABSQUATCH .XLSX / .CSV ETL, WATCHED FOLDER & RSS HOOK (v0.30.0)
+# ==============================================================================
+def _coerce_source_bytes(source: Union[str, Path, bytes]) -> tuple[bytes, str]:
+    if isinstance(source, (bytes, bytearray)):
+        return bytes(source), ""
+    if isinstance(source, Path):
+        return source.read_bytes(), source.name
+    if isinstance(source, str):
+        cand = Path(source)
+        try:
+            if cand.exists() and cand.is_file():
+                return cand.read_bytes(), cand.name
+        except OSError:
+            pass
+        return source.encode("utf-8"), ""
+    return b"", ""
+
+
+def _parse_int_or_none(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = re.sub(r"[^0-9.\-]", "", str(val).replace("~", "").replace(",", "").strip())
+    if not s or s in (".", "-", "-."):
+        return None
+    try:
+        v = int(round(float(s)))
+        return v if v > 0 else None
+    except Exception:
+        return None
+
+
+def _parse_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = re.sub(r"[^0-9.\-]", "", str(val).replace("$", "").replace(",", "").strip())
+    if not s or s in (".", "-", "-."):
+        return None
+    try:
+        v = float(s)
+        return round(v, 4) if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _detect_sheet_columns(headers: list[str]) -> dict[str, Any]:
+    col_map: dict[str, Any] = {
+        "subset": None,
+        "print_run": None,
+        "serial_max": None,
+        "card_count": None,
+        "odds_cols": {},
+        "ev_cols": {},
+    }
+    for idx, raw_h in enumerate(headers):
+        h = _clean_label(raw_h).lower()
+        if not h:
+            continue
+        if col_map["subset"] is None and any(k in h for k in ("subset", "parallel", "insert", "card type", "variation", "name")):
+            col_map["subset"] = idx
+            continue
+        if col_map["print_run"] is None and any(k in h for k in ("est print run", "est_print_run", "print run", "print_run", "copies", "per card")):
+            col_map["print_run"] = idx
+            continue
+        if col_map["serial_max"] is None and any(k in h for k in ("serial", "numbered", "cap", "/#")):
+            col_map["serial_max"] = idx
+            continue
+        if col_map["card_count"] is None and any(k in h for k in ("card count", "card_count", "checklist size", "cards in set")):
+            col_map["card_count"] = idx
+            continue
+
+        # Check Format EV / Hit Rate / Cost-per-Auto columns BEFORE plain format odds
+        if any(k in h for k in ("cost per auto", "cost_per_auto", "hit rate", "hit_rate", "box ev", "format ev", "box price", "autos per box", "ev")):
+            col_map["ev_cols"][idx] = _clean_label(raw_h)
+            continue
+
+        # Match Format Odds columns (e.g. "Hobby", "Jumbo Odds", "Blaster 1:X")
+        for alias, canon in _FORMAT_ALIASES.items():
+            if re.search(rf"\b{re.escape(alias)}\b", h):
+                col_map["odds_cols"][idx] = canon
+                break
+
+    if col_map["subset"] is None and headers:
+        col_map["subset"] = 0
+    return col_map
+
+
+def parse_slabsquatch_spreadsheet(
+    source: Union[str, Path, bytes],
+    *,
+    filename: str = "",
+    set_name: str = "",
+    checklist_subsets: Optional[Iterable[str]] = None,
+) -> dict[str, Any]:
+    """
+    Parses SlabSquatch breakdowns from `.xlsx`, `.csv`, `.pdf`, or `.txt`/Markdown:
+      - Auto-detects Subset/Parallel, Est Print Run, Serial Cap, Format Odds,
+        Hit Rates, and Cost-Per-Auto / Format EV benchmarks.
+      - Derives missing print runs via `compute_derived_print_runs()` and ranks via `assign_rarity_ranks()`.
+    """
+    raw_bytes, detected_name = _coerce_source_bytes(source)
+    eff_filename = _clean_label(filename or detected_name)
+    ext = Path(eff_filename).suffix.lower() if eff_filename else ""
+
+    eff_set = _clean_label(set_name)
+    if not eff_set and eff_filename:
+        stem_clean = Path(eff_filename).stem.replace("_", " ").replace("-", " ")
+        stem_clean = re.sub(r"\b(?:slabsquatch|print\s*runs?|pack\s*odds)\b", "", stem_clean, flags=re.IGNORECASE)
+        eff_set = _clean_label(stem_clean)
+    eff_set = eff_set or "Unknown Set"
+
+    if not ext and raw_bytes.lstrip().startswith(b"%PDF"):
+        ext = ".pdf"
+    elif not ext and raw_bytes[:2] == b"PK":
+        ext = ".xlsx"
+
+    if ext == ".pdf":
+        lines = extract_pdf_lines(raw_bytes)
+        if _detect_pdf_source_type(lines, source_type="auto") == "topps_odds":
+            res = parse_topps_odds_pdf(raw_bytes, set_name=eff_set, checklist_subsets=checklist_subsets)
+        else:
+            res = parse_print_run_guide_pdf(raw_bytes, set_name=eff_set, checklist_subsets=checklist_subsets)
+        res.setdefault("format_ev", {})
+        res["source"] = "slabsquatch_etl"
+        return res
+
+    if ext in (".txt", ".md"):
+        res = parse_print_run_guide_pdf(
+            raw_bytes.decode("utf-8-sig", errors="replace"),
+            set_name=eff_set,
+            checklist_subsets=checklist_subsets,
+        )
+        res.setdefault("format_ev", {})
+        res["source"] = "slabsquatch_etl"
+        return res
+
+    # Tabular extraction (.xlsx or .csv)
+    tables: list[tuple[str, list[list[Any]]]] = []
+    if ext == ".xlsx":
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        try:
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                rows_raw = [[cell for cell in row] for row in ws.iter_rows(values_only=True)]
+                if rows_raw:
+                    tables.append((sheet_name, rows_raw))
+        finally:
+            wb.close()
+    else:
+        txt = raw_bytes.decode("utf-8-sig", errors="replace")
+        reader = csv.reader(io.StringIO(txt))
+        rows_raw = [list(r) for r in reader if any(str(c or "").strip() for c in r)]
+        if rows_raw:
+            tables.append(("csv", rows_raw))
+
+    parsed_rows: dict[str, dict[str, Any]] = {}
+    format_ev: dict[str, Any] = {}
+
+    for sheet_name, tbl_rows in tables:
+        # Find header row (first row with >= 2 non-empty cells)
+        hdr_idx = 0
+        for r_i, row in enumerate(tbl_rows[:10]):
+            if sum(1 for c in row if _clean_label(c)) >= 2:
+                hdr_idx = r_i
+                break
+        if hdr_idx >= len(tbl_rows):
+            continue
+        headers = [_clean_label(c) for c in tbl_rows[hdr_idx]]
+        col_map = _detect_sheet_columns(headers)
+
+        # Sheet-level Format EV summary tab (e.g. sheet named "Format EV" or "Box EV")
+        is_ev_sheet = any(k in sheet_name.lower() for k in ("ev", "summary", "box", "cost"))
+        if is_ev_sheet and col_map["ev_cols"] and len(col_map["odds_cols"]) == 0:
+            for row in tbl_rows[hdr_idx + 1 :]:
+                if not row or not _clean_label(row[0]):
+                    continue
+                fmt_label = _normalize_format_name(str(row[0]))
+                ev_entry: dict[str, Any] = {}
+                for c_idx, c_hdr in col_map["ev_cols"].items():
+                    if c_idx < len(row) and row[c_idx] is not None and _clean_label(row[c_idx]):
+                        num_v = _parse_float_or_none(row[c_idx])
+                        ev_entry[c_hdr] = num_v if num_v is not None else _clean_label(row[c_idx])
+                if ev_entry:
+                    format_ev[fmt_label] = ev_entry
+            continue
+
+        for row in tbl_rows[hdr_idx + 1 :]:
+            sub_idx = col_map["subset"]
+            if sub_idx is None or sub_idx >= len(row):
+                continue
+            raw_sub = _clean_label(row[sub_idx])
+            if not raw_sub:
+                continue
+
+            s_max = (
+                _parse_int_or_none(row[col_map["serial_max"]])
+                if col_map["serial_max"] is not None and col_map["serial_max"] < len(row)
+                else None
+            )
+            if s_max is None:
+                s_max = extract_serial_max(raw_sub)
+
+            est_pr = (
+                _parse_int_or_none(row[col_map["print_run"]])
+                if col_map["print_run"] is not None and col_map["print_run"] < len(row)
+                else None
+            )
+            card_cnt = (
+                _parse_int_or_none(row[col_map["card_count"]])
+                if col_map["card_count"] is not None and col_map["card_count"] < len(row)
+                else None
+            )
+
+            odds_by_fmt: dict[str, float] = {}
+            for c_idx, fmt_canon in col_map["odds_cols"].items():
+                if c_idx >= len(row) or row[c_idx] is None:
+                    continue
+                cell_s = _clean_label(row[c_idx])
+                if not cell_s:
+                    continue
+                denom = parse_odds_ratio(cell_s)
+                if denom is None:
+                    denom = _parse_float_or_none(cell_s)
+                if denom is not None and denom > 0:
+                    odds_by_fmt[fmt_canon] = denom
+
+            row_ev: dict[str, Any] = {}
+            for c_idx, c_hdr in col_map["ev_cols"].items():
+                if c_idx < len(row) and row[c_idx] is not None and _clean_label(row[c_idx]):
+                    num_v = _parse_float_or_none(row[c_idx])
+                    row_ev[c_hdr] = num_v if num_v is not None else _clean_label(row[c_idx])
+            if row_ev:
+                format_ev[raw_sub] = row_ev
+
+            clean_sub_label = re.sub(r"\s*#\s*/\s*\d+|\s*/\s*\d+\b", "", raw_sub).strip(" -:") or raw_sub
+            matched_name = match_subset_to_checklist(clean_sub_label, checklist_subsets=checklist_subsets)
+            key_cf = matched_name.casefold()
+            entry = parsed_rows.setdefault(
+                key_cf,
+                {
+                    "subset_name": matched_name,
+                    "subset_family": infer_subset_family(matched_name),
+                    "subset_tier": infer_subset_tier(matched_name, s_max),
+                    "odds_by_format": {},
+                    "est_print_run": est_pr,
+                    "serial_max": s_max,
+                    "card_count": card_cnt or 350,
+                    "source": "slabsquatch_etl",
+                },
+            )
+            if est_pr is not None:
+                entry["est_print_run"] = est_pr
+            if s_max is not None and (entry["serial_max"] is None or s_max < entry["serial_max"]):
+                entry["serial_max"] = s_max
+                entry["subset_tier"] = infer_subset_tier(matched_name, s_max)
+            entry["odds_by_format"].update(odds_by_fmt)
+
+    derived_list, total_packs = compute_derived_print_runs(list(parsed_rows.values()))
+    ranked = assign_rarity_ranks(derived_list)
+    subsets_out: dict[str, dict[str, Any]] = {}
+    for item in ranked:
+        item.pop("card_count", None)
+        subsets_out[str(item["subset_name"]).casefold()] = item
+
+    return {
+        "set_name": eff_set,
+        "source": "slabsquatch_etl",
+        "pack_configs": {},
+        "total_packs_by_format": total_packs,
+        "format_ev": format_ev,
+        "subsets": subsets_out,
+    }
+
+
+def ingest_pack_odds_file(
+    source: Union[str, Path, bytes],
+    *,
+    filename: str = "",
+    set_name: str = "",
+    source_type: str = "auto",
+    checklist_subsets: Optional[Iterable[str]] = None,
+    store_path: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    Unified SlabSquatch & Pack Odds ETL dispatcher (`.xlsx`, `.csv`, `.pdf`, `.txt`, `.md`)
+    with SHA-256 deduplication in `slab_squatch_ingest_log`.
+    """
+    from Core.valuation_store import has_slabsquatch_source_hash, record_slabsquatch_ingest
+
+    raw_bytes, detected_name = _coerce_source_bytes(source)
+    eff_filename = _clean_label(filename or detected_name)
+    source_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    eff_set = _clean_label(set_name)
+    if not eff_set and eff_filename:
+        stem_clean = Path(eff_filename).stem.replace("_", " ").replace("-", " ")
+        stem_clean = re.sub(r"\b(?:slabsquatch|print\s*runs?|pack\s*odds)\b", "", stem_clean, flags=re.IGNORECASE)
+        eff_set = _clean_label(stem_clean)
+    eff_set = eff_set or "Unknown Set"
+
+    if not force and has_slabsquatch_source_hash(source_hash, db_path=db_path):
+        return {
+            "success": True,
+            "skipped_duplicate": True,
+            "source_hash": source_hash,
+            "source_name": eff_filename or "inline",
+            "set_name": eff_set,
+            "subsets_updated": 0,
+            "message": f"Skipped duplicate SlabSquatch source '{eff_filename or eff_set}' (SHA-256 match).",
+        }
+
+    ext = Path(eff_filename).suffix.lower() if eff_filename else ""
+    known_subs, _ = _get_checklist_subsets_for_set(eff_set)
+    eff_subs = list(checklist_subsets) if checklist_subsets is not None else known_subs
+
+    if ext in (".xlsx", ".csv") or source_type in ("slabsquatch_xlsx", "slabsquatch_csv", "spreadsheet"):
+        parsed = parse_slabsquatch_spreadsheet(
+            raw_bytes,
+            filename=eff_filename or f"{eff_set}{ext or '.csv'}",
+            set_name=eff_set,
+            checklist_subsets=eff_subs,
+        )
+    else:
+        parsed = parse_slabsquatch_spreadsheet(
+            raw_bytes,
+            filename=eff_filename or f"{eff_set}.txt",
+            set_name=eff_set,
+            checklist_subsets=eff_subs,
+        )
+
+    store = load_pack_odds_store(store_path=store_path)
+    sets_map = store.setdefault("sets", {})
+    set_key = eff_set.casefold()
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    existing_set = sets_map.get(set_key) if isinstance(sets_map.get(set_key), dict) else {}
+    merged_subs: dict[str, dict[str, Any]] = dict(existing_set.get("subsets") or {})
+    merged_packs: dict[str, int] = dict(existing_set.get("pack_configs") or {})
+    merged_packs.update(parsed.get("pack_configs") or {})
+    merged_ev: dict[str, Any] = dict(existing_set.get("format_ev") or {})
+    merged_ev.update(parsed.get("format_ev") or {})
+
+    new_subs = parsed.get("subsets") or {}
+    anchors_derived = 0
+    for sk, s_rec in new_subs.items():
+        prev_s = merged_subs.get(sk) if isinstance(merged_subs.get(sk), dict) else {}
+        combined_odds = dict(prev_s.get("odds_by_format") or {})
+        combined_odds.update(s_rec.get("odds_by_format") or {})
+        if s_rec.get("est_print_run") is not None:
+            anchors_derived += 1
+        merged_subs[sk] = {
+            "subset_name": s_rec.get("subset_name") or prev_s.get("subset_name") or sk,
+            "subset_family": s_rec.get("subset_family") or prev_s.get("subset_family") or infer_subset_family(sk),
+            "subset_tier": int(s_rec.get("subset_tier") if s_rec.get("subset_tier") is not None else prev_s.get("subset_tier", 1)),
+            "odds_by_format": combined_odds,
+            "est_print_run": s_rec.get("est_print_run") if s_rec.get("est_print_run") is not None else prev_s.get("est_print_run"),
+            "rarity_rank": int(s_rec.get("rarity_rank") or prev_s.get("rarity_rank") or 1),
+            "serial_max": s_rec.get("serial_max") if s_rec.get("serial_max") is not None else prev_s.get("serial_max"),
+            "source": s_rec.get("source") or parsed.get("source") or "slabsquatch_etl",
+        }
+
+    ranked_all = assign_rarity_ranks(list(merged_subs.values()))
+    final_subs = {str(it["subset_name"]).casefold(): it for it in ranked_all}
+
+    set_entry: dict[str, Any] = {
+        "set_name": eff_set,
+        "source": parsed.get("source") or "slabsquatch_etl",
+        "updated_at": now_iso,
+        "pack_configs": merged_packs,
+        "subsets": final_subs,
+    }
+    if merged_ev:
+        set_entry["format_ev"] = merged_ev
+    if parsed.get("total_packs_by_format"):
+        set_entry["total_packs_by_format"] = parsed["total_packs_by_format"]
+    sets_map[set_key] = set_entry
+
+    save_pack_odds_store(store, store_path=store_path)
+
+    yr_m = re.search(r"\b(19\d{2}|20\d{2})\b", eff_set)
+    rel_year = int(yr_m.group(1)) if yr_m else None
+    record_slabsquatch_ingest(
+        eff_filename or eff_set,
+        source_hash,
+        eff_set,
+        release_year=rel_year,
+        subsets_parsed=len(new_subs),
+        anchors_derived=anchors_derived,
+        status="completed",
+        summary={"format_ev_keys": sorted(merged_ev.keys()), "total_subsets": len(final_subs)},
+        db_path=db_path,
+    )
+
+    return {
+        "success": True,
+        "skipped_duplicate": False,
+        "source_hash": source_hash,
+        "source_name": eff_filename or "inline",
+        "set_name": eff_set,
+        "subsets_updated": len(new_subs),
+        "total_subsets": len(final_subs),
+        "anchors_derived": anchors_derived,
+        "format_ev": merged_ev,
+        "sample": ranked_all[:8],
+        "message": f"Ingested {len(new_subs)} subset(s) for '{eff_set}' via SlabSquatch ETL.",
+    }
+
+
+def scan_and_ingest_slabsquatch_folder(
+    *,
+    imports_dir: Optional[Path | str] = None,
+    store_path: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    Scans `Data/Checklists_and_Resources/SlabSquatch_Imports/` for `.xlsx`, `.csv`,
+    `.pdf`, `.txt`, and `.md` files and ingests new ones (SHA-256 deduplicated).
+    """
+    target_dir = get_slabsquatch_imports_dir(imports_dir)
+    if not target_dir.is_dir():
+        return {
+            "success": True,
+            "imports_dir": str(target_dir),
+            "files_scanned": 0,
+            "files_ingested": 0,
+            "files_skipped_duplicate": 0,
+            "errors": [],
+            "results": [],
+        }
+
+    allowed_exts = {".xlsx", ".csv", ".pdf", ".txt", ".md"}
+    files = sorted(
+        p for p in target_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in allowed_exts and not p.name.startswith("~$")
+    )
+
+    ingested = 0
+    skipped = 0
+    errors: list[str] = []
+    results: list[dict[str, Any]] = []
+
+    for fpath in files:
+        try:
+            res = ingest_pack_odds_file(
+                fpath,
+                filename=fpath.name,
+                store_path=store_path,
+                db_path=db_path,
+                force=force,
+            )
+            results.append(res)
+            if res.get("skipped_duplicate"):
+                skipped += 1
+            else:
+                ingested += 1
+        except Exception as exc:
+            errors.append(f"{fpath.name}: {exc}")
+
+    return {
+        "success": len(errors) == 0,
+        "imports_dir": str(target_dir),
+        "files_scanned": len(files),
+        "files_ingested": ingested,
+        "files_skipped_duplicate": skipped,
+        "errors": errors,
+        "results": results,
+    }
+
+
+def check_slabsquatch_rss_feed(
+    *,
+    feed_url: str = "https://slabsquatch.substack.com/feed",
+    known_links: Optional[Iterable[str]] = None,
+    state_path: Optional[Path | str] = None,
+    transport: Optional[Callable[..., Any]] = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """
+    Non-blocking SlabSquatch Substack RSS feed checker surfacing newly published set
+    breakdowns. Strictly skipped in isolated test mode (`TABULAS_TEST_VAULT_DIR`)
+    when no mock `transport` is supplied.
+    """
+    if transport is None and str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return {
+            "ok": True,
+            "skipped_isolated": True,
+            "feed_url": feed_url,
+            "entries": [],
+            "new_entries": [],
+            "alerts": [],
+        }
+
+    xml_text = ""
+    if transport is not None:
+        resp = transport({"source": "slabsquatch_rss", "method": "GET", "url": feed_url})
+        if isinstance(resp, Mapping):
+            xml_text = str(resp.get("xml") or resp.get("text") or resp.get("body") or "")
+        elif isinstance(resp, str):
+            xml_text = resp
+    else:
+        import requests
+
+        r = requests.get(
+            feed_url,
+            timeout=float(timeout or 10.0),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; TabulasCardHub/0.30)"},
+        )
+        r.raise_for_status()
+        xml_text = r.text or ""
+
+    entries: list[dict[str, str]] = []
+    if xml_text.strip():
+        root = ET.fromstring(xml_text.strip())
+        for item in root.findall(".//item"):
+            title = _clean_label(item.findtext("title") or "")
+            link = _clean_label(item.findtext("link") or "")
+            pub_date = _clean_label(item.findtext("pubDate") or "")
+            if title or link:
+                entries.append({"title": title, "link": link, "pub_date": pub_date})
+
+    seen_set = {_clean_label(u) for u in (known_links or ()) if _clean_label(u)}
+    resolved_state: Optional[Path] = Path(state_path) if state_path is not None else None
+    if resolved_state is not None and resolved_state.is_file():
+        try:
+            st_raw = json.loads(resolved_state.read_text(encoding="utf-8-sig"))
+            if isinstance(st_raw, Mapping):
+                for u in st_raw.get("seen_links") or ():
+                    if _clean_label(u):
+                        seen_set.add(_clean_label(u))
+        except Exception:
+            pass
+
+    new_entries = [e for e in entries if e["link"] not in seen_set]
+    alerts = [
+        {
+            "title": "New SlabSquatch Print-Run Breakdown",
+            "message": f"{e['title']} ({e['pub_date'] or 'New'})",
+            "link": e["link"],
+            "category": "Valuation",
+        }
+        for e in new_entries
+    ]
+
+    if resolved_state is not None and entries:
+        all_seen = sorted(seen_set | {e["link"] for e in entries if e["link"]})
+        resolved_state.parent.mkdir(parents=True, exist_ok=True)
+        _cfg.atomic_write_text(
+            resolved_state,
+            json.dumps({"seen_links": all_seen, "updated_at": datetime.now().isoformat(timespec="seconds")}, indent=2),
+            encoding="utf-8",
+        )
+
+    return {
+        "ok": True,
+        "skipped_isolated": False,
+        "feed_url": feed_url,
+        "entries": entries,
+        "new_entries": new_entries,
+        "alerts": alerts,
+    }
+
+
 __all__ = [
     "DEFAULT_PACK_CONFIGS",
     "SCHEMA_VERSION",
     "assign_rarity_ranks",
+    "check_slabsquatch_rss_feed",
     "clear_pack_odds_cache",
     "compute_derived_print_runs",
     "extract_pdf_lines",
@@ -1355,17 +1941,21 @@ __all__ = [
     "fetch_topps_odds_index",
     "get_pack_odds_csv_path",
     "get_pack_odds_json_path",
+    "get_slabsquatch_imports_dir",
     "get_set_pack_odds",
     "get_subset_rarity_info",
     "infer_subset_family",
     "infer_subset_tier",
+    "ingest_pack_odds_file",
     "ingest_uploaded_pdf",
     "load_pack_odds_store",
     "match_subset_to_checklist",
     "parse_odds_ratio",
     "parse_print_run_guide_pdf",
+    "parse_slabsquatch_spreadsheet",
     "parse_topps_odds_pdf",
     "rank_subsets_for_set",
     "refresh_all_pack_odds",
     "save_pack_odds_store",
+    "scan_and_ingest_slabsquatch_folder",
 ]

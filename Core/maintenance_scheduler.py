@@ -804,11 +804,20 @@ def _default_task_runner(
         return bool(res.get("ok")), str(res.get("message") or "Housekeeping complete.")
 
     if task_id == "refresh_pack_odds":
-        from Core.pack_odds_engine import refresh_all_pack_odds
+        from Core.pack_odds_engine import refresh_all_pack_odds, scan_and_ingest_slabsquatch_folder
+
+        etl_note = ""
+        try:
+            etl_res = scan_and_ingest_slabsquatch_folder()
+            ing_n = int((etl_res or {}).get("files_ingested", 0) or 0)
+            if ing_n > 0:
+                etl_note = f" (SlabSquatch ETL ingested {ing_n} file(s))"
+        except Exception:
+            etl_note = ""
 
         _emit("Refreshing Set_Pack_Odds.json & Set_Pack_Odds.csv...")
         res = refresh_all_pack_odds(fetch_online=False)
-        msg = str(res.get("message") or "Refreshed pack odds & card counts.")
+        msg = f"{str(res.get('message') or 'Refreshed pack odds & card counts.')}{etl_note}"
         _emit(msg)
         return bool(res.get("success", True)), msg
 
