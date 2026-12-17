@@ -2,6 +2,22 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.1] — 2026-12-16 — Valuation Engine v2 (Phases 1–4): Multi-Source Comps, SlabSquatch ETL & Watcher, Position-Locked Player Thesaurus, Gemini 4 Hydrogen/Neon Pipeline, REST API, Settings Backup, Classic-Runtime React UI & Edge-Case Benchmark Suite
+
+### Features & Improvements
+- **SQLite v2 Schema & Idempotent Migration (`Core/valuation_store.py`, `Core/valuation_engine.py`)**: Added `player_thesaurus_clusters`, `player_benchmark_medians`, `ai_token_budget_ledger`, and `slab_squatch_ingest_log` under WAL mode, plus additive v2 columns on `card_valuation_audit`.
+- **5-Factor Calibrated IVal, Dual Ranges, 3-Tier List Prices & Dynamic Portfolio Floor (`Core/pricing_policy.py`)**: Implemented `compute_calibrated_ival()`, separate `completed_sales_range` and `current_listings_range`, `str_pct` & `liquidity_tier`, 3-tier list prices with 0% STR stale-comp bridging, GYR pop-dilution risk, `< 7.0` pre-grade EV guard, tiered eBay `$0.30/$0.40` fees, Goldin/Fanatics/Heritage/PSA APR BP normalization, and `compute_portfolio_balanced_floors()`.
+- **Multi-Source Comps, Negative Filters, Hybrid SlabSquatch Watcher & Position-Locked Thesaurus (`Core/pack_odds_engine.py`, `Core/valuation_engine.py`, `Core/player_thesaurus.py`, `Core/maintenance_scheduler.py`)**: Added `build_negative_keywords()`, proxy rotation, `psacard.com` + DPAPI-gated CompSniper/CompsAPI `100/mo` fallbacks, dual-folder SlabSquatch scanning + 48h `pending_<slug>.json` reminders + `.txt` newsletter parsing, and strict 3-tier position-locked cross-player thesaurus.
+- **Gemini 4 Hydrogen & Neon GA Interactions API Pipeline (`Core/valuation_ai_pipeline.py`, `Core/ai_comp_analyst.py`, `cli.py`)**: Added `/v1/interactions` client with `>= 4,096`-token static prefix, `thinking_level` (`medium`/`high`/`xhigh`), `max_output_tokens = 65536`, `Core/safe_image_io.py` multimodal attachments, post-fee `$5.00` `< 7.0` escalation gate, budget soft caps, HTTP 402 circuit breaker, and parallel CLI worker registration (`slab_squatch_etl`, `thesaurus_refresh`, `ai_disambiguate_batch`).
+
+### UI & Workflow
+- **REST API, Non-Secret Settings Backup & Classic-Runtime React UI (`launch_tabulas_hub.py`, `Core/settings_backup.py`, `App.jsx`)**: Exposed all Valuation v2, Thesaurus, SlabSquatch, AI Budget, and Quota routes; added `player_thesaurus_overrides` & `slabsquatch_automation` backup/restore with strict secret exclusion; and upgraded `App.jsx` with `CardValuationSummaryStrip`, `CompAuditDrawer` (Dual Ranges + 3-Tier Selector + IVal/GYR + Gemini 4 controls), Policy Studio, Vault (`COMPSNIPER_API_KEY`/`COMPSAPI_API_KEY`), and SlabSquatch/Thesaurus DevTools.
+
+### Tests
+- **Full v0.30.0-beta.1 Regression & Benchmark Gate**: Verified across `test_v030_phase4_valuation_benchmarks.py` (8 real-world hobby edge-case benchmarks), `test_v030_valuation_math_and_etl.py`, `test_v030_thesaurus_and_ai_pipeline.py`, `test_v030_api_and_backup.py`, and all 7 core valuation/scheduler/backup/endpoint suites.
+
+---
+
 ## [v0.29.0-beta.9] — 2026-12-07 — Guided Review Top-5 & Stack Undo, Front Pre-Sweep, Unified Health & Live Monitor, Sandbox Mode, eBay Active Pricing & Two-Column Settings
 
 ### Features & Improvements

@@ -119,11 +119,29 @@ _PACK_CARDS_RE = re.compile(
     re.IGNORECASE,
 )
 _GUIDE_PR_RE = re.compile(
-    r"(?:~|approx\.?|est\.?|about)?\s*(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?)\b"
+    r"(?:~|approx\.?|est\.?|about)\s*(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?(?!\s*(?:cl|checklist)\b)|only)?\b"
+    r"|(\d[\d,]*)\s*(?:ea\.?|each|copies|printed|cards?(?!\s*(?:cl|checklist)\b))\b"
+    r"|(?:[-–—:]\s*)(\d[\d,]*)\s*only\b"
     r"|print\s*run\s*[:\-]\s*~?\s*(\d[\d,]*)\b",
     re.IGNORECASE,
 )
 _GUIDE_TILDE_NUM_RE = re.compile(r"~\s*(\d[\d,]*)\b")
+_GUIDE_CHECKLIST_PAREN_RE = re.compile(
+    r"\(\s*(\d[\d,]*)\s*[- ]?\s*cards?\s*(?:cl|checklist)\s*\)",
+    re.IGNORECASE,
+)
+_GUIDE_FORMAT_ONLY_PAREN_RE = re.compile(
+    r"\(\s*(?:[^()]*\b(?:only|exclusive|excl\.?)\b[^()]*)\)",
+    re.IGNORECASE,
+)
+_BASE_PROD_LABEL_RE = re.compile(
+    r"^base(?:\s+card)?\s+production$",
+    re.IGNORECASE,
+)
+_PENDING_HEADER_IGNORE_RE = re.compile(
+    r"^(?:subject|from|to|date|sent|http|https|note|notes|source|link)\b",
+    re.IGNORECASE,
+)
 
 _AUTO_RE = re.compile(
     r"\b(?:autographs?|autos?|signatures?|signed|cut\s+sig(?:nature)?s?|ink)\b",
@@ -893,21 +911,28 @@ def parse_print_run_guide_pdf(
     """
     lines = extract_pdf_lines(pdf_source)
     parsed_rows: dict[str, dict[str, Any]] = {}
+    pending_label: Optional[str] = None
 
     for raw_ln in lines:
         ln = _clean_label(raw_ln).replace("|", " ")
         if not ln:
             continue
 
-        s_max = extract_serial_max(ln)
-        m_guide = _GUIDE_PR_RE.search(ln)
-        m_tilde = _GUIDE_TILDE_NUM_RE.search(ln) if not m_guide else None
+        work_ln = _GUIDE_CHECKLIST_PAREN_RE.sub(" ", ln)
+        work_ln = _GUIDE_FORMAT_ONLY_PAREN_RE.sub(" ", work_ln)
+        work_ln = _clean_label(work_ln)
+        if not work_ln:
+            continue
+
+        s_max = extract_serial_max(work_ln)
+        m_guide = _GUIDE_PR_RE.search(work_ln)
+        m_tilde = _GUIDE_TILDE_NUM_RE.search(work_ln) if not m_guide else None
 
         est_pr: Optional[int] = None
-        cut_pos = len(ln)
+        cut_pos = len(work_ln)
         if m_guide:
             try:
-                num_tok = (m_guide.group(1) or m_guide.group(2) or "").replace(",", "")
+                num_tok = next((g for g in m_guide.groups() if g), "").replace(",", "")
                 est_pr = int(num_tok)
                 cut_pos = min(cut_pos, m_guide.start())
             except Exception:
@@ -923,14 +948,28 @@ def parse_print_run_guide_pdf(
             est_pr = s_max
 
         if est_pr is None:
+            stripped_hdr = work_ln.rstrip(": ").strip()
+            if (
+                len(work_ln) <= 80
+                and not _PENDING_HEADER_IGNORE_RE.match(work_ln)
+                and (work_ln.endswith(":") or _BASE_PROD_LABEL_RE.match(stripped_hdr))
+            ):
+                pending_label = work_ln.rstrip(" :-–—").strip()
+            else:
+                pending_label = None
             continue
 
-        label_part = ln[:cut_pos]
+        label_part = work_ln[:cut_pos]
         label_part = re.sub(r"\s*#\s*/\s*\d+|\s*/\s*\d+\b", "", label_part)
-        label_part = re.sub(r"[\-\–\—:•\*]+$", "", label_part).strip()
+        label_part = re.sub(r"[\s\-\–\—:•\*]+$", "", label_part).strip()
         label_part = _clean_label(label_part)
+        if not label_part and pending_label:
+            label_part = pending_label
+        pending_label = None
         if not label_part or len(label_part) > 90:
             continue
+        if _BASE_PROD_LABEL_RE.match(label_part):
+            label_part = "Base"
 
         matched_name = match_subset_to_checklist(label_part, checklist_subsets=checklist_subsets)
         key_cf = matched_name.casefold()

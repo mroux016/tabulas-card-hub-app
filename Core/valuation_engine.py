@@ -1028,6 +1028,7 @@ def can_spend_cardsight_quota(
 # Source Waterfall Adapters (130point/eBay Sold, eBay Browse OAuth2, CardSightAI, Tier 4 Model)
 # ==============================================================================
 _AG_MINI_EXCLUSIONS: tuple[tuple[str, str], ...] = (
+    ("a&g back", '-"a&g back"'),
     ("no number", '-"no number"'),
     ("brooklyn", '-"brooklyn"'),
     ("stained glass", '-"stained glass"'),
@@ -1067,8 +1068,9 @@ def build_negative_keywords(
     # 1. Allen & Ginter Minis: exclude SSP mini variants unless target matches them
     if ("allen" in set_low and "ginter" in set_low) or "a&g" in set_low:
         if "mini" in target_blob:
+            target_norm = re.sub(r"[-_]+", " ", target_blob)
             for key_phrase, flag_tok in _AG_MINI_EXCLUSIONS:
-                if key_phrase not in target_blob:
+                if key_phrase not in target_norm:
                     _add_neg(flag_tok)
 
     # 2. Flagship Prizm / Chrome / Optic / Select / Bowman: block Draft Picks & Collegiate
