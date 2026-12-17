@@ -1536,3 +1536,59 @@ def list_slabsquatch_ingests(
                 item["summary"] = {}
             out.append(item)
         return out
+
+
+def get_v2_audit_summaries_by_skus(
+    skus: Sequence[str],
+    *,
+    db_path: Optional[Path | str] = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Fast, read-only bulk lookup of v2 valuation summary columns from `card_valuation_audit`
+    for Inventory / Values & Comps table enrichment (never performs network/AI calls).
+    """
+    clean_skus = [_clean_str(s) for s in (skus or ()) if _clean_str(s)]
+    if not clean_skus:
+        return {}
+    target_db = get_valuation_cache_db_path(db_path)
+    if not target_db.is_file():
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    with _connect_valuation_cache(target_db) as conn:
+        for i in range(0, len(clean_skus), 500):
+            chunk = clean_skus[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT sku, updated_at,
+                       sold_low_usd, sold_median_usd, sold_high_usd, sold_stale_warning,
+                       active_floor_usd, active_median_usd, active_high_usd,
+                       tier_a_usd, tier_b_usd, tier_c_usd, liquidity_tier, str_pct,
+                       pop_dilution_risk, gyr_ratio, ival_usd, fallback_tier
+                FROM card_valuation_audit
+                WHERE sku IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[str(r["sku"])] = {
+                    "sold_low_usd": r["sold_low_usd"],
+                    "sold_median_usd": r["sold_median_usd"],
+                    "sold_high_usd": r["sold_high_usd"],
+                    "sold_stale_warning": bool(r["sold_stale_warning"]),
+                    "active_floor_usd": r["active_floor_usd"],
+                    "active_median_usd": r["active_median_usd"],
+                    "active_high_usd": r["active_high_usd"],
+                    "tier_a_usd": r["tier_a_usd"],
+                    "tier_b_usd": r["tier_b_usd"],
+                    "tier_c_usd": r["tier_c_usd"],
+                    "liquidity_tier": str(r["liquidity_tier"] or ""),
+                    "str_pct": r["str_pct"],
+                    "pop_dilution_risk": str(r["pop_dilution_risk"] or ""),
+                    "gyr_ratio": r["gyr_ratio"],
+                    "ival_usd": r["ival_usd"],
+                    "fallback_tier": str(r["fallback_tier"] or ""),
+                    "audit_updated_at": str(r["updated_at"] or ""),
+                }
+    return out

@@ -19159,11 +19159,11 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
     { key: 'player', label: 'Player' },
     { key: 'copy_count', label: '# Copies' },
     { key: 'est_grade', label: 'Est. Grade' },
-    { key: 'raw_value', label: 'Raw Value' },
-    { key: 'psa_value', label: 'PSA Value' },
-    { key: 'bgs_value', label: 'BGS Value' },
-    { key: 'value_kind', label: 'Type' },
-    { key: 'value_source', label: 'Source' },
+    { key: 'raw_value', label: 'Sold FMV (Med)' },
+    { key: 'active_floor_usd', label: 'Active Floor / STR' },
+    { key: 'tier_b_usd', label: 'Rec List (Tier B)' },
+    { key: 'psa_value', label: 'PSA / BGS' },
+    { key: 'value_source', label: 'Method & Source' },
   ];
 
   return (
@@ -19303,15 +19303,57 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                     </div>
                   </td>
                   <td className="p-2.5 font-mono text-amber-300 font-semibold">{r.est_grade || 'Raw'}</td>
-                  <td className="p-2.5 font-mono text-emerald-300">{fmtMoney(r.raw_value)}</td>
-                  <td className="p-2.5 font-mono text-amber-300">{fmtMoney(r.psa_value)}</td>
-                  <td className="p-2.5 font-mono text-indigo-300">{fmtMoney(r.bgs_value)}</td>
-                  <td className="p-2.5">
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${r.value_kind === 'value' ? 'bg-sky-950 border-sky-700 text-sky-200' : 'bg-purple-950 border-purple-700 text-purple-200'}`}>
-                      {r.value_kind === 'value' ? 'Value' : 'Comp'}
+                  <td className="p-2.5 font-mono text-emerald-300 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{fmtMoney(r.sold_median_usd ?? r.raw_value)}</span>
+                      {r.sold_stale_warning && (
+                        <span
+                          className="inline-block w-2 h-2 rounded-full bg-amber-400"
+                          title="Stale sold comps (>90 days old or zero 90d sales)"
+                        />
+                      )}
                     </span>
                   </td>
-                  <td className="p-2.5 text-slate-400 truncate max-w-[180px]" title={r.value_source || ''}>{r.value_source || 'Uncomped'}</td>
+                  <td className="p-2.5 font-mono text-sky-300 whitespace-nowrap">
+                    {r.active_floor_usd != null ? (
+                      <span className="inline-flex items-center gap-1">
+                        <span>{fmtMoney(r.active_floor_usd)}</span>
+                        {r.str_pct != null && (
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${Number(r.str_pct) >= 40 ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+                            {Number(r.str_pct).toFixed(0)}% STR
+                          </span>
+                        )}
+                      </span>
+                    ) : '—'}
+                  </td>
+                  <td className="p-2.5 font-mono text-cyan-200 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="font-bold">{fmtMoney(r.tier_b_usd ?? r.rec_sale_price)}</span>
+                      {String(r.recommended_action || '').toLowerCase().includes('bundle') && (
+                        <span
+                          className="px-1 py-0.5 rounded bg-amber-950/80 border border-amber-700/70 text-amber-200 text-[9.5px] font-sans font-bold"
+                          title="Dynamic Portfolio Floor cross-subsidized sub-$1 base / Bundle Base"
+                        >
+                          Bundle
+                        </span>
+                      )}
+                    </span>
+                  </td>
+                  <td className="p-2.5 font-mono whitespace-nowrap">
+                    <span className="text-amber-300">{fmtMoney(r.psa_value)}</span>
+                    <span className="text-slate-600 mx-1">/</span>
+                    <span className="text-indigo-300">{fmtMoney(r.bgs_value)}</span>
+                  </td>
+                  <td className="p-2.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {resolveV2MethodAndRiskBadges(r).map((p, idx) => (
+                        <span key={idx} title={p.title} className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold whitespace-nowrap ${p.cls}`}>
+                          {p.label}
+                        </span>
+                      ))}
+                      <span className="text-[11px] text-slate-400 truncate max-w-[140px]" title={r.value_source || ''}>{r.value_source || 'Uncomped'}</span>
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -21649,22 +21691,62 @@ function formatTtlTierBadge(tierRaw) {
   return { label: '🛡️ 30d Stable', cls: 'bg-slate-900 border-slate-600 text-slate-200' };
 }
 
+function resolveV2MethodAndRiskBadges(row) {
+  if (!row || typeof row !== 'object') return [];
+  const pills = [];
+  const fb = String(row.fallback_tier || '').trim();
+  const src = String(row.Valuation_Source || row.Comp_Source || row.value_source || '').trim();
+  const srcLow = src.toLowerCase();
+  if (srcLow.includes('ai (') || srcLow.includes('ai grounded') || srcLow.includes('gemini') || src.includes('🧠')) {
+    pills.push({ label: 'AI Verified', cls: 'bg-fuchsia-950/90 border-fuchsia-500/80 text-fuchsia-200', title: 'Disambiguated / verified via Gemini 4 AI Pipeline' });
+  } else if (fb === 'Exact_Card' || fb === 'exact' || srcLow.includes('verified sold')) {
+    pills.push({ label: 'Exact', cls: 'bg-emerald-950/85 border-emerald-600/75 text-emerald-200', title: 'Exact card realized sold comps' });
+  } else if (fb === 'Intra_Player_Ladder') {
+    pills.push({ label: 'Ladder', cls: 'bg-cyan-950/85 border-cyan-600/75 text-cyan-200', title: 'Intra-Player Ladder serial curve' });
+  } else if (fb === 'Thesaurus_Cross_Player') {
+    pills.push({ label: 'Thesaurus', cls: 'bg-indigo-950/85 border-indigo-500/80 text-indigo-200', title: 'Position-Locked Cross-Player Thesaurus anchor' });
+  } else if (fb === 'Model_Scarcity' || fb === 'internal_ival' || srcLow.includes('ival') || srcLow.includes('est.')) {
+    pills.push({ label: 'IVal', cls: 'bg-sky-950/85 border-sky-700/75 text-sky-200', title: '5-Factor Intrinsic Valuation (IVal)' });
+  }
+  const popRisk = String(row.pop_dilution_risk || '').toUpperCase();
+  if (popRisk === 'HIGH') {
+    const gyrVal = row.gyr_ratio != null ? Number(row.gyr_ratio).toFixed(2) : '';
+    pills.push({
+      label: 'Pop-Dilution HIGH',
+      cls: 'bg-rose-950/90 border-rose-500/80 text-rose-200',
+      title: `High Grading Yield Ratio pop-dilution risk${gyrVal ? ` (GYR ${gyrVal}x)` : ''}`,
+    });
+  }
+  return pills;
+}
+
 function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOpenAudit, onToggleRipStatus }) {
   if (!card || typeof card !== 'object') return null;
   const rawVal = parseFloat(String(card.Raw_Price ?? card.Market_Value ?? '').replace(/[^0-9.-]/g, ''));
-  const askVal = parseFloat(String(card.Rec_Sale_Price ?? card.Suggested_List_Price ?? '').replace(/[^0-9.-]/g, ''));
+  const soldMedVal = parseFloat(String(card.sold_median_usd ?? card.Raw_Price ?? card.Market_Value ?? '').replace(/[^0-9.-]/g, ''));
+  const askVal = parseFloat(String(card.Rec_Sale_Price ?? card.tier_b_usd ?? card.Suggested_List_Price ?? '').replace(/[^0-9.-]/g, ''));
+  const actFloor = parseFloat(String(card.active_floor_usd ?? card.active_bin_floor ?? '').replace(/[^0-9.-]/g, ''));
+  const strPct = card.str_pct !== null && card.str_pct !== undefined && card.str_pct !== '' ? parseFloat(String(card.str_pct)) : NaN;
+  const isStale = Boolean(card.sold_stale_warning || card.stale_warning);
   const hasPrice = Number.isFinite(rawVal) && rawVal > 0;
+  const hasSoldMed = Number.isFinite(soldMedVal) && soldMedVal > 0;
+  const hasActFloor = Number.isFinite(actFloor) && actFloor > 0;
+  const hasAsk = Number.isFinite(askVal) && askVal > 0;
   const shipBadge = resolveShippingBadge(card);
   const srcBadge = resolveCompSourceBadge(card);
   const actBadge = resolveActionRoiBadge(card);
+  const v2Pills = resolveV2MethodAndRiskBadges(card);
+  const isBundleSub = Boolean(card.bundle_recommended) || String(card.Recommended_Action || '').toLowerCase().includes('bundle');
   const isRip = isRipCardRow(card);
   const ripStatus = resolveCardRipStatus(card);
 
   if (compact) {
     const compactTipLines = [
-      hasPrice
-        ? `Market: $${rawVal.toFixed(2)}${Number.isFinite(askVal) && askVal > 0 ? ` • Ask: $${askVal.toFixed(2)}` : ''}`
-        : 'Click to open Comp Audit & Grading ROI Drawer',
+      hasSoldMed
+        ? `Sold FMV (Median): $${soldMedVal.toFixed(2)}${isStale ? ' (Stale >90d)' : ''}`
+        : (hasPrice ? `Market: $${rawVal.toFixed(2)}` : 'Click to open Comp Audit & Grading ROI Drawer'),
+      hasActFloor ? `Active Floor: $${actFloor.toFixed(2)}${Number.isFinite(strPct) ? ` • 90d STR: ${strPct.toFixed(0)}%` : ''}` : '',
+      hasAsk ? `Rec List (Tier B): $${askVal.toFixed(2)}${isBundleSub ? ' (Dynamic Portfolio Floor / Bundle Base)' : ''}` : '',
       `Source: ${srcBadge.label}`,
       `Shipping: ${card.Shipping_Tier || shipBadge.label}`,
       actBadge ? `Action: ${actBadge.label}` : '',
@@ -21682,19 +21764,37 @@ function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOp
           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-950 hover:bg-slate-800 border border-cyan-600/60 text-cyan-200 font-mono font-bold whitespace-nowrap transition"
         >
           <span>📊</span>
-          <span>{hasPrice ? `$${rawVal.toFixed(2)}` : 'Audit'}</span>
+          <span>{hasSoldMed ? `$${soldMedVal.toFixed(2)}` : (hasPrice ? `$${rawVal.toFixed(2)}` : 'Audit')}</span>
+          {isStale && hasSoldMed && (
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400" title="Stale sold comps (>90d)" />
+          )}
         </button>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (onOpenAudit) onOpenAudit(card, batchName);
-          }}
-          title={compactTipLines}
-          className={`px-1 py-0.5 rounded border font-semibold whitespace-nowrap ${srcBadge.cls}`}
-        >
-          {srcBadge.label}
-        </button>
+        {hasActFloor && (
+          <span
+            title={`Active Floor $${actFloor.toFixed(2)}${Number.isFinite(strPct) ? ` • STR ${strPct.toFixed(0)}%` : ''}`}
+            className="inline-flex items-center gap-1 px-1 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300 font-mono whitespace-nowrap"
+          >
+            <span>Flr ${actFloor.toFixed(2)}</span>
+            {Number.isFinite(strPct) && (
+              <span className={`px-1 rounded text-[9px] font-bold ${strPct >= 40 ? 'bg-emerald-950 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
+                {strPct.toFixed(0)}%
+              </span>
+            )}
+          </span>
+        )}
+        {hasAsk && isBundleSub && (
+          <span
+            title="Dynamic Portfolio Floor cross-subsidized sub-$1 base / Bundle Base"
+            className="px-1 py-0.5 rounded bg-amber-950/80 border border-amber-600/70 text-amber-200 font-mono font-bold whitespace-nowrap"
+          >
+            T-B ${askVal.toFixed(2)} • Port.Flr
+          </span>
+        )}
+        {v2Pills.slice(0, 2).map((p, idx) => (
+          <span key={idx} title={p.title} className={`px-1 py-0.5 rounded border font-semibold whitespace-nowrap ${p.cls}`}>
+            {p.label}
+          </span>
+        ))}
         {actBadge && (
           <button
             type="button"
@@ -21745,13 +21845,26 @@ function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOp
         <span>📊</span>
         {hasPrice ? (
           <span>
-            Mkt ${rawVal.toFixed(2)}
-            {Number.isFinite(askVal) && askVal > 0 ? ` • Ask $${askVal.toFixed(2)}` : ''}
+            FMV ${rawVal.toFixed(2)}
+            {hasAsk ? ` • Tier B $${askVal.toFixed(2)}` : ''}
           </span>
         ) : (
           <span>Price / Audit</span>
         )}
+        {isStale && hasPrice && (
+          <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400" title="Stale sold comps (>90d)" />
+        )}
       </button>
+      {hasActFloor && (
+        <span className="px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 text-sky-300 font-mono">
+          Active ${actFloor.toFixed(2)}{Number.isFinite(strPct) ? ` • STR ${strPct.toFixed(0)}%` : ''}
+        </span>
+      )}
+      {v2Pills.map((p, idx) => (
+        <span key={idx} title={p.title} className={`px-1.5 py-0.5 rounded border font-semibold ${p.cls}`}>
+          {p.label}
+        </span>
+      ))}
       <button
         type="button"
         onClick={(e) => {
@@ -21811,9 +21924,11 @@ function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOp
 
 const VAULT_PROVIDER_ROWS = [
   { key: 'CARDSIGHT_API_KEY', label: 'CardSightAI', desc: 'Visual card ID fallback + PSA population / gem-rate lookups (750/mo free tier)' },
-  { key: 'GEMINI_API_KEY', label: 'Gemini API (AI Deep-Comp)', desc: 'On-demand Hydrogen / Flash grounded search for /5, /10, 1/1 & SSP cards (5,000/mo)' },
-  { key: 'EBAY_CLIENT_ID', label: 'eBay Client ID', desc: 'Official eBay Browse API OAuth App ID for active BIN floor sanity checks' },
+  { key: 'GEMINI_API_KEY', label: 'Gemini API (AI Deep-Comp)', desc: 'Gemini 4 Hydrogen / Neon Interactions API for /5, /10, 1/1 & SSP disambiguation' },
+  { key: 'EBAY_CLIENT_ID', label: 'eBay Client ID', desc: 'Official eBay Browse API OAuth App ID for active BIN floor sanity checks (5,000/day)' },
   { key: 'EBAY_CLIENT_SECRET', label: 'eBay Client Secret', desc: 'Official eBay Browse API OAuth Client Secret (stored strictly in DPAPI Vault)' },
+  { key: 'COMPSNIPER_API_KEY', label: 'CompSniper API Key (100/mo free)', desc: 'Optional 3-year sold history fallback when 90d sold comps == 0 and IVal >= $5.00' },
+  { key: 'COMPSAPI_API_KEY', label: 'CompsAPI Key (100/mo free)', desc: 'Optional PSA/BGS population & gem-rate fallback when CardSightAI / psacard.com miss' },
   { key: 'CARDHEDGE_API_KEY', label: 'CardHedge', desc: 'Optional Tier-4 paid market feed adapter when subscribed' },
 ];
 
@@ -22236,6 +22351,8 @@ function PrivateApiVaultPanel({ skin, pushNotification }) {
 function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   const [policy, setPolicy] = useState(null);
   const [preview, setPreview] = useState(null);
+  const [portfolioFloor, setPortfolioFloor] = useState(null);
+  const [v2Quotas, setV2Quotas] = useState(null);
   const [saving, setSaving] = useState(false);
   const [calcParams, setCalcParams] = useState({
     unit_price: '2.50',
@@ -22243,6 +22360,17 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
     platform: 'collx',
     buyer_pays_shipping: true,
   });
+
+  const loadV2Telemetry = useCallback(() => {
+    fetch(`${NODE_API_BASE}/valuation/v2/portfolio-floor-summary?marketplace=ebay`)
+      .then((r) => r.json())
+      .then((res) => { if (res && (res.ok || res.success)) setPortfolioFloor(res); })
+      .catch(() => {});
+    fetch(`${NODE_API_BASE}/valuation/v2/quotas`)
+      .then((r) => r.json())
+      .then((res) => { if (res && (res.ok || res.success)) setV2Quotas(res); })
+      .catch(() => {});
+  }, []);
 
   const loadPolicy = useCallback(() => {
     fetch(`${NODE_API_BASE}/valuation/policy`)
@@ -22254,7 +22382,8 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
         }
       })
       .catch(() => {});
-  }, []);
+    loadV2Telemetry();
+  }, [loadV2Telemetry]);
 
   useEffect(() => {
     loadPolicy();
@@ -22333,7 +22462,8 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
         if (res && (res.ok || res.success) && res.policy) {
           setPolicy(res.policy);
           if (res.preview) setPreview(res.preview);
-          pushNotification('Storefront Policy Saved', 'Updated dual pricing floors, cache TTLs, shipping tiers & bundle discounts.', 'Valuation', 'success', { toastOnly: true });
+          loadV2Telemetry();
+          pushNotification('Storefront Policy Saved', 'Updated dual pricing floors, cache TTLs, shipping tiers, bundle discounts & Valuation v2 controls.', 'Valuation', 'success', { toastOnly: true });
         } else {
           pushNotification('Policy Save Failed', res?.error || 'Could not save policy.', 'Valuation', 'error');
         }
@@ -22347,8 +22477,13 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   const ttl = policy.cache_ttl || {};
   const shp = policy.shipping || {};
   const bf = policy.bundles_and_fees || {};
+  const v2 = policy.valuation_v2 || {};
+  const dp = policy.dynamic_portfolio_floor || {};
+  const sq = policy.slabsquatch_automation || {};
   const tiers = Array.isArray(bf.bundle_tiers) ? bf.bundle_tiers : [];
   const activePrev = preview?.active || {};
+  const pfSum = portfolioFloor?.summary || {};
+  const aiBud = v2Quotas?.ai_budget || {};
 
   return (
     <div className={`lg:col-span-12 ${skin.cardBg} border border-indigo-500/40 rounded-2xl p-4 space-y-4`}>
@@ -22592,6 +22727,118 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
           </div>
         )}
       </div>
+
+      {/* VALUATION ENGINE V2 CONTROLS + DYNAMIC PORTFOLIO FLOOR + QUOTA TELEMETRY */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs">
+        <div className="lg:col-span-7 bg-slate-950/90 border border-fuchsia-700/45 rounded-xl p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-extrabold text-fuchsia-300">🧠 Valuation Engine v2 Controls &amp; Fee Rules</div>
+            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 font-mono text-[10px] text-sky-300">
+              eBay Tiered Fee: 13.25% + ${safeNum(bf.ebay_fixed_fee_under_10, 0.30).toFixed(2)} (&le;$10) / ${safeNum(bf.ebay_fixed_fee_over_10, 0.40).toFixed(2)} (&gt;$10)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <label className="block">
+              <span className="text-[10px] text-slate-400">AI Escalation Floor ($)</span>
+              <input type="number" step="0.50" min="0" value={v2.ai_escalation_min_usd ?? 5.00} onChange={(e) => patchNested('valuation_v2', 'ai_escalation_min_usd', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">AI Daily Cap ($)</span>
+              <input type="number" step="0.50" min="0" value={v2.ai_daily_budget_usd ?? 5.00} onChange={(e) => patchNested('valuation_v2', 'ai_daily_budget_usd', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">AI Monthly Cap ($)</span>
+              <input type="number" step="1.00" min="0" value={v2.ai_monthly_budget_usd ?? 50.00} onChange={(e) => patchNested('valuation_v2', 'ai_monthly_budget_usd', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Stale Comp Days</span>
+              <input type="number" min="1" value={v2.stale_comp_days ?? 90} onChange={(e) => patchNested('valuation_v2', 'stale_comp_days', parseInt(e.target.value, 10) || 90)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Default AI Model</span>
+              <select value={v2.default_ai_model || 'gemini-4-hydrogen'} onChange={(e) => patchNested('valuation_v2', 'default_ai_model', e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono">
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                <option value="gemini-4-neon">gemini-4-neon</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">Thinking Level</span>
+              <select value={v2.default_thinking_level || 'high'} onChange={(e) => patchNested('valuation_v2', 'default_thinking_level', e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono">
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">SlabSquatch Reminder (h)</span>
+              <input type="number" min="1" step="1" value={sq.pending_reminder_hours ?? 48} onChange={(e) => patchNested('slabsquatch_automation', 'pending_reminder_hours', parseFloat(e.target.value) || 48)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+            </label>
+            <label className="block">
+              <span className="text-[10px] text-slate-400">SlabSquatch Drive Folder</span>
+              <input type="text" value={sq.watched_gdrive_dir || ''} onChange={(e) => patchNested('slabsquatch_automation', 'watched_gdrive_dir', e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-[10.5px]" />
+            </label>
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 bg-slate-950/90 border border-cyan-700/45 rounded-xl p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 cursor-pointer font-extrabold text-cyan-300">
+              <input
+                type="checkbox"
+                checked={dp.enabled !== false}
+                onChange={(e) => patchNested('dynamic_portfolio_floor', 'enabled', e.target.checked)}
+                className="accent-cyan-500"
+              />
+              <span>⚖️ Dynamic Portfolio Floor</span>
+            </label>
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${pfSum.portfolio_breakeven_met ? 'bg-emerald-950 border-emerald-600 text-emerald-200' : 'bg-slate-900 border-slate-700 text-slate-300'}`}>
+              {pfSum.portfolio_breakeven_met ? '✓ Portfolio Breakeven Met' : 'Aggregate Preview'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono text-[11px]">
+            <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+              <div className="text-[9.5px] text-slate-400 font-sans">For-Sale COGS</div>
+              <div className="font-bold text-white">${safeNum(pfSum.total_amortized_cogs_usd, 0).toFixed(2)}</div>
+            </div>
+            <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+              <div className="text-[9.5px] text-slate-400 font-sans">Hit Surplus Pool</div>
+              <div className="font-bold text-emerald-300">${safeNum(pfSum.hit_surplus_pool_usd, 0).toFixed(2)}</div>
+            </div>
+            <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+              <div className="text-[9.5px] text-slate-400 font-sans">Sub-$1 Subsidized</div>
+              <div className="font-bold text-amber-300">{pfSum.sub_dollar_base_count ?? 0} (${safeNum(pfSum.total_subsidy_applied_usd, 0).toFixed(2)})</div>
+            </div>
+            <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+              <div className="text-[9.5px] text-slate-400 font-sans">Avg Net / Card</div>
+              <div className={`font-bold ${safeNum(pfSum.projected_avg_profit_per_card_usd, 0) >= 0 ? 'text-cyan-300' : 'text-rose-300'}`}>
+                ${safeNum(pfSum.projected_avg_profit_per_card_usd, 0).toFixed(2)}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* LIVE API QUOTAS & AI CREDIT TELEMETRY BAR */}
+      <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+        <div className="font-sans font-bold text-slate-300">📡 API Quotas &amp; AI Telemetry:</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300">
+            eBay Browse: {v2Quotas?.ebay_browse?.used ?? 0}/{v2Quotas?.ebay_browse?.daily_budget ?? 5000}/d
+          </span>
+          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-emerald-300">
+            CardSightAI: {v2Quotas?.cardsight?.used ?? 0}/{v2Quotas?.cardsight?.limit ?? 750}/mo
+          </span>
+          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-300">
+            CompSniper: {v2Quotas?.compsniper?.used ?? 0}/{v2Quotas?.compsniper?.limit ?? 100}/mo
+          </span>
+          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300">
+            CompsAPI: {v2Quotas?.compsapi?.used ?? 0}/{v2Quotas?.compsapi?.limit ?? 100}/mo
+          </span>
+          <span className="px-2 py-0.5 rounded bg-fuchsia-950/80 border border-fuchsia-700/70 text-fuchsia-200">
+            Gemini 4: ${safeNum(aiBud.daily_spent_usd, 0).toFixed(3)}/${safeNum(aiBud.daily_cap_usd, 5).toFixed(2)} d • ${safeNum(aiBud.monthly_spent_usd, 0).toFixed(2)}/${safeNum(aiBud.monthly_cap_usd, 50).toFixed(2)} mo ({safeNum(aiBud.cached_hit_rate_pct, 0).toFixed(0)}% cache)
+          </span>
+        </div>
+      </div>
     </div>
   );
 }
@@ -22602,6 +22849,10 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const [refreshing, setRefreshing] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiModel, setAiModel] = useState('gemini-4-hydrogen');
+  const [thinkingLevel, setThinkingLevel] = useState('high');
+  const [selectedTier, setSelectedTier] = useState('market_clearing_bin_obo_usd');
+  const [applyingTier, setApplyingTier] = useState(false);
+  const [showIvalBreakdown, setShowIvalBreakdown] = useState(false);
   const [showVetoed, setShowVetoed] = useState(true);
 
   const sku = String(target?.sku || target?.card?.SKU || '').trim();
@@ -22675,6 +22926,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
         batch_name: batchName || undefined,
         card: audit?.card || target?.card || undefined,
         model_id: aiModel,
+        thinking_level: thinkingLevel,
         persist: true,
       }),
     })
@@ -22683,7 +22935,8 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
         if (res && (res.ok || res.success)) {
           fetchAudit();
           if (onValuationUpdated) onValuationUpdated(res);
-          pushNotification('🧠 AI Deep-Comp Complete', `Grounded valuation via ${aiModel}: Market $${safeNum(res.Market_Value ?? res.market_value, 0).toFixed(2)}`, 'Valuation', 'success');
+          const costNote = res.est_cost_usd != null ? ` • $${safeNum(res.est_cost_usd, 0).toFixed(4)}` : '';
+          pushNotification('🧠 AI Deep-Comp Complete', `Grounded valuation via ${aiModel} (${thinkingLevel}): Market $${safeNum(res.Market_Value ?? res.market_value, 0).toFixed(2)}${costNote}`, 'Valuation', 'success');
         } else {
           pushNotification('AI Deep-Comp Failed', res?.error || 'Check GEMINI_API_KEY in Private API Vault.', 'Valuation', 'warning');
         }
@@ -22692,16 +22945,76 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
       .finally(() => setAiBusy(false));
   };
 
+  const handleApplyTier = (tierKey, tierPrice) => {
+    if (!tierKey || !(tierPrice > 0)) return;
+    setApplyingTier(true);
+    fetch(`${NODE_API_BASE}/valuation/v2/apply-tier`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sku,
+        batch_name: batchName || undefined,
+        tier: tierKey,
+        price: tierPrice,
+      }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          fetchAudit();
+          if (onValuationUpdated) onValuationUpdated(res);
+          pushNotification('Listing Price Updated', `Applied $${safeNum(res.applied_price_usd, tierPrice).toFixed(2)} to SKU ${sku} Rec_Sale_Price.`, 'Valuation', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Apply Tier Failed', res?.error || 'Could not apply tier price.', 'Valuation', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Apply Tier Error', e.message, 'Valuation', 'error'))
+      .finally(() => setApplyingTier(false));
+  };
+
   const cardObj = audit?.card || target?.card || {};
   const accepted = Array.isArray(audit?.accepted_comps) ? audit.accepted_comps : [];
   const vetoed = Array.isArray(audit?.vetoed_comps) ? audit.vetoed_comps : [];
   const lateralComps = Array.isArray(audit?.lateral_comps) ? audit.lateral_comps : (Array.isArray(audit?.ai_deep_comp?.lateral_comps) ? audit.ai_deep_comp.lateral_comps : []);
-  const rationale = audit?.rationale || audit?.ai_deep_comp?.rationale || '';
+  const rationale = audit?.rationale || audit?.ai_deep_comp?.rationale || audit?.ai_escalation?.ai_output?.comp_audit_notes || '';
   const grading = audit?.grading_ev || audit?.grading_breakdown || {};
   const profit = audit?.profit || audit?.bundle_profit_breakdown || {};
+  const v2Math = audit?.v2_valuation || {};
+  const csRange = audit?.completed_sales_range || v2Math.completed_sales_range || {};
+  const clRange = audit?.current_listings_range || v2Math.current_listings_range || {};
+  const recTiers = audit?.recommended_list_prices || v2Math.recommended_list_prices || {};
+  const ivalObj = audit?.internal_valuation || v2Math.internal_valuation || {};
+  const dynFloor = audit?.dynamic_floor || {};
+  const thTrace = audit?.thesaurus_trace || audit?.fallback_anchor || {};
+  const aiMeta = audit?.ai_deep_comp || audit?.ai_escalation || {};
+  const aiUsage = aiMeta?.usage || {};
+  const strPctVal = audit?.str_pct ?? v2Math.str_pct;
+  const liqTier = String(audit?.liquidity_tier || v2Math.liquidity_tier || 'ILLIQUID').toUpperCase();
+  const popDilution = String(audit?.pop_dilution_risk || grading.pop_dilution_risk || v2Math.pop_dilution_risk || 'LOW').toUpperCase();
+  const gyrVal = audit?.gyr_ratio ?? grading.gyr_ratio ?? v2Math.gyr_ratio;
+  const estPsaNum = parseFloat(String(cardObj.Est_PSA ?? cardObj.Est_Grade ?? '9'));
+  const lowGradeGuarded = Number.isFinite(estPsaNum) && estPsaNum < 7.0;
   const ttlBadge = formatTtlTierBadge(audit?.Cache_TTL_Tier || audit?.cache_ttl_tier);
   const isRip = Boolean(audit?.is_rip_card || isRipCardRow(cardObj));
   const curRip = String(audit?.rip_status || resolveCardRipStatus(cardObj));
+
+  const calcNetEbay = (p) => {
+    const v = Number(p) || 0;
+    if (v <= 0) return 0;
+    const fixed = v <= 10.0 ? 0.30 : 0.40;
+    return Math.max(0, v - (v * 0.1325 + fixed));
+  };
+  const calcNetCollx = (p) => {
+    const v = Number(p) || 0;
+    return v > 0 ? Math.max(0, v * 0.90) : 0;
+  };
+  const tierDefs = [
+    { key: 'quick_liquidation_usd', short: 'Tier A', label: 'Quick Liquidation', desc: 'Fast-turn undercut / P35', val: safeNum(recTiers.quick_liquidation_usd ?? audit?.tier_a_usd ?? audit?.Min_Sale_Price, 0) },
+    { key: 'market_clearing_bin_obo_usd', short: 'Tier B', label: 'Market-Clearing BIN/OBO', desc: 'Primary list ask (Default)', val: safeNum(recTiers.market_clearing_bin_obo_usd ?? audit?.tier_b_usd ?? audit?.suggested_list_price, 0) },
+    { key: 'patient_breakout_ask_usd', short: 'Tier C', label: 'Patient / Breakout Ask', desc: 'High-conviction ceiling', val: safeNum(recTiers.patient_breakout_ask_usd ?? audit?.tier_c_usd, 0) },
+  ];
+  const activeTierDef = tierDefs.find((t) => t.key === selectedTier) || tierDefs[1];
+  const VENUE_BP_LABELS = { goldin: 'Goldin 22% BP', fanatics_collect: 'Fanatics 20% BP', fanatics: 'Fanatics 20% BP', heritage: 'Heritage 20% BP', pwcc: 'PWCC 20% BP', alt: 'Alt 6% BP', myslabs: 'MySlabs 2% BP' };
 
   return (
     <div
@@ -22762,42 +23075,177 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
 
         {!loading && (
           <>
-            {/* DUAL PRICING + SHIPPING + NET PROFIT SUMMARY */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono">
-              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                <div className="text-[10px] text-slate-400 font-sans">Market Value (55th pct)</div>
-                <div className="text-base font-extrabold text-white">${safeNum(audit?.market_value ?? cardObj.Raw_Price, 0).toFixed(2)}</div>
-                <div className="text-[10px] text-slate-500 font-sans">Floor: ${safeNum(audit?.Min_Sale_Price ?? cardObj.Min_Sale_Price, 0.20).toFixed(2)}</div>
-              </div>
-              <div className="bg-slate-950 border border-emerald-700/60 rounded-xl p-3">
-                <div className="text-[10px] text-emerald-300 font-sans">Suggested Ask (80th pct)</div>
-                <div className="text-base font-extrabold text-emerald-300">${safeNum(audit?.suggested_list_price ?? cardObj.Rec_Sale_Price, 0).toFixed(2)}</div>
-                <div className="text-[10px] text-slate-400 font-sans">
-                  CollX ${safeNum(audit?.collx_list_price ?? audit?.suggested_list_price, 0.99).toFixed(2)} • eBay ${safeNum(audit?.ebay_list_price, 1.25).toFixed(2)}
+            {/* SIDE-BY-SIDE DUAL RANGES CARD */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="bg-slate-950/90 border border-emerald-700/50 rounded-xl p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-emerald-300">📉 Completed Sales Range</span>
+                  {csRange.stale_warning ? (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[10px] font-bold">
+                      ⚠️ Stale &gt;90d
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-600/75 text-emerald-200 text-[10px] font-bold">
+                      ✓ Fresh 90d
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 font-mono text-center">
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+                    <div className="text-[9.5px] text-slate-400 font-sans">Sold Low</div>
+                    <div className="font-bold text-slate-200">{csRange.low_usd != null ? `$${safeNum(csRange.low_usd, 0).toFixed(2)}` : '—'}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-emerald-700/60 rounded-lg p-1.5">
+                    <div className="text-[9.5px] text-emerald-300 font-sans">Sold Median</div>
+                    <div className="font-extrabold text-emerald-300">{csRange.median_usd != null ? `$${safeNum(csRange.median_usd, 0).toFixed(2)}` : `$${safeNum(audit?.market_value ?? cardObj.Raw_Price, 0).toFixed(2)}`}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+                    <div className="text-[9.5px] text-slate-400 font-sans">Sold High</div>
+                    <div className="font-bold text-slate-200">{csRange.high_usd != null ? `$${safeNum(csRange.high_usd, 0).toFixed(2)}` : '—'}</div>
+                  </div>
+                </div>
+                <div className="text-[10.5px] font-mono text-slate-400 flex flex-wrap justify-between gap-1">
+                  <span>n={csRange.sample_size ?? accepted.length} ({csRange.sold_90d_count ?? 0} in 90d)</span>
+                  <span>Lookback: {csRange.lookback_days ?? 90}d{csRange.median_age_days != null ? ` • Med Age ${csRange.median_age_days}d` : ''}</span>
                 </div>
               </div>
-              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-                <div className="text-[10px] text-slate-400 font-sans">Shipping Tier</div>
-                <div className="text-xs font-extrabold text-sky-300 truncate">{audit?.shipping_tier || profit.shipping_tier || 'PWE'}</div>
-                <div className="text-[10px] text-slate-400">Est. Postage: ${safeNum(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est, 0.78).toFixed(2)}</div>
-              </div>
-              <div className="bg-slate-950 border border-cyan-700/60 rounded-xl p-3">
-                <div className="text-[10px] text-cyan-300 font-sans">Net Pocket Profit</div>
-                <div className={`text-base font-extrabold ${safeNum(audit?.net_pocket_profit ?? profit.net_pocket_profit, 0) >= 0 ? 'text-cyan-300' : 'text-rose-300'}`}>
-                  ${safeNum(audit?.net_pocket_profit ?? profit.net_pocket_profit, 0).toFixed(2)}
+
+              <div className="bg-slate-950/90 border border-sky-700/50 rounded-xl p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-sky-300">🏷️ Current Listings Range</span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                    liqTier === 'HIGH' ? 'bg-emerald-950 border-emerald-600 text-emerald-200' : (liqTier === 'MODERATE' ? 'bg-sky-950 border-sky-600 text-sky-200' : 'bg-slate-900 border-slate-700 text-slate-300')
+                  }`}>
+                    {strPctVal != null ? `${Number(strPctVal).toFixed(0)}% STR` : '— STR'} • {liqTier}
+                  </span>
                 </div>
-                <div className="text-[10px] text-slate-400">Fees -${safeNum(profit.platform_fee, 0).toFixed(2)} • COGS -${safeNum(profit.supplies_cost, 0).toFixed(2)}</div>
+                <div className="grid grid-cols-3 gap-1.5 font-mono text-center">
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+                    <div className="text-[9.5px] text-sky-300 font-sans">Lowest BIN</div>
+                    <div className="font-extrabold text-sky-300">{clRange.lowest_bin_usd != null ? `$${safeNum(clRange.lowest_bin_usd, 0).toFixed(2)}` : '—'}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+                    <div className="text-[9.5px] text-slate-400 font-sans">Active Med</div>
+                    <div className="font-bold text-slate-200">{clRange.active_median_usd != null ? `$${safeNum(clRange.active_median_usd, 0).toFixed(2)}` : '—'}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-1.5">
+                    <div className="text-[9.5px] text-slate-400 font-sans">Active High</div>
+                    <div className="font-bold text-slate-200">{clRange.active_high_usd != null ? `$${safeNum(clRange.active_high_usd, 0).toFixed(2)}` : '—'}</div>
+                  </div>
+                </div>
+                <div className="text-[10.5px] font-mono text-slate-400 flex flex-wrap justify-between gap-1">
+                  <span>Active BINs: {clRange.active_count ?? audit?.active_bin_count ?? 0}</span>
+                  <span>Shipping: {audit?.shipping_tier || profit.shipping_tier || 'PWE'} (${safeNum(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est, 0.78).toFixed(2)})</span>
+                </div>
               </div>
             </div>
 
-            {/* PSA 9 / PSA 10 GRADING EV & ROI BREAKDOWN */}
+            {/* INTERACTIVE 3-TIER PRICE SELECTOR (TIER A / B / C) */}
+            <div className="rounded-xl bg-slate-950/90 border border-cyan-700/50 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-extrabold text-cyan-300">🎯 3-Tier List Price Selector</span>
+                  <span className="ml-2 text-[10.5px] text-slate-400">Net eBay (13.25% + $0.30/$0.40) vs. CollX (10%)</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={applyingTier || !(activeTierDef.val > 0)}
+                  onClick={() => handleApplyTier(activeTierDef.key, activeTierDef.val)}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+                >
+                  {applyingTier ? '⏳ Applying...' : `✓ Apply ${activeTierDef.short} ($${activeTierDef.val.toFixed(2)}) to Listing Price`}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {tierDefs.map((td) => {
+                  const isSel = selectedTier === td.key;
+                  return (
+                    <button
+                      key={td.key}
+                      type="button"
+                      onClick={() => setSelectedTier(td.key)}
+                      className={`text-left rounded-xl p-2.5 border transition ${
+                        isSel
+                          ? 'bg-cyan-950/60 border-cyan-400 ring-1 ring-cyan-400/50'
+                          : 'bg-slate-900/80 border-slate-800 hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10.5px] font-bold text-cyan-200">{td.short}: {td.label}</span>
+                      </div>
+                      <div className="text-base font-mono font-extrabold text-white mt-0.5">${td.val.toFixed(2)}</div>
+                      <div className="text-[10px] font-mono text-slate-300 mt-1 flex flex-wrap justify-between gap-1">
+                        <span className="text-emerald-300">eBay Net: ${calcNetEbay(td.val).toFixed(2)}</span>
+                        <span className="text-sky-300">CollX Net: ${calcNetCollx(td.val).toFixed(2)}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              {(dynFloor.bundle_recommended || dynFloor.subsidy_applied_usd > 0) && (
+                <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>⚖️ Dynamic Portfolio Floor: Unsubsidized BE ${safeNum(dynFloor.unsubsidized_breakeven_usd, 0).toFixed(2)} &rarr; Floor ${safeNum(dynFloor.dynamic_floor_usd, 0).toFixed(2)} (Subsidy ${safeNum(dynFloor.subsidy_applied_usd, 0).toFixed(2)})</span>
+                  {dynFloor.bundle_recommended && <span className="font-bold">📦 Bundle Base Recommended</span>}
+                </div>
+              )}
+            </div>
+
+            {/* COLLAPSIBLE 5-FACTOR IVAL BREAKDOWN & GRADING EV / GYR */}
             <div className="rounded-xl bg-slate-950/90 border border-violet-600/45 p-3.5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-extrabold text-violet-300">💎 PSA 9 / PSA 10 Grading EV, Gem Rate &amp; ROI</span>
-                <span className="px-2.5 py-0.5 rounded-full bg-violet-950 border border-violet-500/80 text-violet-200 font-bold">
-                  {grading.Recommended_Action || grading.recommended_action || cardObj.Recommended_Action || '💵 Sell Raw'}
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowIvalBreakdown((v) => !v)}
+                  className="font-extrabold text-violet-300 hover:text-violet-200 flex items-center gap-1.5"
+                >
+                  <span>{showIvalBreakdown ? '▾' : '▸'}</span>
+                  <span>💎 5-Factor IVal (${safeNum(ivalObj.ival_usd ?? audit?.ival_usd, 0).toFixed(2)}), Grading EV &amp; GYR</span>
+                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`px-2 py-0.5 rounded-full border font-bold text-[10px] ${
+                    popDilution === 'HIGH' ? 'bg-rose-950 border-rose-500 text-rose-200' : (popDilution === 'MODERATE' ? 'bg-amber-950 border-amber-600 text-amber-200' : 'bg-emerald-950 border-emerald-600 text-emerald-200')
+                  }`}>
+                    Pop-Dilution {popDilution}{gyrVal != null ? ` (${Number(gyrVal).toFixed(2)}×)` : ''}
+                  </span>
+                  {lowGradeGuarded && (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-950 border border-rose-500 text-rose-200 font-bold text-[10px]">
+                      &lt; 7.0 Grade Guard
+                    </span>
+                  )}
+                  <span className="px-2.5 py-0.5 rounded-full bg-violet-950 border border-violet-500/80 text-violet-200 font-bold">
+                    {grading.Recommended_Action || grading.recommended_action || cardObj.Recommended_Action || '💵 Sell Raw'}
+                  </span>
+                </div>
               </div>
+              {showIvalBreakdown && (
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[10.5px] pt-1">
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+                    <div className="text-[9.5px] text-slate-400 font-sans">1. Base Tier</div>
+                    <div className="font-bold text-white">${safeNum(ivalObj.base_tier_usd, 0.25).toFixed(2)}</div>
+                    <div className="text-[9px] text-slate-500 truncate">{ivalObj.brand_tier || 'flagship'}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+                    <div className="text-[9.5px] text-slate-400 font-sans">2. Rarity Mult</div>
+                    <div className="font-bold text-sky-300">{safeNum(ivalObj.rarity_multiplier, 1).toFixed(2)}×</div>
+                    <div className="text-[9px] text-slate-500 truncate">/{ivalObj.effective_print_run ?? '—'} ({ivalObj.print_run_type || 'tier'})</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+                    <div className="text-[9.5px] text-slate-400 font-sans">3. Attr / Role</div>
+                    <div className="font-bold text-amber-300">{safeNum(ivalObj.attribute_multiplier, 1).toFixed(2)}×</div>
+                    <div className="text-[9px] text-slate-500 truncate">{ivalObj.auto_type || 'None'} / {ivalObj.card_role || 'Vet'}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+                    <div className="text-[9.5px] text-slate-400 font-sans">4. Player Factor</div>
+                    <div className="font-bold text-emerald-300">{safeNum(ivalObj.effective_player_factor, 1).toFixed(2)}×</div>
+                    <div className="text-[9px] text-slate-500 truncate">Idx {safeNum(ivalObj.player_index, 1).toFixed(2)}</div>
+                  </div>
+                  <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2">
+                    <div className="text-[9.5px] text-slate-400 font-sans">5. Cond Mult</div>
+                    <div className="font-bold text-violet-300">{safeNum(ivalObj.condition_multiplier, 1).toFixed(2)}×</div>
+                    <div className="text-[9px] text-slate-500 truncate">Gem-rate scaled</div>
+                  </div>
+                </div>
+              )}
               <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono text-[11px]">
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Proj. PSA 9</div>
@@ -22830,22 +23278,38 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
               </div>
             </div>
 
-            {/* 1-CLICK AI DEEP COMP (HYDROGEN) */}
+            {/* DEEP AI VALUATION CONTROLS (GEMINI 4 HYDROGEN / NEON) */}
             <div className="rounded-xl bg-fuchsia-950/25 border border-fuchsia-600/50 p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="font-extrabold text-fuchsia-200">🧠 AI Deep-Comp Analyst (Google Grounded Search)</div>
-                  <div className="text-[10.5px] text-slate-400">Synthesizes direct + same-set lateral + prior-year comps for /5, /10, 1/1 &amp; SSP cards.</div>
+                  <div className="font-extrabold text-fuchsia-200 flex items-center gap-2">
+                    <span>🧠 Gemini 4 Deep AI Valuation</span>
+                    {audit?.disambiguation_confidence && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-fuchsia-700/70 text-[10px] font-mono text-fuchsia-200">
+                        Conf: {audit.disambiguation_confidence}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] text-slate-400">GA Interactions API with &ge;4,096-token implicit cache &amp; local Python math reconciliation.</div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <select
                     value={aiModel}
                     onChange={(e) => setAiModel(e.target.value)}
-                    className="bg-slate-950 border border-fuchsia-700/70 rounded-xl px-2.5 py-1.5 text-xs font-mono text-fuchsia-100"
+                    className="bg-slate-950 border border-fuchsia-700/70 rounded-xl px-2 py-1.5 text-xs font-mono text-fuchsia-100"
                   >
                     <option value="gemini-4-hydrogen">gemini-4-hydrogen (Default)</option>
-                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                    <option value="gemini-4-neon">gemini-4-neon (Escalation)</option>
+                  </select>
+                  <select
+                    value={thinkingLevel}
+                    onChange={(e) => setThinkingLevel(e.target.value)}
+                    title="Gemini 4 thinking_level"
+                    className="bg-slate-950 border border-fuchsia-700/70 rounded-xl px-2 py-1.5 text-xs font-mono text-fuchsia-100"
+                  >
+                    <option value="medium">think: medium</option>
+                    <option value="high">think: high</option>
+                    <option value="xhigh">think: xhigh</option>
                   </select>
                   <button
                     type="button"
@@ -22853,13 +23317,20 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                     onClick={handleRunAiDeepComp}
                     className="px-3 py-1.5 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-600 text-white font-bold disabled:opacity-50"
                   >
-                    {aiBusy ? '⏳ Searching...' : '🧠 Run AI Deep Comp (Hydrogen)'}
+                    {aiBusy ? '⏳ Running...' : '🧠 Run AI Valuation'}
                   </button>
                 </div>
               </div>
+              {(aiUsage.input_tokens > 0 || aiMeta.est_cost_usd != null) && (
+                <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-fuchsia-200 bg-slate-950/80 border border-fuchsia-900/60 rounded-lg px-2.5 py-1.5">
+                  <span>Cache Hit: {(aiUsage.cached_tokens || 0).toLocaleString()} / {(aiUsage.input_tokens || 0).toLocaleString()} tok ({safeNum(aiMeta.cached_hit_rate_pct, 0).toFixed(1)}%)</span>
+                  <span>•</span>
+                  <span>Est. Cost: ${safeNum(aiMeta.est_cost_usd, 0).toFixed(5)}</span>
+                </div>
+              )}
               {rationale && (
                 <div className="bg-slate-950/90 border border-fuchsia-800/60 rounded-lg p-2.5 text-[11px] text-slate-200 leading-relaxed">
-                  <span className="font-bold text-fuchsia-300">AI Rationale: </span>{rationale}
+                  <span className="font-bold text-fuchsia-300">AI Notes: </span>{rationale}
                 </div>
               )}
               {lateralComps.length > 0 && (
@@ -22884,19 +23355,41 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
               )}
             </div>
 
+            {/* THESAURUS CROSS-PLAYER TRACE (WHEN INVOKED) */}
+            {(audit?.fallback_tier === 'Thesaurus_Cross_Player' || (Array.isArray(thTrace.synthesized_comps) && thTrace.synthesized_comps.length > 0)) && (
+              <div className="rounded-xl bg-indigo-950/25 border border-indigo-600/50 p-3 space-y-1.5 text-[11px]">
+                <div className="font-extrabold text-indigo-300">
+                  🧬 Cross-Player Position-Locked Thesaurus Trace ({audit?.fallback_tier || thTrace.fallback_tier})
+                </div>
+                <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80">
+                  {(thTrace.synthesized_comps || []).map((sc, i) => (
+                    <div key={i} className="p-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate">{sc.peer_player || sc.title}</div>
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          Raw Peer ${safeNum(sc.raw_peer_sale_usd, 0).toFixed(2)} • Anchor Ratio {safeNum(sc.anchor_ratio, 1).toFixed(2)}×
+                        </div>
+                      </div>
+                      <span className="font-mono font-bold text-indigo-300">${safeNum(sc.item_price, 0).toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* ACCEPTED SOLD COMPS TABLE */}
             <div className="space-y-1.5">
               <div className="font-bold text-emerald-300">✓ Accepted Sold Comps ({accepted.length})</div>
               {accepted.length === 0 ? (
                 <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-slate-400 text-[11px]">
-                  No direct verified sold comps cached yet — priced via intrinsic/scarcity policy floor or click Force Refresh / AI Deep Comp above.
+                  No direct verified sold comps cached yet — priced via {audit?.fallback_tier || 'IVal / Policy Floor'} or click Force Refresh / AI Valuation above.
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/80">
                   <table className="w-full text-left text-[11px]">
                     <thead className="bg-slate-900 text-slate-400">
                       <tr>
-                        <th className="p-2">Sold Listing Title</th>
+                        <th className="p-2">Sold Listing Title &amp; Venue</th>
                         <th className="p-2">Sale Date</th>
                         <th className="p-2 text-right">Item Price</th>
                         <th className="p-2 text-right">Weight</th>
@@ -22905,13 +23398,22 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                     <tbody className="divide-y divide-slate-800/80">
                       {accepted.map((c, idx) => {
                         const link = c.url || c.link || '';
+                        const vKey = String(c.venue || c.source || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+                        const bpNote = VENUE_BP_LABELS[vKey];
                         return (
                           <tr key={idx}>
-                            <td className="p-2 max-w-xs truncate">
-                              {link ? (
-                                <a href={link} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline font-semibold">{c.title || link}</a>
-                              ) : (
-                                <span className="text-slate-200">{c.title || 'Sold Comp'}</span>
+                            <td className="p-2 max-w-xs">
+                              <div className="truncate">
+                                {link ? (
+                                  <a href={link} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline font-semibold">{c.title || link}</a>
+                                ) : (
+                                  <span className="text-slate-200">{c.title || 'Sold Comp'}</span>
+                                )}
+                              </div>
+                              {bpNote && (
+                                <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-700/70 text-[9.5px] font-mono text-amber-200">
+                                  {bpNote} &rarr; eBay parity
+                                </span>
                               )}
                             </td>
                             <td className="p-2 font-mono text-slate-400 whitespace-nowrap">{c.sale_date || c.date || '—'}</td>
@@ -25413,7 +25915,137 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [uploadResult, setUploadResult] = useState(null);
   const [uploadError, setUploadError] = useState('');
+  const [rawPasteText, setRawPasteText] = useState('');
+  const [sqLog, setSqLog] = useState({ entries: [], pending_stubs: [], imports_dir: '', gdrive_dir: '' });
+  const [scanBusy, setScanBusy] = useState(false);
+  const [rssBusy, setRssBusy] = useState(false);
+  const [rssResult, setRssResult] = useState(null);
+  const [thesaurusStats, setThesaurusStats] = useState(null);
+  const [thesaurusBusy, setThesaurusBusy] = useState(false);
   const fileInputRef = useRef(null);
+
+  const loadSlabSquatchAndThesaurus = useCallback(() => {
+    fetch(`${NODE_API_BASE}/pack-odds/slabsquatch-log?limit=15`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setSqLog({
+            entries: Array.isArray(res.entries) ? res.entries : [],
+            pending_stubs: Array.isArray(res.pending_stubs) ? res.pending_stubs : [],
+            imports_dir: res.imports_dir || '',
+            gdrive_dir: res.gdrive_dir || '',
+          });
+        }
+      })
+      .catch(() => {});
+    fetch(`${NODE_API_BASE}/valuation/thesaurus/status`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) setThesaurusStats(res);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadSlabSquatchAndThesaurus();
+  }, [loadSlabSquatchAndThesaurus]);
+
+  const handleScanSlabSquatch = () => {
+    if (scanBusy) return;
+    setScanBusy(true);
+    fetch(`${NODE_API_BASE}/pack-odds/slabsquatch-scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_gdrive: true }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        loadSlabSquatchAndThesaurus();
+        pushNotification(
+          '📂 SlabSquatch Folder Scan',
+          `Scanned ${res.files_scanned || 0} file(s), ingested ${res.files_ingested || 0}, resolved ${(res.pending_resolved || []).length} stub(s).`,
+          'DevTools',
+          res?.ok === false ? 'warning' : 'success'
+        );
+      })
+      .catch((err) => pushNotification('SlabSquatch Scan Error', err?.message || 'Scan failed.', 'DevTools', 'error'))
+      .finally(() => setScanBusy(false));
+  };
+
+  const handleCheckRss = () => {
+    if (rssBusy) return;
+    setRssBusy(true);
+    fetch(`${NODE_API_BASE}/pack-odds/slabsquatch-rss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        setRssResult(res);
+        pushNotification(
+          '📡 SlabSquatch RSS Checked',
+          res?.error ? res.error : `Found ${(res.entries || []).length} post(s), ${(res.new_entries || []).length} new.`,
+          'DevTools',
+          res?.error ? 'warning' : 'info'
+        );
+      })
+      .catch((err) => pushNotification('RSS Check Error', err?.message || 'Failed.', 'DevTools', 'error'))
+      .finally(() => setRssBusy(false));
+  };
+
+  const handleRefreshThesaurus = () => {
+    if (thesaurusBusy) return;
+    setThesaurusBusy(true);
+    fetch(`${NODE_API_BASE}/valuation/thesaurus/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        loadSlabSquatchAndThesaurus();
+        pushNotification(
+          '🧬 Player Thesaurus Refreshed',
+          `Built ${res.clusters_written || 0} player cluster(s) and ${res.benchmarks_written || 0} benchmark median(s).`,
+          'DevTools',
+          'success'
+        );
+      })
+      .catch((err) => pushNotification('Thesaurus Refresh Error', err?.message || 'Failed.', 'DevTools', 'error'))
+      .finally(() => setThesaurusBusy(false));
+  };
+
+  const handleIngestPastedText = () => {
+    const txt = String(rawPasteText || '').trim();
+    if (!txt || uploadBusy) return;
+    setUploadError('');
+    setUploadBusy(true);
+    fetch(`${NODE_API_BASE}/pack-odds/slabsquatch-ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        raw_text: txt,
+        set_name: setNameInput.trim(),
+        source_type: sourceType,
+      }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          const msg = res?.error || `HTTP ${status}`;
+          setUploadError(msg);
+          pushNotification('SlabSquatch Paste Ingest Failed', msg, 'DevTools', 'error');
+          return;
+        }
+        setUploadResult(res);
+        setRawPasteText('');
+        loadSlabSquatchAndThesaurus();
+        pushNotification('📊 SlabSquatch Text Ingested', res.message || `Updated ${res.subsetsUpdated || 0} subset(s).`, 'DevTools', 'success');
+      })
+      .catch((err) => setUploadError(err?.message || 'Ingest failed.'))
+      .finally(() => setUploadBusy(false));
+  };
 
   const handleRefreshPackOdds = () => {
     if (refreshBusy) return;
@@ -25446,14 +26078,17 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
     if (!file || uploadBusy) return;
     setUploadError('');
     setUploadBusy(true);
+    const fname = String(file.name || 'pack_odds.pdf');
+    const isPdf = fname.toLowerCase().endsWith('.pdf');
+    const endpoint = isPdf ? `${NODE_API_BASE}/pack-odds/upload` : `${NODE_API_BASE}/pack-odds/slabsquatch-ingest`;
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
-      fetch(`${NODE_API_BASE}/pack-odds/upload`, {
+      fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          filename: file.name || 'pack_odds.pdf',
+          filename: fname,
           content_base64: dataUrl,
           set_name: setNameInput.trim(),
           source_type: sourceType,
@@ -25464,12 +26099,13 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
           if (!ok || res?.success === false) {
             const msg = res?.error || `HTTP ${status}`;
             setUploadError(msg);
-            pushNotification('Pack Odds PDF Upload Failed', msg, 'DevTools', 'error');
+            pushNotification('Pack Odds / SlabSquatch Upload Failed', msg, 'DevTools', 'error');
             return;
           }
           setUploadResult(res);
+          loadSlabSquatchAndThesaurus();
           pushNotification(
-            '📄 Pack Odds PDF Ingested',
+            '📄 Pack Odds / SlabSquatch Ingested',
             res.message || `Updated ${res.subsetsUpdated || 0} subset(s) for ${res.setName || 'set'}.`,
             'DevTools',
             'success'
@@ -25478,13 +26114,13 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
         .catch((err) => {
           const msg = err?.message || 'Upload failed.';
           setUploadError(msg);
-          pushNotification('Pack Odds PDF Upload Error', msg, 'DevTools', 'error');
+          pushNotification('Pack Odds Upload Error', msg, 'DevTools', 'error');
         })
         .finally(() => setUploadBusy(false));
     };
     reader.onerror = () => {
       setUploadBusy(false);
-      setUploadError('Could not read selected PDF file.');
+      setUploadError('Could not read selected file.');
     };
     reader.readAsDataURL(file);
   };
@@ -25500,7 +26136,7 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
             Recompute common-to-rare subset rankings across checklists or drop in Topps Odds / Print-Run Guide PDFs.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
             <input
               type="checkbox"
@@ -25508,7 +26144,7 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
               onChange={(e) => setFetchOnline(e.target.checked)}
               className="accent-sky-500"
             />
-            <span>Fetch online odds (fetch_online)</span>
+            <span>Fetch online odds</span>
           </label>
           <button
             type="button"
@@ -25517,6 +26153,30 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
             className="px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white font-bold text-xs shadow"
           >
             {refreshBusy ? '⏳ Refreshing...' : '📊 Refresh Pack Odds'}
+          </button>
+          <button
+            type="button"
+            disabled={scanBusy}
+            onClick={handleScanSlabSquatch}
+            className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+          >
+            {scanBusy ? '⏳ Scanning...' : '📂 Scan Now'}
+          </button>
+          <button
+            type="button"
+            disabled={rssBusy}
+            onClick={handleCheckRss}
+            className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+          >
+            {rssBusy ? '⏳ Checking...' : '📡 Check RSS'}
+          </button>
+          <button
+            type="button"
+            disabled={thesaurusBusy}
+            onClick={handleRefreshThesaurus}
+            className="px-3 py-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 disabled:opacity-50 text-white font-bold text-xs shadow"
+          >
+            {thesaurusBusy ? '⏳ Refreshing...' : '🧬 Refresh Player Thesaurus'}
           </button>
         </div>
       </div>
@@ -25580,7 +26240,7 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,application/pdf"
+              accept=".xlsx,.csv,.pdf,.txt,.md,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -25588,10 +26248,109 @@ function DevToolsPackOddsPanel({ skin, pushNotification, dynamicSets = [] }) {
                 e.target.value = '';
               }}
             />
-            {uploadBusy ? '⏳ Uploading & Parsing PDF...' : '📄 Drop Pack Odds PDF here or click to browse'}
+            {uploadBusy ? '⏳ Uploading & Parsing...' : '📊 Drop .xlsx, .csv, or .pdf here or click to browse'}
           </div>
         </div>
       </div>
+
+      {/* PASTE RAW TEXT / HTML + WATCHED FOLDERS & THESAURUS STATUS */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 text-xs">
+        <div className="lg:col-span-6 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[10.5px] font-bold text-slate-300">📋 Paste Raw SlabSquatch Text / HTML</span>
+            <button
+              type="button"
+              disabled={uploadBusy || !rawPasteText.trim()}
+              onClick={handleIngestPastedText}
+              className="px-2.5 py-1 rounded-lg bg-sky-800 hover:bg-sky-700 disabled:opacity-40 text-white font-bold text-[11px]"
+            >
+              Ingest Pasted Text
+            </button>
+          </div>
+          <textarea
+            rows={2}
+            value={rawPasteText}
+            onChange={(e) => setRawPasteText(e.target.value)}
+            placeholder="Paste SlabSquatch print-run table, HTML, or lines like: Base Foil Filagree- ~820 ea"
+            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-[11px] font-mono text-slate-200"
+          />
+        </div>
+        <div className="lg:col-span-6 rounded-xl bg-slate-950/85 border border-slate-800 p-2.5 space-y-1 text-[11px]">
+          <div className="font-bold text-emerald-300">📂 Watched Folders &amp; 🧬 Thesaurus Status</div>
+          <div className="font-mono text-[10px] text-slate-400 truncate" title={sqLog.imports_dir}>
+            Local: {sqLog.imports_dir || 'Data/Checklists_and_Resources/SlabSquatch_Imports'}
+          </div>
+          <div className="font-mono text-[10px] text-slate-400 truncate" title={sqLog.gdrive_dir || 'Not mounted / Sandbox isolated'}>
+            G:\My Drive: {sqLog.gdrive_dir || 'Not mounted / Sandbox isolated'}
+          </div>
+          <div className="font-mono text-[10.5px] text-indigo-300 pt-0.5">
+            Thesaurus: {thesaurusStats?.clusters_count ?? 0} clusters • {thesaurusStats?.benchmarks_count ?? 0} benchmarks • {thesaurusStats?.overrides_count ?? 0} overrides
+          </div>
+        </div>
+      </div>
+
+      {rssResult && Array.isArray(rssResult.entries) && rssResult.entries.length > 0 && (
+        <div className="rounded-xl bg-slate-950/90 border border-amber-600/50 p-2.5 space-y-1 text-[11px]">
+          <div className="font-bold text-amber-300">📡 Latest SlabSquatch RSS Posts ({rssResult.entries.length})</div>
+          <div className="space-y-0.5">
+            {rssResult.entries.slice(0, 5).map((e, i) => (
+              <div key={i} className="flex items-center justify-between gap-2">
+                <a href={e.link} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline truncate">{e.title || e.link}</a>
+                <span className="font-mono text-[10px] text-slate-400 shrink-0">{e.pub_date || ''}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {sqLog.pending_stubs.length > 0 && (
+        <div className="rounded-xl bg-amber-950/25 border border-amber-600/50 p-2.5 space-y-1.5 text-[11px]">
+          <div className="font-bold text-amber-300">⏳ Unresolved Pending SlabSquatch Stubs ({sqLog.pending_stubs.length})</div>
+          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/80">
+            <table className="w-full text-left text-[10.5px]">
+              <thead className="bg-slate-900 text-slate-400">
+                <tr>
+                  <th className="p-1.5">Set / Post</th>
+                  <th className="p-1.5">Source</th>
+                  <th className="p-1.5 text-right">Age (h)</th>
+                  <th className="p-1.5">Post &amp; Detected Links</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {sqLog.pending_stubs.map((st, idx) => (
+                  <tr key={st.stub_file || idx}>
+                    <td className="p-1.5 font-semibold text-white">{st.set_name || st.post_title}</td>
+                    <td className="p-1.5 font-mono text-slate-400">{st.source_dir}</td>
+                    <td className="p-1.5 text-right font-mono text-amber-300">{safeNum(st.age_hours, 0).toFixed(1)}h</td>
+                    <td className="p-1.5 space-x-2">
+                      {st.post_url && (
+                        <a href={st.post_url} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline font-semibold">Open Post</a>
+                      )}
+                      {(st.detected_links || []).filter((l) => l && l !== st.post_url).slice(0, 2).map((lnk, li) => (
+                        <a key={li} href={lnk} target="_blank" rel="noreferrer" className="text-emerald-300 hover:underline font-mono">Link {li + 1}</a>
+                      ))}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {sqLog.entries.length > 0 && (
+        <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 space-y-1 text-[11px]">
+          <div className="font-bold text-slate-300">🧾 Recent SlabSquatch Ingest Log ({sqLog.entries.length})</div>
+          <div className="max-h-28 overflow-auto divide-y divide-slate-800/70 font-mono text-[10.5px]">
+            {sqLog.entries.slice(0, 8).map((en, idx) => (
+              <div key={en.ingest_id || idx} className="py-1 flex items-center justify-between gap-2">
+                <span className="text-white truncate">{en.set_name} ({en.source_name})</span>
+                <span className="text-emerald-300 shrink-0">{en.subsets_parsed} subsets • {en.anchors_derived} anchors</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {uploadError && (
         <div className="px-3 py-2 rounded-xl bg-rose-950/85 border border-rose-500/70 text-xs text-rose-200">

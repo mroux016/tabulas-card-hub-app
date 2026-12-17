@@ -9,7 +9,7 @@ CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
 DEFAULT_FALLBACK_VERSION = "0.30.0-beta.1"
 DEFAULT_FALLBACK_DATE = "2026-12-16"
 DEFAULT_FALLBACK_TITLE = (
-    "Valuation Engine v2 Phases 1–2: Multi-Source Comps, SlabSquatch Dual-Folder & Pending Watcher, Position-Locked Player Thesaurus, Gemini 4 Hydrogen/Neon Pipeline & Parallel CLI Workers"
+    "Valuation Engine v2 Phases 1–3: Multi-Source Comps, SlabSquatch ETL & Watcher, Position-Locked Player Thesaurus, Gemini 4 Hydrogen/Neon Pipeline, REST API, Settings Backup & Classic-Runtime React UI"
 )
 
 _PRE_STAGE_RANKS = {

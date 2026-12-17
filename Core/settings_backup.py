@@ -62,6 +62,8 @@ _SENSITIVE_KEY_TOKENS = (
     "webhook",
     "private_key",
     "client_secret",
+    "client_id",
+    "ebay_client_id",
     "refresh_token",
     "access_token",
 )
@@ -151,6 +153,13 @@ def sanitize_settings_payload(obj: Any) -> Any:
         cleaned = _URL_CREDS_RE.sub(r"\1", obj)
         if _SENSITIVE_VALUE_RE.search(cleaned):
             return ""
+        try:
+            import Core.secret_vault as _sv
+            scrubbed = _sv.scrub_secrets_from_text(cleaned)
+            if _sv.REDACTED_PLACEHOLDER in scrubbed:
+                return ""
+        except Exception:
+            pass
         return cleaned
     return obj
 
@@ -456,6 +465,13 @@ def collect_current_settings(*, backup_dir: Optional[Path | str] = None) -> dict
         "set_library_dir": str(getattr(_cfg, "SET_LIBRARY_ROOT", getattr(_cfg, "SET_LIB_ROOT", ""))),
         "archive_dir": str(getattr(_cfg, "ARCHIVE_DIR", "")),
     }
+
+    # 14. Player Thesaurus Overrides (v0.30.0-beta.1)
+    try:
+        from Core.player_thesaurus import load_player_thesaurus_overrides
+        sections["player_thesaurus_overrides"] = load_player_thesaurus_overrides() or {"players": {}}
+    except Exception:
+        sections["player_thesaurus_overrides"] = {"players": {}}
 
     return sanitize_settings_payload(sections)
 
@@ -981,6 +997,12 @@ def restore_snapshot(
         if _want("backup_prefs") and isinstance(target_sections.get("backup_prefs"), dict):
             save_backup_prefs(target_sections["backup_prefs"], backup_dir=backup_dir)
             restored.append("backup_prefs")
+
+        # 14. Player Thesaurus Overrides
+        if _want("player_thesaurus_overrides") and isinstance(target_sections.get("player_thesaurus_overrides"), dict):
+            from Core.player_thesaurus import save_player_thesaurus_overrides
+            save_player_thesaurus_overrides(target_sections["player_thesaurus_overrides"])
+            restored.append("player_thesaurus_overrides")
 
         post_snap = create_snapshot(reason="post_restore", backup_dir=backup_dir)
         return {

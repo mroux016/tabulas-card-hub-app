@@ -3947,6 +3947,10 @@ def execute_valuation_pricing_workflow(
     persist: bool = True,
     transport=None,
     db_path: Optional[Path] = None,
+    allow_neon_escalation: bool = False,
+    manual_deep_ai: bool = False,
+    enable_auction_houses: bool = False,
+    enable_thesaurus: bool = True,
     progress_cb=None,
     log_cb=None,
 ) -> dict:
@@ -3974,6 +3978,10 @@ def execute_valuation_pricing_workflow(
                 offline_only=offline_only,
                 transport=transport,
                 db_path=db_path,
+                enable_auction_houses=enable_auction_houses,
+                enable_thesaurus=enable_thesaurus,
+                enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
+                ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
             )
             priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
         else:
@@ -3984,6 +3992,10 @@ def execute_valuation_pricing_workflow(
                 progress_cb=progress_cb,
                 transport=transport,
                 db_path=db_path,
+                enable_auction_houses=enable_auction_houses,
+                enable_thesaurus=enable_thesaurus,
+                enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
+                ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
             )
             priced_list, summary_d = _extract_batch_priced_items(b_res, len(in_cards))
         deduped_q = int(summary_d.get("unique_stacks") or len({
@@ -4095,6 +4107,10 @@ def execute_valuation_pricing_workflow(
                 offline_only=offline_only,
                 transport=transport,
                 db_path=db_path,
+                enable_auction_houses=enable_auction_houses,
+                enable_thesaurus=enable_thesaurus,
+                enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
+                ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
             )
             priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
             if progress_cb:
@@ -4107,6 +4123,10 @@ def execute_valuation_pricing_workflow(
                 progress_cb=progress_cb,
                 transport=transport,
                 db_path=db_path,
+                enable_auction_houses=enable_auction_houses,
+                enable_thesaurus=enable_thesaurus,
+                enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
+                ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
             )
             priced_list, summary_d = _extract_batch_priced_items(b_res, len(selected_cards))
 
@@ -4243,6 +4263,10 @@ def execute_valuation_pricing_workflow(
             offline_only=offline_only,
             transport=transport,
             db_path=db_path,
+            enable_auction_houses=enable_auction_houses,
+            enable_thesaurus=enable_thesaurus,
+            enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
+            ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
         )
         priced_list, summary_d = [dict(one_res or {})], {"unique_stacks": 1, "network_lookups": 0 if (one_res or {}).get("cache_hit") else 1}
         if progress_cb:
@@ -4255,6 +4279,10 @@ def execute_valuation_pricing_workflow(
             progress_cb=progress_cb,
             transport=transport,
             db_path=db_path,
+            enable_auction_houses=enable_auction_houses,
+            enable_thesaurus=enable_thesaurus,
+            enable_ai_escalation=bool(allow_neon_escalation or manual_deep_ai),
+            ai_model_id="gemini-4-neon" if allow_neon_escalation else "gemini-4-hydrogen",
         )
         priced_list, summary_d = _extract_batch_priced_items(b_res, len(selected_cards))
 
@@ -6251,6 +6279,10 @@ def run_background_job_from_file(payload_path: Path):
                 offline_only=offline_only,
                 rip_status=rip_status_ovr,
                 apply_to_stack=apply_stack_val,
+                allow_neon_escalation=bool(payload.get("allow_neon_escalation", False)),
+                manual_deep_ai=bool(payload.get("manual_deep_ai", False)),
+                enable_auction_houses=bool(payload.get("enable_auction_houses", False)),
+                enable_thesaurus=bool(payload.get("enable_thesaurus", True)),
                 progress_cb=_on_price_progress,
                 log_cb=_worker_log_cb,
             )

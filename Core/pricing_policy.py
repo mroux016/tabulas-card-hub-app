@@ -186,6 +186,12 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "default_ai_model": "gemini-4-hydrogen",
         "default_thinking_level": "high",
     },
+    "slabsquatch_automation": {
+        "watched_gdrive_dir": r"G:\My Drive\Tabulas Card Hub\SlabSquatch_Imports",
+        "pending_reminder_hours": 48.0,
+        "rss_enabled": True,
+        "rss_feed_url": "https://slabsquatch.substack.com/feed",
+    },
 }
 
 _PARALLEL_HINT_RE = re.compile(
@@ -292,10 +298,90 @@ def _apply_flat_policy_aliases(policy: dict[str, Any], updates: Mapping[str, Any
         "psa_fee": ("grading", "psa_fee"),
         "bgs_fee": ("grading", "bgs_fee"),
         "sgc_fee": ("grading", "sgc_fee"),
+        "ai_escalation_min_usd": ("valuation_v2", "ai_escalation_min_usd"),
+        "ai_daily_budget_usd": ("valuation_v2", "ai_daily_budget_usd"),
+        "ai_monthly_budget_usd": ("valuation_v2", "ai_monthly_budget_usd"),
+        "default_ai_model": ("valuation_v2", "default_ai_model"),
+        "default_thinking_level": ("valuation_v2", "default_thinking_level"),
+        "dynamic_portfolio_floor_enabled": ("dynamic_portfolio_floor", "enabled"),
+        "slabsquatch_gdrive_dir": ("slabsquatch_automation", "watched_gdrive_dir"),
+        "slabsquatch_pending_reminder_hours": ("slabsquatch_automation", "pending_reminder_hours"),
     }
     for flat_key, (sec, sub_key) in flat_map.items():
         if flat_key in updates and not isinstance(updates[flat_key], Mapping):
             policy.setdefault(sec, {})[sub_key] = updates[flat_key]
+
+
+def validate_pricing_policy_updates(updates: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    """Validates Valuation Engine v2 policy fields before saving."""
+    if not isinstance(updates, Mapping):
+        return False, "Policy updates must be a JSON object."
+
+    v2 = updates.get("valuation_v2") if isinstance(updates.get("valuation_v2"), Mapping) else {}
+    dp = updates.get("dynamic_portfolio_floor") if isinstance(updates.get("dynamic_portfolio_floor"), Mapping) else {}
+    bf = updates.get("bundles_and_fees") if isinstance(updates.get("bundles_and_fees"), Mapping) else {}
+    sq = updates.get("slabsquatch_automation") if isinstance(updates.get("slabsquatch_automation"), Mapping) else {}
+
+    model_val = v2.get("default_ai_model") if "default_ai_model" in v2 else updates.get("default_ai_model")
+    if model_val is not None:
+        m_str = str(model_val).strip()
+        if m_str not in ("gemini-4-hydrogen", "gemini-4-neon"):
+            return False, f"Invalid default_ai_model {m_str!r}; expected 'gemini-4-hydrogen' or 'gemini-4-neon'."
+
+    think_val = v2.get("default_thinking_level") if "default_thinking_level" in v2 else updates.get("default_thinking_level")
+    if think_val is not None:
+        t_str = str(think_val).strip().lower()
+        if t_str not in ("medium", "high", "xhigh"):
+            return False, f"Invalid default_thinking_level {t_str!r}; expected 'medium', 'high', or 'xhigh'."
+
+    def _chk_nonneg(val: Any, label: str) -> Optional[str]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return f"Invalid numeric value for {label}: {val!r}"
+        if not math.isfinite(f) or f < 0.0:
+            return f"{label} must be >= 0 (got {val!r})."
+        return None
+
+    checks = [
+        (_chk_nonneg(v2.get("ai_escalation_min_usd") if "ai_escalation_min_usd" in v2 else updates.get("ai_escalation_min_usd"), "valuation_v2.ai_escalation_min_usd")),
+        (_chk_nonneg(v2.get("ai_daily_budget_usd") if "ai_daily_budget_usd" in v2 else updates.get("ai_daily_budget_usd"), "valuation_v2.ai_daily_budget_usd")),
+        (_chk_nonneg(v2.get("ai_monthly_budget_usd") if "ai_monthly_budget_usd" in v2 else updates.get("ai_monthly_budget_usd"), "valuation_v2.ai_monthly_budget_usd")),
+        (_chk_nonneg(bf.get("ebay_fixed_fee_under_10"), "bundles_and_fees.ebay_fixed_fee_under_10")),
+        (_chk_nonneg(bf.get("ebay_fixed_fee_over_10"), "bundles_and_fees.ebay_fixed_fee_over_10")),
+        (_chk_nonneg(bf.get("ebay_fixed_fee_threshold"), "bundles_and_fees.ebay_fixed_fee_threshold")),
+        (_chk_nonneg(sq.get("pending_reminder_hours") if "pending_reminder_hours" in sq else updates.get("slabsquatch_pending_reminder_hours"), "slabsquatch_automation.pending_reminder_hours")),
+    ]
+    for err in checks:
+        if err:
+            return False, err
+
+    if "stale_comp_days" in v2 and v2["stale_comp_days"] is not None:
+        try:
+            if int(float(v2["stale_comp_days"])) < 1:
+                return False, "valuation_v2.stale_comp_days must be >= 1."
+        except (TypeError, ValueError):
+            return False, f"Invalid valuation_v2.stale_comp_days: {v2['stale_comp_days']!r}"
+
+    if "subsidy_pool_share_pct" in dp and dp["subsidy_pool_share_pct"] is not None:
+        try:
+            sp = float(dp["subsidy_pool_share_pct"])
+            if not (0.0 <= sp <= 1.0):
+                return False, "dynamic_portfolio_floor.subsidy_pool_share_pct must be between 0.0 and 1.0."
+        except (TypeError, ValueError):
+            return False, f"Invalid dynamic_portfolio_floor.subsidy_pool_share_pct: {dp['subsidy_pool_share_pct']!r}"
+
+    if "min_grade_ev_guard" in dp and dp["min_grade_ev_guard"] is not None:
+        try:
+            mg = float(dp["min_grade_ev_guard"])
+            if not (1.0 <= mg <= 10.0):
+                return False, "dynamic_portfolio_floor.min_grade_ev_guard must be between 1.0 and 10.0."
+        except (TypeError, ValueError):
+            return False, f"Invalid dynamic_portfolio_floor.min_grade_ev_guard: {dp['min_grade_ev_guard']!r}"
+
+    return True, None
 
 
 def load_pricing_policy(path: Optional[Path] = None) -> dict[str, Any]:

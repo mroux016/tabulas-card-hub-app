@@ -585,6 +585,118 @@ def check_ai_budget_soft_caps(
     }
 
 
+def get_ai_budget_summary(
+    *,
+    daily_cap_usd: Optional[float] = None,
+    monthly_cap_usd: Optional[float] = None,
+    db_path: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Returns daily & monthly Gemini 4 token, cache-hit, and USD spend telemetry."""
+    ref_now = now or _now_utc()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    day_k = ref_now.strftime("%Y-%m-%d")
+    month_k = ref_now.strftime("%Y-%m")
+
+    pol = load_pricing_policy()
+    v2_cfg = pol.get("valuation_v2") if isinstance(pol.get("valuation_v2"), Mapping) else {}
+    eff_daily_cap = float(daily_cap_usd if daily_cap_usd is not None else (v2_cfg.get("ai_daily_budget_usd") or 5.00))
+    eff_monthly_cap = float(monthly_cap_usd if monthly_cap_usd is not None else (v2_cfg.get("ai_monthly_budget_usd") or 50.00))
+
+    def _agg_row(row: Any) -> dict[str, Any]:
+        if not row:
+            return {
+                "calls": 0,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "thought_tokens": 0,
+                "grounding_queries": 0,
+                "est_cost_usd": 0.0,
+                "cached_hit_rate_pct": 0.0,
+            }
+        in_tok = int(row["in_tok"] or 0)
+        ca_tok = int(row["ca_tok"] or 0)
+        return {
+            "calls": int(row["calls"] or 0),
+            "input_tokens": in_tok,
+            "cached_tokens": ca_tok,
+            "output_tokens": int(row["out_tok"] or 0),
+            "thought_tokens": int(row["th_tok"] or 0),
+            "grounding_queries": int(row["gq"] or 0),
+            "est_cost_usd": round(float(row["cost_usd"] or 0.0), 6),
+            "cached_hit_rate_pct": round(100.0 * ca_tok / in_tok, 2) if in_tok > 0 else 0.0,
+        }
+
+    with _valuation_store._connect_valuation_cache(db_path) as conn:
+        _valuation_store.ensure_v2_valuation_schema(conn)
+        d_row = conn.execute(
+            """
+            SELECT COUNT(*) AS calls,
+                   COALESCE(SUM(input_tokens), 0) AS in_tok,
+                   COALESCE(SUM(cached_tokens), 0) AS ca_tok,
+                   COALESCE(SUM(output_tokens), 0) AS out_tok,
+                   COALESCE(SUM(thought_tokens), 0) AS th_tok,
+                   COALESCE(SUM(grounding_queries), 0) AS gq,
+                   COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
+            FROM ai_token_budget_ledger WHERE day_key = ?
+            """,
+            (day_k,),
+        ).fetchone()
+        m_row = conn.execute(
+            """
+            SELECT COUNT(*) AS calls,
+                   COALESCE(SUM(input_tokens), 0) AS in_tok,
+                   COALESCE(SUM(cached_tokens), 0) AS ca_tok,
+                   COALESCE(SUM(output_tokens), 0) AS out_tok,
+                   COALESCE(SUM(thought_tokens), 0) AS th_tok,
+                   COALESCE(SUM(grounding_queries), 0) AS gq,
+                   COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
+            FROM ai_token_budget_ledger WHERE month_key = ?
+            """,
+            (month_k,),
+        ).fetchone()
+        model_rows = conn.execute(
+            """
+            SELECT model_id,
+                   COUNT(*) AS calls,
+                   COALESCE(SUM(input_tokens), 0) AS in_tok,
+                   COALESCE(SUM(cached_tokens), 0) AS ca_tok,
+                   COALESCE(SUM(output_tokens), 0) AS out_tok,
+                   COALESCE(SUM(thought_tokens), 0) AS th_tok,
+                   COALESCE(SUM(grounding_queries), 0) AS gq,
+                   COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
+            FROM ai_token_budget_ledger WHERE month_key = ?
+            GROUP BY model_id
+            """,
+            (month_k,),
+        ).fetchall()
+
+    daily_stats = _agg_row(d_row)
+    monthly_stats = _agg_row(m_row)
+    by_model = {str(r["model_id"]): _agg_row(r) for r in model_rows}
+    daily_rem = round(max(eff_daily_cap - daily_stats["est_cost_usd"], 0.0), 6)
+    monthly_rem = round(max(eff_monthly_cap - monthly_stats["est_cost_usd"], 0.0), 6)
+    allowed = (daily_stats["est_cost_usd"] < eff_daily_cap) and (monthly_stats["est_cost_usd"] < eff_monthly_cap)
+
+    return {
+        "day_key": day_k,
+        "month_key": month_k,
+        "allowed": allowed,
+        "daily_cap_usd": eff_daily_cap,
+        "monthly_cap_usd": eff_monthly_cap,
+        "daily_spent_usd": daily_stats["est_cost_usd"],
+        "monthly_spent_usd": monthly_stats["est_cost_usd"],
+        "daily_remaining_usd": daily_rem,
+        "monthly_remaining_usd": monthly_rem,
+        "daily": daily_stats,
+        "monthly": monthly_stats,
+        "by_model": by_model,
+        "cached_hit_rate_pct": monthly_stats["cached_hit_rate_pct"],
+    }
+
+
 def _encode_image_via_safe_io(img_path: Path | str, *, max_dim: int = 1280) -> Optional[str]:
     """Reads and JPEG-encodes an image strictly via `Core.safe_image_io.imread_safe`."""
     p = Path(img_path)
@@ -779,6 +891,13 @@ def _extract_interaction_steps(resp: Mapping[str, Any]) -> tuple[list[dict[str, 
     if not text_parts and isinstance(resp.get("output_text"), str):
         text_parts.append(resp["output_text"])
 
+    if not text_parts and not tool_calls and isinstance(resp.get("candidates"), list) and resp["candidates"]:
+        cand0 = resp["candidates"][0] if isinstance(resp["candidates"][0], Mapping) else {}
+        parts = ((cand0.get("content") or {}).get("parts") or []) if isinstance(cand0.get("content"), Mapping) else []
+        for p in parts:
+            if isinstance(p, Mapping) and p.get("text"):
+                text_parts.append(str(p["text"]))
+
     return tool_calls, "\n".join(text_parts).strip()
 
 
@@ -813,10 +932,17 @@ def _reconcile_ai_json_with_local_math(
         pr_n = int(ai_json["disambiguated_print_run"])
         merged_card["Print_Run"] = "1/1" if pr_n == 1 else f"/{pr_n}"
 
+    fb_anchor = None
+    if not sold_comps:
+        ai_med = _to_float(ai_json.get("sold_median_usd") or ai_json.get("market_value"), 0.0)
+        if ai_med > 0:
+            fb_anchor = {"anchor_usd": ai_med, "fallback_tier": "ai_deep_comp"}
+
     math_out = compute_valuation_math(
         merged_card,
         sold_comps=sold_comps,
         active_listings=active_listings,
+        fallback_anchor=fb_anchor,
         pop_stats=pop_stats,
         policy=policy,
     )
@@ -1094,14 +1220,24 @@ def run_valuation_ai_pipeline(
         policy=pol,
     )
 
+    est_cost_usd = _estimate_usage_cost_usd(chosen_model, **total_usage)
+    cached_hit_rate_pct = (
+        round(100.0 * total_usage["cached_tokens"] / total_usage["input_tokens"], 2)
+        if total_usage["input_tokens"] > 0
+        else 0.0
+    )
+
     return {
         "ok": True,
         "status": "completed",
         "fallback_used": False,
         "model_id": chosen_model,
+        "thinking_level": t_level,
         "interaction_id": prev_id or "",
         "turns_executed": turns_executed,
         "usage": total_usage,
+        "est_cost_usd": est_cost_usd,
+        "cached_hit_rate_pct": cached_hit_rate_pct,
         "ai_output": reconciled_ai,
         "local_math": final_math,
     }
@@ -1119,6 +1255,7 @@ __all__ = [
     "check_ai_budget_soft_caps",
     "estimate_token_count",
     "execute_valuation_tool_call",
+    "get_ai_budget_summary",
     "load_multimodal_card_images",
     "record_ai_token_usage",
     "run_valuation_ai_pipeline",
