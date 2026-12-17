@@ -602,36 +602,38 @@ def record_ai_token_usage(
             grounding_queries=grounding_queries,
         )
     )
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        conn.execute(
-            """
-            INSERT INTO ai_token_budget_ledger (
-                day_key, month_key, sku, stack_key, model_id,
-                thinking_level, task_kind,
-                input_tokens, cached_tokens, output_tokens, thought_tokens,
-                grounding_queries, est_cost_usd, escalated_from, created_at
+    def _write_ledger() -> None:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_token_budget_ledger (
+                    day_key, month_key, sku, stack_key, model_id,
+                    thinking_level, task_kind,
+                    input_tokens, cached_tokens, output_tokens, thought_tokens,
+                    grounding_queries, est_cost_usd, escalated_from, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    day_k,
+                    month_k,
+                    _clean_str(sku) or "",
+                    _clean_str(stack_key) or "UNKNOWN",
+                    model_id,
+                    _clean_str(thinking_level) or "high",
+                    _clean_str(task_kind) or "valuation_disambiguation",
+                    _safe_int(input_tokens, 0),
+                    _safe_int(cached_tokens, 0),
+                    _safe_int(output_tokens, 0),
+                    _safe_int(thought_tokens, 0),
+                    _safe_int(grounding_queries, 0, list_len_fallback=True),
+                    cost_f,
+                    _clean_str(escalated_from) or "",
+                    ref_now.isoformat(timespec="seconds"),
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                day_k,
-                month_k,
-                _clean_str(sku) or "",
-                _clean_str(stack_key) or "UNKNOWN",
-                model_id,
-                _clean_str(thinking_level) or "high",
-                _clean_str(task_kind) or "valuation_disambiguation",
-                _safe_int(input_tokens, 0),
-                _safe_int(cached_tokens, 0),
-                _safe_int(output_tokens, 0),
-                _safe_int(thought_tokens, 0),
-                _safe_int(grounding_queries, 0, list_len_fallback=True),
-                cost_f,
-                _clean_str(escalated_from) or "",
-                ref_now.isoformat(timespec="seconds"),
-            ),
-        )
+
+    _valuation_store._run_sqlite_write_with_retry(_write_ledger)
     return {"day_key": day_k, "month_key": month_k, "est_cost_usd": cost_f}
 
 
@@ -648,16 +650,23 @@ def check_ai_budget_soft_caps(
     day_k = ref_now.strftime("%Y-%m-%d")
     month_k = ref_now.strftime("%Y-%m")
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        d_row = conn.execute(
-            "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS s FROM ai_token_budget_ledger WHERE day_key = ?",
-            (day_k,),
-        ).fetchone()
-        m_row = conn.execute(
-            "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS s FROM ai_token_budget_ledger WHERE month_key = ?",
-            (month_k,),
-        ).fetchone()
+    d_row = None
+    m_row = None
+    target_db = _valuation_store.get_valuation_cache_db_path(db_path)
+    if target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                d_row = conn.execute(
+                    "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS s FROM ai_token_budget_ledger WHERE day_key = ?",
+                    (day_k,),
+                ).fetchone()
+                m_row = conn.execute(
+                    "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS s FROM ai_token_budget_ledger WHERE month_key = ?",
+                    (month_k,),
+                ).fetchone()
+        except Exception:
+            d_row = None
+            m_row = None
     daily_spent = round(float(d_row["s"] if d_row else 0.0), 6)
     monthly_spent = round(float(m_row["s"] if m_row else 0.0), 6)
     exceeded = (daily_spent >= float(daily_cap_usd)) or (monthly_spent >= float(monthly_cap_usd))
@@ -714,34 +723,41 @@ def get_ai_budget_summary(
             "cached_hit_rate_pct": round(100.0 * ca_tok / in_tok, 2) if in_tok > 0 else 0.0,
         }
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        d_row = conn.execute(
-            """
-            SELECT COUNT(*) AS calls,
-                   COALESCE(SUM(input_tokens), 0) AS in_tok,
-                   COALESCE(SUM(cached_tokens), 0) AS ca_tok,
-                   COALESCE(SUM(output_tokens), 0) AS out_tok,
-                   COALESCE(SUM(thought_tokens), 0) AS th_tok,
-                   COALESCE(SUM(grounding_queries), 0) AS gq,
-                   COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
-            FROM ai_token_budget_ledger WHERE day_key = ?
-            """,
-            (day_k,),
-        ).fetchone()
-        m_row = conn.execute(
-            """
-            SELECT COUNT(*) AS calls,
-                   COALESCE(SUM(input_tokens), 0) AS in_tok,
-                   COALESCE(SUM(cached_tokens), 0) AS ca_tok,
-                   COALESCE(SUM(output_tokens), 0) AS out_tok,
-                   COALESCE(SUM(thought_tokens), 0) AS th_tok,
-                   COALESCE(SUM(grounding_queries), 0) AS gq,
-                   COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
-            FROM ai_token_budget_ledger WHERE month_key = ?
-            """,
-            (month_k,),
-        ).fetchone()
+    d_row = None
+    m_row = None
+    target_db = _valuation_store.get_valuation_cache_db_path(db_path)
+    if target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                d_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS calls,
+                           COALESCE(SUM(input_tokens), 0) AS in_tok,
+                           COALESCE(SUM(cached_tokens), 0) AS ca_tok,
+                           COALESCE(SUM(output_tokens), 0) AS out_tok,
+                           COALESCE(SUM(thought_tokens), 0) AS th_tok,
+                           COALESCE(SUM(grounding_queries), 0) AS gq,
+                           COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
+                    FROM ai_token_budget_ledger WHERE day_key = ?
+                    """,
+                    (day_k,),
+                ).fetchone()
+                m_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS calls,
+                           COALESCE(SUM(input_tokens), 0) AS in_tok,
+                           COALESCE(SUM(cached_tokens), 0) AS ca_tok,
+                           COALESCE(SUM(output_tokens), 0) AS out_tok,
+                           COALESCE(SUM(thought_tokens), 0) AS th_tok,
+                           COALESCE(SUM(grounding_queries), 0) AS gq,
+                           COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
+                    FROM ai_token_budget_ledger WHERE month_key = ?
+                    """,
+                    (month_k,),
+                ).fetchone()
+        except Exception:
+            d_row = None
+            m_row = None
         model_rows = conn.execute(
             """
             SELECT model_id,

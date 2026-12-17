@@ -1099,6 +1099,60 @@ def unregister_driver_pid(pid: Optional[int]):
         pass
 
 
+def _terminate_session_driver_pids(session_pids: Sequence[int]) -> None:
+    """Ensures any Chromium/ChromeDriver subprocesses spawned by a stealth session are terminated."""
+    for raw_pid in session_pids or ():
+        try:
+            pid = int(raw_pid or 0)
+            if pid <= 0:
+                continue
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            else:
+                import signal as _sig
+                os.kill(pid, _sig.SIGTERM)
+        except Exception:
+            pass
+
+
+def build_stealth_browser_chromium_args(
+    active_proxy: str = "",
+    disable_gpu: Optional[bool] = None,
+) -> str:
+    """
+    Builds SeleniumBase `chromium_arg` string for TCDB stealth clearance.
+    Defaults to `--disable-gpu,--disable-gpu-compositing` so Chromium never spawns
+    an idle GPU process on the 0.47 GB iGPU (overridable via `disable_gpu=False`,
+    `TABULAS_STEALTH_BROWSER_DISABLE_GPU=0`, or `scraper_settings.stealth_browser_disable_gpu`).
+    """
+    if disable_gpu is None:
+        env_raw = str(os.environ.get("TABULAS_STEALTH_BROWSER_DISABLE_GPU") or "").strip().lower()
+        if env_raw in ("0", "false", "no", "off"):
+            eff_disable_gpu = False
+        elif env_raw in ("1", "true", "yes", "on"):
+            eff_disable_gpu = True
+        else:
+            try:
+                eff_disable_gpu = bool(load_scraper_settings().get("stealth_browser_disable_gpu", True))
+            except Exception:
+                eff_disable_gpu = True
+    else:
+        eff_disable_gpu = bool(disable_gpu)
+
+    args: list[str] = []
+    if eff_disable_gpu:
+        args.extend(["--disable-gpu", "--disable-gpu-compositing"])
+    proxy_clean = str(active_proxy or "").strip()
+    if proxy_clean:
+        args.append(f"--proxy-server={proxy_clean}")
+    return ",".join(args)
+
+
 def cleanup_orphaned_drivers():
     with _TRACKED_DRIVER_PIDS_LOCK:
         pids_to_kill = list(_TRACKED_DRIVER_PIDS)
@@ -1534,8 +1588,9 @@ def connect_session(
 
             session_pids: list[int] = []
             sb_kwargs: dict = {"uc": True, "window_size": "800,1000"}
-            if active_proxy:
-                sb_kwargs["chromium_arg"] = f"--proxy-server={active_proxy}"
+            chromium_arg_str = build_stealth_browser_chromium_args(active_proxy=active_proxy)
+            if chromium_arg_str:
+                sb_kwargs["chromium_arg"] = chromium_arg_str
             if use_fresh_profile:
                 temp_profile_dir = tempfile.mkdtemp(prefix="tcdb_uc_prof_")
                 with _TRACKED_TEMP_PROFILE_DIRS_LOCK:
@@ -1624,7 +1679,12 @@ def connect_session(
 
                     cookies = {cookie["name"]: cookie["value"] for cookie in (sb.driver.get_cookies() or [])}
                     ua = sb.driver.execute_script("return navigator.userAgent;")
+                    try:
+                        sb.driver.quit()
+                    except Exception:
+                        pass
             finally:
+                _terminate_session_driver_pids(session_pids)
                 for spid in session_pids:
                     unregister_driver_pid(spid)
                 if temp_profile_dir:

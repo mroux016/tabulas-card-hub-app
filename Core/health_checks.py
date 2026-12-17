@@ -579,7 +579,7 @@ def _list_stuck_slots() -> list[dict[str, Any]]:
             if not sf.is_file():
                 continue
             st = json.loads(sf.read_text(encoding="utf-8-sig") or "{}")
-            if str(st.get("status") or "").upper() not in ("RUNNING", "PAUSED"):
+            if str(st.get("status") or "").upper() not in ("STARTING", "RUNNING", "PAUSED"):
                 continue
             pid = int(st.get("pid") or 0)
             upd = float(st.get("updated_epoch") or st.get("start_epoch") or 0.0)
@@ -901,7 +901,7 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
                 continue
             w_lane = str(w.get("lane") or lane)
             logs = None
-            if raw in ("RUNNING", "PAUSED"):
+            if raw in ("STARTING", "RUNNING", "PAUSED"):
                 try:
                     logs = cli_mod.get_active_job_logs(max_lines=50, lane=w_lane)
                 except Exception:
@@ -926,6 +926,7 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
             seen_job_ids.add(rid)
             st_raw = str(bg.get("status") or "RUNNING").strip().upper()
             st_norm = {
+                "STARTING": "running",
                 "RUNNING": "running",
                 "COMPLETED": "completed",
                 "FAILED": "failed",
@@ -972,7 +973,7 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
                     continue
                 seen_job_ids.add(tid)
                 st_raw = str(it.get("status") or "RUNNING").strip().upper()
-                st_norm = "running" if st_raw == "RUNNING" else ("failed" if st_raw == "FAILED" else "completed")
+                st_norm = "running" if st_raw in ("STARTING", "RUNNING") else ("failed" if st_raw == "FAILED" else "completed")
                 cur_v = int(it.get("current") or 0)
                 tot_v = max(1, int(it.get("total") or 1))
                 pct_v = float(it.get("percent") or 0.0)
@@ -1090,7 +1091,7 @@ def any_prod_job_running(cli_mod: Any = None) -> bool:
             import cli as cli_mod  # type: ignore[no-redef]
         for st in (cli_mod.get_all_lanes_state() or {}).values():
             for w in (st.get("parallel_workers") or [st]):
-                if isinstance(w, dict) and str(w.get("status") or "").upper() in ("RUNNING", "PAUSED"):
+                if isinstance(w, dict) and str(w.get("status") or "").upper() in ("STARTING", "RUNNING", "PAUSED"):
                     return True
     except Exception:
         return False

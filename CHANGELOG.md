@@ -2,6 +2,18 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.8] — 2026-12-17 — SQLite WAL Lock Elimination, In-Flight Duplicate-Job Guard & Instant Click-Lock, Deterministic dGPU Pinning & COMC Sync Toast Clarity
+
+### Bug Fixes
+- **SQLite WAL Concurrency & Lock Elimination (`Core/valuation_store.py`, `Core/valuation_engine.py`, `Core/comc_rss_engine.py`, `Core/player_thesaurus.py`, `Core/valuation_ai_pipeline.py`, `launch_tabulas_hub.py`)**: Executed `PRAGMA busy_timeout=15000;` first on every connection (`timeout=30.0`), cached initialized DB paths in `_INITIALIZED_VALUATION_DBS` (`_DB_INIT_LOCK` + `(st_dev, st_ino)` tracking) so WAL mode and schema DDL run once per DB path per process, added jittered exponential-backoff `_run_sqlite_write_with_retry()` around all write paths, and switched read-only queries to `PRAGMA query_only=ON;`.
+- **In-Flight Duplicate-Job Guard, `STARTING` State & Click-Lock (`cli.py`, `Core/job_checkpoints.py`, `Core/health_checks.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added `SINGLETON_JOB_TYPES`, `build_job_target_signature()`, and `find_inflight_duplicate_job()` returning HTTP `409` (`already_running: true`) across all background spawn routes; wrote `STARTING` lane state before `subprocess.Popen` with `<5ms` `_fast_lanes_payload_after_dispatch()`; added synchronous `pendingActionKeysRef` click-locks (`⏳ Starting...`) in `App.jsx`; and deduplicated completion toasts per `(job_id, status)`.
+- **Stealth Browser & Deterministic dGPU Pinning (`Core/scraper_engine.py`, `Core/compute_backend.py`, `Core/card_geometry.py`, `Core/parallel_inference.py`, `App.jsx`)**: Added `--disable-gpu,--disable-gpu-compositing` and explicit driver teardown to `launch_stealth_browser()`, saved `preferred_gpu_name` to survive DXGI index flips without falling back onto a `<2 GB` iGPU, and added `process_gpu_diagnostics` to `GET /api/compute/status`.
+
+### Features & Improvements
+- **COMC Sync Toast Clarity (`Core/comc_rss_engine.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Distinguished 60-minute TTL cooldown skips (`fresh/TTL skipped`) from failures in `sync_all_comc_rss_feeds()` and the UI sync toast.
+
+---
+
 ## [v0.30.0-beta.7] — 2026-12-17 — Prod/Sandbox Boot & Shutdown Hardening, Clickable Active Listing Exclusions, v2 Valuations Sources/History Integration & `_Parked_Unknowns` Unparking
 
 ### Bug Fixes

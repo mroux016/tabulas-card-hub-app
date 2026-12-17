@@ -417,41 +417,43 @@ def upsert_player_thesaurus_cluster(
     now_s = _now_iso()
     peers_list = [dict(p) for p in peers if isinstance(p, Mapping)]
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        conn.execute(
-            """
-            INSERT INTO player_thesaurus_clusters (
-                player_norm, display_name, sport, position_group, career_stage,
-                cluster_id, hobby_tier, liquid_anchor_usd, peers_json, source, updated_at
+    def _write_cluster() -> None:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO player_thesaurus_clusters (
+                    player_norm, display_name, sport, position_group, career_stage,
+                    cluster_id, hobby_tier, liquid_anchor_usd, peers_json, source, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(player_norm) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    sport = excluded.sport,
+                    position_group = excluded.position_group,
+                    career_stage = excluded.career_stage,
+                    cluster_id = excluded.cluster_id,
+                    hobby_tier = excluded.hobby_tier,
+                    liquid_anchor_usd = excluded.liquid_anchor_usd,
+                    peers_json = excluded.peers_json,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    p_norm,
+                    _clean_str(player_name),
+                    sp,
+                    pos,
+                    stage,
+                    _clean_str(cluster_id) or f"{sp}_{pos}_{stage}",
+                    _clean_str(hobby_tier) or "Star",
+                    round(max(float(liquid_anchor_usd or 0.0), 0.0), 2),
+                    json.dumps(peers_list),
+                    _clean_str(source) or "local_inventory",
+                    now_s,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(player_norm) DO UPDATE SET
-                display_name = excluded.display_name,
-                sport = excluded.sport,
-                position_group = excluded.position_group,
-                career_stage = excluded.career_stage,
-                cluster_id = excluded.cluster_id,
-                hobby_tier = excluded.hobby_tier,
-                liquid_anchor_usd = excluded.liquid_anchor_usd,
-                peers_json = excluded.peers_json,
-                source = excluded.source,
-                updated_at = excluded.updated_at
-            """,
-            (
-                p_norm,
-                _clean_str(player_name),
-                sp,
-                pos,
-                stage,
-                _clean_str(cluster_id) or f"{sp}_{pos}_{stage}",
-                _clean_str(hobby_tier) or "Star",
-                round(max(float(liquid_anchor_usd or 0.0), 0.0), 2),
-                json.dumps(peers_list),
-                _clean_str(source) or "local_inventory",
-                now_s,
-            ),
-        )
+
+    _valuation_store._run_sqlite_write_with_retry(_write_cluster)
     return {"player_norm": p_norm, "sport": sp, "position_group": pos, "career_stage": stage}
 
 
@@ -478,36 +480,38 @@ def upsert_player_benchmark_median(
     bench_key = f"{p_norm}|{sp}|{b_tier}|{c_cls}|{s_bkt}"
     now_s = _now_iso()
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        conn.execute(
-            """
-            INSERT INTO player_benchmark_medians (
-                benchmark_key, player_norm, sport, brand_tier, card_class,
-                serial_bucket, median_usd, p25_usd, p75_usd, sample_count, updated_at
+    def _write_bench() -> None:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO player_benchmark_medians (
+                    benchmark_key, player_norm, sport, brand_tier, card_class,
+                    serial_bucket, median_usd, p25_usd, p75_usd, sample_count, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(benchmark_key) DO UPDATE SET
+                    median_usd = excluded.median_usd,
+                    p25_usd = excluded.p25_usd,
+                    p75_usd = excluded.p75_usd,
+                    sample_count = excluded.sample_count,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    bench_key,
+                    p_norm,
+                    sp,
+                    b_tier,
+                    c_cls,
+                    s_bkt,
+                    round(max(float(median_usd or 0.0), 0.01), 2),
+                    round(float(p25_usd), 2) if p25_usd is not None else None,
+                    round(float(p75_usd), 2) if p75_usd is not None else None,
+                    max(int(sample_count or 1), 1),
+                    now_s,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(benchmark_key) DO UPDATE SET
-                median_usd = excluded.median_usd,
-                p25_usd = excluded.p25_usd,
-                p75_usd = excluded.p75_usd,
-                sample_count = excluded.sample_count,
-                updated_at = excluded.updated_at
-            """,
-            (
-                bench_key,
-                p_norm,
-                sp,
-                b_tier,
-                c_cls,
-                s_bkt,
-                round(max(float(median_usd or 0.0), 0.01), 2),
-                round(float(p25_usd), 2) if p25_usd is not None else None,
-                round(float(p75_usd), 2) if p75_usd is not None else None,
-                max(int(sample_count or 1), 1),
-                now_s,
-            ),
-        )
+
+    _valuation_store._run_sqlite_write_with_retry(_write_bench)
     return bench_key
 
 
@@ -539,24 +543,28 @@ def _get_player_cluster_and_benchmarks(
             break
 
     benchmarks: list[dict[str, Any]] = []
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        if cluster is None:
-            row = conn.execute(
-                "SELECT * FROM player_thesaurus_clusters WHERE player_norm = ?",
-                (player_norm,),
-            ).fetchone()
-            if row:
-                cluster = dict(row)
-                try:
-                    cluster["peers"] = json.loads(cluster.get("peers_json") or "[]")
-                except Exception:
-                    cluster["peers"] = []
-        b_rows = conn.execute(
-            "SELECT * FROM player_benchmark_medians WHERE player_norm = ? AND sport = ?",
-            (player_norm, sport),
-        ).fetchall()
-        benchmarks = [dict(r) for r in b_rows]
+    target_db = _valuation_store.get_valuation_cache_db_path(db_path)
+    if target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                if cluster is None:
+                    row = conn.execute(
+                        "SELECT * FROM player_thesaurus_clusters WHERE player_norm = ?",
+                        (player_norm,),
+                    ).fetchone()
+                    if row:
+                        cluster = dict(row)
+                        try:
+                            cluster["peers"] = json.loads(cluster.get("peers_json") or "[]")
+                        except Exception:
+                            cluster["peers"] = []
+                b_rows = conn.execute(
+                    "SELECT * FROM player_benchmark_medians WHERE player_norm = ? AND sport = ?",
+                    (player_norm, sport),
+                ).fetchall()
+                benchmarks = [dict(r) for r in b_rows]
+        except Exception:
+            pass
 
     return cluster, benchmarks
 
@@ -665,17 +673,21 @@ def resolve_three_tier_comp_fallback(
 
     peer_entries = list((cluster or {}).get("peers") or [])
     if not peer_entries and cluster is not None:
-        with _valuation_store._connect_valuation_cache(db_path) as conn:
-            _valuation_store.ensure_v2_valuation_schema(conn)
-            c_rows = conn.execute(
-                """
-                SELECT * FROM player_thesaurus_clusters
-                WHERE sport = ? AND position_group = ? AND player_norm != ?
-                """,
-                (profile["sport"], profile["position_group"], p_norm),
-            ).fetchall()
-            for r in c_rows:
-                peer_entries.append(dict(r))
+        target_db = _valuation_store.get_valuation_cache_db_path(db_path)
+        if target_db.is_file() and target_db.stat().st_size > 0:
+            try:
+                with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                    c_rows = conn.execute(
+                        """
+                        SELECT * FROM player_thesaurus_clusters
+                        WHERE sport = ? AND position_group = ? AND player_norm != ?
+                        """,
+                        (profile["sport"], profile["position_group"], p_norm),
+                    ).fetchall()
+                    for r in c_rows:
+                        peer_entries.append(dict(r))
+            except Exception:
+                pass
 
     accepted_synth: list[dict[str, Any]] = []
     rejected_peers: list[dict[str, Any]] = []

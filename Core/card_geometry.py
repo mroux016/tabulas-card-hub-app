@@ -792,15 +792,27 @@ def _run_obb_onnx_only(
     )
 
     try:
+        from Core.compute_backend import _is_small_igpu, load_compute_settings, resolve_target_gpu_device
+        cfg_gpu = load_compute_settings(probe_vram=False)
         avail = ort.get_available_providers()
-        providers = [p for p in ("DmlExecutionProvider", "CPUExecutionProvider") if p in avail]
-        if not providers:
-            providers = ["CPUExecutionProvider"]
+        mode_s = str(cfg_gpu.get("compute_mode") or "auto").strip().lower()
+        use_dml = (mode_s != "cpu") and ("DmlExecutionProvider" in avail)
         opts = ort.SessionOptions()
-        if "DmlExecutionProvider" in providers:
+        if use_dml:
+            dev_id, dev_info = resolve_target_gpu_device(cfg_gpu)
+            if mode_s == "auto" and _is_small_igpu(dev_info):
+                use_dml = False
+        if use_dml:
             opts.enable_mem_pattern = False
             opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        sess = ort.InferenceSession(str(resolved), sess_options=opts, providers=providers)
+            sess = ort.InferenceSession(
+                str(resolved),
+                sess_options=opts,
+                providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                provider_options=[{"device_id": int(dev_id)}, {}],
+            )
+        else:
+            sess = ort.InferenceSession(str(resolved), sess_options=opts, providers=["CPUExecutionProvider"])
         in_name = sess.get_inputs()[0].name
         out_names = [o.name for o in sess.get_outputs()]
         raw = sess.run(out_names[:1], {in_name: tensor})[0]

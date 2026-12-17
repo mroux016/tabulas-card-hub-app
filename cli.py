@@ -261,6 +261,130 @@ TCDB_RATE_LIMITED_JOB_TYPES = {
 }
 HEAVY_TCDB_JOB_TYPES = TCDB_RATE_LIMITED_JOB_TYPES
 
+ACTIVE_JOB_STATUSES: tuple[str, ...] = ("STARTING", "RUNNING", "PAUSED")
+
+SINGLETON_JOB_TYPES: frozenset[str] = frozenset({
+    "refresh_market_valuations",
+    "comc_rss_sync",
+    "comc_rss_discover",
+    "neural_index_sync",
+    "build_neural_index",
+    "master_checklist_rollup",
+    "refresh_pack_odds",
+    "sync_set_library_status",
+    "repair_checklists",
+    "clean_reference_library",
+    "repair_tcdb_directory",
+    "deduplicate_tracked_sets",
+    "thesaurus_refresh",
+    "slab_squatch_etl",
+    "system_maintenance",
+})
+
+
+def build_job_target_signature(job_type: str, payload: Optional[dict] = None) -> str:
+    """Builds a deterministic deduplication signature for an in-flight background job."""
+    import hashlib as _hashlib
+
+    jt = str(job_type or "").strip().lower()
+    pl = payload if isinstance(payload, dict) else {}
+    if jt in SINGLETON_JOB_TYPES:
+        return f"singleton:{jt}"
+    if jt == "price_cards":
+        has_skus = bool(pl.get("skus") or pl.get("sku") or pl.get("SKU"))
+        has_batch = bool(str(pl.get("batch_name") or pl.get("batchName") or "").strip())
+        if not has_skus and not has_batch:
+            return "singleton:refresh_market_valuations"
+
+    scope: dict[str, object] = {}
+    b_name = str(pl.get("batch_name") or pl.get("batchName") or "").strip()
+    if not b_name and pl.get("batch_dir"):
+        b_name = Path(str(pl["batch_dir"])).name
+    if b_name:
+        scope["batch"] = b_name.lower()
+    if isinstance(pl.get("batch_names"), list) and pl["batch_names"]:
+        scope["batches"] = sorted(str(x).strip().lower() for x in pl["batch_names"] if str(x or "").strip())
+    raw_skus = pl.get("skus") if isinstance(pl.get("skus"), list) else (
+        [pl.get("sku") or pl.get("SKU")] if (pl.get("sku") or pl.get("SKU")) else []
+    )
+    clean_skus = sorted({str(s).strip().upper() for s in raw_skus if str(s or "").strip()})
+    if clean_skus:
+        scope["skus"] = clean_skus
+    set_f = str(pl.get("set_filter") or pl.get("set_name") or "").strip()
+    if set_f:
+        scope["set"] = set_f.lower()
+    if isinstance(pl.get("set_names"), list) and pl["set_names"]:
+        scope["set_names"] = sorted(str(x).strip().lower() for x in pl["set_names"] if str(x or "").strip())
+    if isinstance(pl.get("selected_tcdb_sets"), dict) and pl["selected_tcdb_sets"]:
+        scope["tcdb_sets"] = sorted(str(k).strip().lower() for k in pl["selected_tcdb_sets"].keys())
+    if isinstance(pl.get("target_queue"), dict) and pl["target_queue"]:
+        scope["target_queue"] = sorted(str(k).strip().lower() for k in pl["target_queue"].keys())
+    if isinstance(pl.get("feed_ids"), list) and pl["feed_ids"]:
+        scope["feed_ids"] = sorted(str(x).strip().lower() for x in pl["feed_ids"] if str(x or "").strip())
+    elif pl.get("feed_id"):
+        scope["feed_ids"] = [str(pl.get("feed_id")).strip().lower()]
+    if pl.get("target"):
+        scope["target"] = str(pl["target"]).strip().lower()
+
+    digest = _hashlib.sha256(json.dumps(scope, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return f"target:{jt}:{digest}"
+
+
+def find_inflight_duplicate_job(
+    job_type: str,
+    payload: Optional[dict] = None,
+    *,
+    exclude_slot: Optional[str] = None,
+) -> Optional[dict]:
+    """
+    Inspects active worker lanes (`STARTING` / `RUNNING` / `PAUSED` with a live PID or startup grace)
+    and returns matching metadata if a singleton or identical `(job_type, target_signature)` job is active.
+    """
+    jt = str(job_type or "").strip().lower()
+    if not jt:
+        return None
+    cand_sig = build_job_target_signature(jt, payload)
+    excl = str(exclude_slot or "").strip()
+    now_t = time.time()
+
+    for sk in PROCESS_LANES.keys():
+        if excl and sk == excl:
+            continue
+        st = get_active_job_state(lane=sk)
+        status_s = str(st.get("status") or "").upper()
+        if status_s not in ACTIVE_JOB_STATUSES:
+            continue
+        pid_val = int(st.get("pid", 0) or 0)
+        start_ep = float(st.get("start_epoch") or 0.0)
+        in_grace = (now_t - start_ep) < 25.0 if start_ep > 0 else False
+        if pid_val > 0:
+            if not _is_pid_running(pid_val) and not in_grace:
+                continue
+        elif not in_grace:
+            continue
+
+        active_jt = str(st.get("job_type") or "").strip().lower()
+        active_sig = str(st.get("target_signature") or "").strip()
+        if not active_sig:
+            try:
+                meta_pl = _read_lane_meta(sk).get("payload")
+            except Exception:
+                meta_pl = None
+            active_sig = build_job_target_signature(active_jt, meta_pl if isinstance(meta_pl, dict) else None)
+
+        is_dup = (jt in SINGLETON_JOB_TYPES and active_jt == jt) or (bool(active_sig) and active_sig == cand_sig)
+        if is_dup:
+            return {
+                "lane": sk,
+                "pid": pid_val,
+                "status": status_s,
+                "job_type": active_jt,
+                "title": str(st.get("title") or active_jt),
+                "target_signature": active_sig,
+                "job_id": str(st.get("job_id") or ""),
+            }
+    return None
+
 _SLOT_DISPATCH_LOCK = threading.Lock()
 GPU_WORKER_LAUNCH_STAGGER_SECONDS = 1.5
 _LAST_GPU_LAUNCH_TS = 0.0
@@ -839,7 +963,7 @@ def _is_slot_currently_busy(slot_key: str) -> tuple[bool, dict]:
     Does not treat an orphaned queue file on a stopped/dead slot as permanently busy.
     """
     st = get_active_job_state(lane=slot_key)
-    if st.get("status") in ("RUNNING", "PAUSED"):
+    if st.get("status") in ACTIVE_JOB_STATUSES:
         return True, st
     pid = int(st.get("pid", 0) or 0)
     if pid > 0 and _is_pid_running(pid):
@@ -849,7 +973,7 @@ def _is_slot_currently_busy(slot_key: str) -> tuple[bool, dict]:
 
 def _find_running_heavy_tcdb_slot(exclude_slot: Optional[str] = None) -> tuple[Optional[str], int]:
     """
-    Returns `(slot_key, pid)` if any worker slot is currently running/paused OR has queued
+    Returns `(slot_key, pid)` if any worker slot is currently starting/running/paused OR has queued
     a TCDB rate-limited scraper.
     """
     excl = base_lane_from_slot(exclude_slot) if exclude_slot else None
@@ -857,7 +981,7 @@ def _find_running_heavy_tcdb_slot(exclude_slot: Optional[str] = None) -> tuple[O
         if excl and sk == excl:
             continue
         st = get_active_job_state(lane=sk)
-        if st.get("status") in ("RUNNING", "PAUSED"):
+        if st.get("status") in ACTIVE_JOB_STATUSES:
             if _is_tcdb_rate_limited_job(st.get("job_type", ""), title=st.get("title", "")):
                 return sk, int(st.get("pid", 0))
         for q_item in load_lane_job_queue(sk):
@@ -1027,7 +1151,7 @@ def pause_active_job(lane: Optional[str] = None, reason: str = "", cloudflare_pa
         }),
         encoding="utf-8",
     )
-    if state.get("status") in ("RUNNING", "PAUSED"):
+    if state.get("status") in ACTIVE_JOB_STATUSES:
         tot_paused = max(0.0, float(state.get("total_paused_seconds") or 0.0))
         active_el = compute_active_elapsed_seconds(
             "PAUSED",
@@ -1525,11 +1649,11 @@ def get_all_lanes_state() -> dict[str, dict]:
             slot_key = f"{lane_key}__p{s_idx}"
             if get_lane_state_file(slot_key).exists():
                 st_s = get_active_job_state(lane=slot_key)
-                if st_s.get("status") in ("RUNNING", "PAUSED") or (time.time() - float(st_s.get("updated_epoch", 0.0)) < 180.0):
+                if st_s.get("status") in ACTIVE_JOB_STATUSES or (time.time() - float(st_s.get("updated_epoch", 0.0)) < 180.0):
                     clean_slot = {k: v for k, v in st_s.items() if k != "parallel_workers"}
                     slots.append(clean_slot)
                     
-        running_slots = [s for s in slots if s.get("status") in ("RUNNING", "PAUSED")]
+        running_slots = [s for s in slots if s.get("status") in ACTIVE_JOB_STATUSES]
         primary["parallel_workers"] = slots
         primary["running_workers_count"] = len(running_slots)
         primary["queued_jobs"] = load_lane_job_queue(lane_key)
@@ -1674,12 +1798,12 @@ def stop_active_job(lane: Optional[str] = None, wait_timeout: float = 4.5) -> bo
 def _find_available_parallel_slot(base_lane: str) -> str:
     b_lane = base_lane_from_slot(base_lane)
     primary = get_active_job_state(lane=b_lane)
-    if primary.get("status") != "RUNNING" or not _is_pid_running(int(primary.get("pid", 0))):
+    if primary.get("status") not in ACTIVE_JOB_STATUSES or (int(primary.get("pid", 0) or 0) > 0 and not _is_pid_running(int(primary.get("pid", 0)))):
         return b_lane
     for s_idx in range(2, MAX_PARALLEL_SLOTS_PER_LANE + 1):
         slot_key = f"{b_lane}__p{s_idx}"
         st_s = get_active_job_state(lane=slot_key)
-        if st_s.get("status") != "RUNNING" or not _is_pid_running(int(st_s.get("pid", 0))):
+        if st_s.get("status") not in ACTIVE_JOB_STATUSES or (int(st_s.get("pid", 0) or 0) > 0 and not _is_pid_running(int(st_s.get("pid", 0)))):
             return slot_key
     return f"{b_lane}__p2"
 
@@ -1690,9 +1814,9 @@ def _is_any_slot_running_in_lane(base_lane: str) -> tuple[bool, int]:
     slots = [b_lane] + [f"{b_lane}__p{i}" for i in range(2, MAX_PARALLEL_SLOTS_PER_LANE + 1)]
     for sk in slots:
         st = get_active_job_state(lane=sk)
-        if st.get("status") == "RUNNING":
+        if st.get("status") in ACTIVE_JOB_STATUSES:
             pid = int(st.get("pid", 0))
-            if pid > 0 and _is_pid_running(pid):
+            if (pid > 0 and _is_pid_running(pid)) or (pid == 0 and (time.time() - float(st.get("start_epoch") or 0.0)) < 25.0):
                 return True, pid
     return False, 0
 
@@ -1704,6 +1828,7 @@ def start_or_queue_background_job(
     lane: Optional[str] = None,
     execution_mode: str = "queue",
     is_queued_continuation: bool = False,
+    allow_duplicate: bool = False,
 ) -> dict:
     """
     Dynamic 8-Slot Parallel Worker Pool Dispatcher (`slot_1` .. `slot_8`):
@@ -1729,6 +1854,25 @@ def start_or_queue_background_job(
         payload["batch_scope_filters"] = payload.get("batchScopeFilters")
 
     with _SLOT_DISPATCH_LOCK, interprocess_file_lock(LOGS_DIR / "slot_dispatch.lock"):
+        # 0. In-flight duplicate-job guard for singleton & identical target-scoped jobs
+        if not is_queued_continuation and not allow_duplicate:
+            dup = find_inflight_duplicate_job(job_type, payload)
+            if dup is not None:
+                return {
+                    "ok": False,
+                    "success": False,
+                    "already_running": True,
+                    "alreadyRunning": True,
+                    "existing_lane": dup["lane"],
+                    "existing_pid": dup["pid"],
+                    "lane": dup["lane"],
+                    "pid": dup["pid"],
+                    "job_type": str(job_type or ""),
+                    "queued": False,
+                    "queuePosition": 0,
+                    "message": f"'{dup['title']}' is already {dup['status'].lower()} on {dup['lane']} (PID {dup['pid'] or 'starting'}).",
+                }
+
         # 1. ONLY TCDB web scrapers serialize behind each other (to respect TCDB's ~25 req/min rate limit).
         if _is_tcdb_rate_limited_job(job_type, payload=payload, title=title):
             exclude_sk = base_lane_from_slot(lane) if (is_queued_continuation and lane) else None
@@ -1953,8 +2097,10 @@ def start_or_queue_background_job(
         launch_ep = float(resume_s_ep) if resume_s_ep is not None and float(resume_s_ep or 0.0) > 0.0 else time.time()
         launch_tot_paused = max(0.0, float(run_payload.get("_resume_total_paused_seconds") or 0.0))
         est_total = max(1, int(payload.get("estimated_total", 1)))
+        target_sig = build_job_target_signature(job_type, run_payload)
+        job_id_str = f"{target_slot}:{job_type}:{int(launch_ep * 1000)}"
         write_job_state(
-            "RUNNING",
+            "STARTING",
             job_type,
             title,
             current=0,
@@ -1964,6 +2110,7 @@ def start_or_queue_background_job(
             pid=0,
             lane=target_slot,
             total_paused_seconds=launch_tot_paused,
+            extra_fields={"target_signature": target_sig, "job_id": job_id_str},
         )
 
         if is_gpu_job:
@@ -2027,12 +2174,12 @@ def start_or_queue_background_job(
         # Attach child PID only if child has not already written newer progress or finished
         cur_st = get_active_job_state(lane=target_slot)
         if (
-            cur_st.get("status") == "RUNNING"
+            cur_st.get("status") in ("STARTING", "RUNNING")
             and int(cur_st.get("pid", 0)) == 0
             and abs(float(cur_st.get("start_epoch", 0.0)) - launch_ep) < 1.0
         ):
             write_job_state(
-                "RUNNING",
+                str(cur_st.get("status") or "STARTING"),
                 job_type,
                 title,
                 current=0,
@@ -2042,12 +2189,16 @@ def start_or_queue_background_job(
                 pid=worker_pid,
                 lane=target_slot,
                 total_paused_seconds=launch_tot_paused,
+                extra_fields={"target_signature": target_sig, "job_id": job_id_str},
             )
         return {
             "pid": worker_pid,
             "queued": False,
             "queuePosition": 0,
             "lane": target_slot,
+            "status": "STARTING",
+            "job_id": job_id_str,
+            "target_signature": target_sig,
             "taskLogFile": str(task_log_file),
         }
 
@@ -2928,7 +3079,7 @@ def get_active_job_state(lane: Optional[str] = None) -> dict:
     if not isinstance(state, dict):
         return _default_idle_state(clean_lane)
 
-    if state.get("status") in ("RUNNING", "PAUSED"):
+    if state.get("status") in ACTIVE_JOB_STATUSES:
         now_t = time.time()
         s_ep = float(state.get("start_epoch", now_t))
         upd_ep = float(state.get("updated_epoch", s_ep))
@@ -3081,7 +3232,7 @@ def _write_job_state_unlocked(
 
     same_run = bool(
         prev_obj
-        and prev_obj.get("status") in ("RUNNING", "PAUSED")
+        and prev_obj.get("status") in ACTIVE_JOB_STATUSES
         and (
             abs(float(prev_obj.get("start_epoch") or 0.0) - s_ep) < 2.0
             or (int(pid or 0) > 0 and int(prev_obj.get("pid") or 0) == int(pid))
@@ -3136,7 +3287,7 @@ def _write_job_state_unlocked(
     )
     tot = max(1, int(total))
     cur = min(tot, max(0, int(current)))
-    if same_run and status in ("RUNNING", "PAUSED") and str(prev_obj.get("job_type") or "") == str(job_type or ""):
+    if same_run and status in ACTIVE_JOB_STATUSES and str(prev_obj.get("job_type") or "") == str(job_type or ""):
         try:
             prev_tot = max(0, int(prev_obj.get("total") or 0))
             prev_cur = max(0, int(prev_obj.get("current") or 0))
@@ -3196,13 +3347,13 @@ def _write_job_state_unlocked(
     prev_cf_ts = 0.0
     prev_cf_alert_id = ""
     prev_cf_reason = ""
-    if status in ("RUNNING", "PAUSED") and prev_obj.get("status") in ("RUNNING", "PAUSED") and bool(prev_obj.get("cloudflare_captcha_needed", False)):
+    if status in ACTIVE_JOB_STATUSES and prev_obj.get("status") in ACTIVE_JOB_STATUSES and bool(prev_obj.get("cloudflare_captcha_needed", False)):
         prev_cf_needed = True
         prev_cf_ts = float(prev_obj.get("cloudflare_captcha_ts") or 0.0)
         prev_cf_alert_id = str(prev_obj.get("cloudflare_alert_id") or "")
         prev_cf_reason = str(prev_obj.get("cloudflare_captcha_reason") or "")
 
-    if status in ("RUNNING", "PAUSED"):
+    if status in ACTIVE_JOB_STATUSES:
         meta_cf_needed = bool(scraper_meta.get("cloudflare_captcha_needed", False))
         if status == "PAUSED" and prev_cf_needed:
             cf_needed = True
@@ -3277,9 +3428,13 @@ def _write_job_state_unlocked(
         "cloudflare_alert_id": cf_alert_id,
         "cloudflare_captcha_reason": cf_reason,
     }
+    if same_run and prev_obj.get("target_signature") and "target_signature" not in state_payload:
+        state_payload["target_signature"] = str(prev_obj["target_signature"])
     if isinstance(extra_fields, dict) and extra_fields:
         for ek, ev in extra_fields.items():
-            if ek not in state_payload:
+            if ek == "job_id" and same_run and str(prev_obj.get("job_id") or "").strip():
+                continue
+            if ek not in state_payload or ek in ("job_id", "target_signature"):
                 state_payload[ek] = ev
     _atomic_write_json_file(get_lane_state_file(lane), state_payload)
     _atomic_write_json_file(_resolve_live_active_job_state_file(), state_payload)
@@ -4677,7 +4832,7 @@ def run_background_job_from_file(payload_path: Path):
                     if not sf_hb.exists():
                         continue
                     st_now = json.loads(sf_hb.read_text(encoding="utf-8-sig"))
-                    if st_now.get("status") in ("RUNNING", "PAUSED") and int(st_now.get("pid", 0)) in (my_pid, 0):
+                    if st_now.get("status") in ACTIVE_JOB_STATUSES and int(st_now.get("pid", 0)) in (my_pid, 0):
                         now_h = time.time()
                         if (
                             st_now.get("status") == "PAUSED"
@@ -6315,6 +6470,7 @@ def run_background_job_from_file(payload_path: Path):
         elif job_type == "sync_set_library_status":
             sync_set_library_download_status(rebuild_master_checklist=True)
         elif job_type in ("price_cards", "refresh_market_valuations"):
+            _worker_log_cb(f"💰 Initializing {title} ({job_type})...")
             unvalued_only = bool(payload.get("unvalued_only", False)) or str(payload.get("scope") or "").strip().lower() == "unvalued_only"
             force_refresh = bool(payload.get("force_refresh", False))
             offline_only = bool(payload.get("offline_only", False)) or (
@@ -6331,7 +6487,14 @@ def run_background_job_from_file(payload_path: Path):
 
             if bool(payload.get("refresh_grading_tiers", False)) and not offline_only:
                 try:
-                    refresh_dugout_vault_grading_tiers()
+                    from Core.market_engine import GRADING_TIERS_CACHE_FILE
+                    tiers_stale = True
+                    if GRADING_TIERS_CACHE_FILE.is_file():
+                        tiers_age = time.time() - GRADING_TIERS_CACHE_FILE.stat().st_mtime
+                        tiers_stale = tiers_age > 21600.0
+                    if tiers_stale:
+                        _worker_log_cb("📊 Refreshing PSA/BGS grading tier turnaround cache...")
+                        refresh_dugout_vault_grading_tiers()
                 except Exception:
                     pass
 

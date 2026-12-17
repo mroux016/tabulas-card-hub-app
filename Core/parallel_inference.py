@@ -1474,20 +1474,26 @@ class PatchEmbeddingExtractor:
         session = None
         active_provider = "CPUExecutionProvider"
 
-        # Prefer DmlExecutionProvider -> CPUExecutionProvider (never assume CUDA)
+        # Prefer DmlExecutionProvider pinned to resolved dGPU -> CPUExecutionProvider (never silently land on iGPU)
         if self.prefer_gpu and "DmlExecutionProvider" in avail:
             try:
-                opts = ort.SessionOptions()
-                opts.enable_mem_pattern = False
-                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-                with dml_inference_guard("DmlExecutionProvider"):
-                    session = ort.InferenceSession(
-                        str(model_path),
-                        sess_options=opts,
-                        providers=["DmlExecutionProvider", "CPUExecutionProvider"],
-                    )
-                used = session.get_providers() or []
-                active_provider = used[0] if used else "DmlExecutionProvider"
+                from Core.compute_backend import _is_small_igpu, load_compute_settings, resolve_target_gpu_device
+                cfg_gpu = load_compute_settings(probe_vram=False)
+                mode_s = str(cfg_gpu.get("compute_mode") or "auto").strip().lower()
+                dev_id, dev_info = resolve_target_gpu_device(cfg_gpu)
+                if mode_s != "cpu" and not (mode_s == "auto" and _is_small_igpu(dev_info)):
+                    opts = ort.SessionOptions()
+                    opts.enable_mem_pattern = False
+                    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    with dml_inference_guard("DmlExecutionProvider"):
+                        session = ort.InferenceSession(
+                            str(model_path),
+                            sess_options=opts,
+                            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+                            provider_options=[{"device_id": int(dev_id)}, {}],
+                        )
+                    used = session.get_providers() or []
+                    active_provider = used[0] if used else "DmlExecutionProvider"
             except Exception:
                 session = None
 

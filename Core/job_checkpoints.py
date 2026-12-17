@@ -339,6 +339,7 @@ def atomic_write_json(path: Path | str, data: Any, *, indent: int = 2) -> Path:
 
 
 _STATUS_MAP = {
+    "STARTING": "running",
     "RUNNING": "running",
     "PAUSED": "paused",
     "QUEUED": "queued",

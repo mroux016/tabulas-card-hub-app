@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.7";
+const APP_VERSION = "0.30.0-beta.8";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -1196,7 +1196,7 @@ function computeLaneElapsedSecAt(st, nowSec = Date.now() / 1000) {
     }
     return Math.round(serverActive);
   }
-  if (st.status === 'RUNNING' && safeNum(st.start_epoch, 0) > 0) {
+  if ((st.status === 'STARTING' || st.status === 'RUNNING') && safeNum(st.start_epoch, 0) > 0) {
     const liveActive = Math.max(0, (nowSec - safeNum(st.start_epoch, 0)) - totalPaused);
     return Math.max(Math.round(serverActive), Math.round(liveActive));
   }
@@ -1208,7 +1208,7 @@ function computeSubElapsedSecAt(st, nowSec = Date.now() / 1000) {
   const subPaused = Math.max(0, safeNum(st.sub_total_paused_seconds, 0));
   const serverSub = Math.max(0, safeNum(st.sub_elapsed_seconds, 0));
   if (st.status === 'PAUSED') return Math.round(serverSub);
-  if (st.status === 'RUNNING' && safeNum(st.sub_start_epoch, 0) > 0) {
+  if ((st.status === 'STARTING' || st.status === 'RUNNING') && safeNum(st.sub_start_epoch, 0) > 0) {
     const liveSub = Math.max(0, (nowSec - safeNum(st.sub_start_epoch, 0)) - subPaused);
     return Math.max(Math.round(serverSub), Math.round(liveSub));
   }
@@ -1223,7 +1223,7 @@ const LiveElapsedTimer = memo(function LiveElapsedTimer({
   hideWhenZero = false,
   isSub = false,
 }) {
-  const isRunning = st?.status === 'RUNNING';
+  const isRunning = st?.status === 'STARTING' || st?.status === 'RUNNING';
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
 
   useEffect(() => {
@@ -17705,7 +17705,7 @@ function ValuesCompsHistoryChart({ history = [] }) {
   );
 }
 
-function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pushNotification, onInventoryUpdated, triggerJob }) {
+function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pushNotification, onInventoryUpdated, triggerJob, pendingActionKeys = {} }) {
   const [rows, setRows] = useState([]);
   const [filterOpts, setFilterOpts] = useState({ sets: [], subsets: [], sources: [], value_kinds: ['value', 'comp'] });
   const [loadingList, setLoadingList] = useState(false);
@@ -17733,6 +17733,8 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
   const [refreshingSku, setRefreshingSku] = useState(false);
   const [lastRefreshDiag, setLastRefreshDiag] = useState(null);
   const [purgingComps, setPurgingComps] = useState(false);
+  const [startingBulkScope, setStartingBulkScope] = useState('');
+  const startingBulkRef = useRef(false);
 
   const [flaggingMismatch, setFlaggingMismatch] = useState(false);
   const [togglingListingFp, setTogglingListingFp] = useState('');
@@ -18097,9 +18099,23 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       .finally(() => setClearingBlocklist(false));
   };
 
-  const startBulkValuationJob = (title, payloadObj) => {
+  const isBulkValStarting = Boolean(
+    startingBulkScope
+    || pendingActionKeys?.['refresh_market_valuations']
+    || pendingActionKeys?.[`refresh_market_valuations:${setFilter || ''}`]
+  );
+
+  const startBulkValuationJob = (title, payloadObj, scopeTag = 'bulk') => {
+    if (startingBulkRef.current || isBulkValStarting) return;
+    startingBulkRef.current = true;
+    setStartingBulkScope(scopeTag);
+    const actionKey = `refresh_market_valuations:${setFilter || ''}`;
     if (typeof triggerJob === 'function') {
-      triggerJob('market_analytics', title, 'refresh_market_valuations', payloadObj);
+      Promise.resolve(triggerJob('market_analytics', title, 'refresh_market_valuations', payloadObj, { actionKey }))
+        .finally(() => {
+          startingBulkRef.current = false;
+          setStartingBulkScope('');
+        });
       return;
     }
     fetch(`${NODE_API_BASE}/jobs/start`, {
@@ -18113,15 +18129,21 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
         executionMode: 'queue',
       }),
     })
-      .then((r) => r.json())
-      .then((res) => {
-        if (res && res.success) {
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running || res?.alreadyRunning) {
+          pushNotification('Job Already Running', res?.message || `${title} is already running.`, 'Market', 'info', { toastOnly: true });
+        } else if (res && res.success) {
           pushNotification('Valuation Job Started', `${title} queued in worker pool.`, 'Market', 'success', { toastOnly: true });
         } else {
           pushNotification('Job Start Failed', res?.error || `Could not start ${title}.`, 'Market', 'warning');
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        startingBulkRef.current = false;
+        setStartingBulkScope('');
+      });
   };
 
   const handleValueUnvaluedCards = (closeAudit = false) => {
@@ -18131,7 +18153,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       fetch_live_web_comps: true,
       refresh_grading_tiers: true,
       ...(setFilter ? { set_filter: setFilter } : {}),
-    });
+    }, 'unvalued');
     if (closeAudit) setAuditModalOpen(false);
   };
 
@@ -18142,7 +18164,7 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       fetch_live_web_comps: true,
       refresh_grading_tiers: true,
       ...(setFilter ? { set_filter: setFilter } : {}),
-    });
+    }, 'refresh');
   };
 
   const handlePurgeMismatchedComps = () => {
@@ -19374,19 +19396,25 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              disabled={isBulkValStarting}
               onClick={() => handleValueUnvaluedCards(false)}
-              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold"
+              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold"
               title="Fetch live comps only for cards currently missing a value"
             >
-              🔍 Value Unvalued Cards{unvaluedCardsCount > 0 ? ` (${unvaluedCardsCount})` : ''}
+              {startingBulkScope === 'unvalued'
+                ? '⏳ Starting...'
+                : `🔍 Value Unvalued Cards${unvaluedCardsCount > 0 ? ` (${unvaluedCardsCount})` : ''}`}
             </button>
             <button
               type="button"
+              disabled={isBulkValStarting}
               onClick={handleRefreshExistingValues}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold ${skin.accentBtn}`}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold disabled:opacity-50 ${skin.accentBtn}`}
               title={setFilter ? `Force-refresh valuations for ${setFilter}` : 'Force-refresh valuations across active inventory'}
             >
-              🔄 Refresh Existing Values{setFilter ? ' (Set)' : ''}
+              {startingBulkScope === 'refresh'
+                ? '⏳ Starting...'
+                : `🔄 Refresh Existing Values${setFilter ? ' (Set)' : ''}`}
             </button>
             <button
               type="button"
@@ -19561,10 +19589,11 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                 {auditData && Number(auditData.missing_value_count || 0) > 0 && (
                   <button
                     type="button"
+                    disabled={isBulkValStarting}
                     onClick={() => handleValueUnvaluedCards(true)}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold"
+                    className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold"
                   >
-                    🔍 Value Unvalued Cards ({auditData.missing_value_count})
+                    {startingBulkScope === 'unvalued' ? '⏳ Starting...' : `🔍 Value Unvalued Cards (${auditData.missing_value_count})`}
                   </button>
                 )}
                 <button type="button" onClick={() => setAuditModalOpen(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
@@ -22769,16 +22798,23 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
       .catch(() => {});
   };
 
+  const comcDiscoverInFlightRef = useRef(false);
+  const comcSyncInFlightRef = useRef(false);
+
   const handleDiscoverComcFeeds = () => {
+    if (comcDiscoverInFlightRef.current || comcDiscoverBusy) return;
+    comcDiscoverInFlightRef.current = true;
     setComcDiscoverBusy(true);
     fetch(`${NODE_API_BASE}/valuation/comc-feeds/discover`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: false }),
     })
-      .then((r) => r.json())
-      .then((res) => {
-        if (res && (res.ok || res.success)) {
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running || res?.alreadyRunning) {
+          pushNotification('COMC Discovery Already Running', res?.message || 'COMC auto-discovery is already running.', 'Valuation', 'info', { toastOnly: true });
+        } else if (res && (res.ok || res.success)) {
           setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
           if (res.summary) setComcSummary(res.summary);
           pushNotification(
@@ -22793,28 +22829,52 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
         }
       })
       .catch((e) => pushNotification('COMC Discovery Error', e.message, 'Valuation', 'error'))
-      .finally(() => setComcDiscoverBusy(false));
+      .finally(() => {
+        comcDiscoverInFlightRef.current = false;
+        setComcDiscoverBusy(false);
+      });
   };
 
   const handleSyncComcFeeds = () => {
+    if (comcSyncInFlightRef.current || comcSyncBusy) return;
+    comcSyncInFlightRef.current = true;
     setComcSyncBusy(true);
     fetch(`${NODE_API_BASE}/valuation/comc-feeds/sync`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force: false }),
     })
-      .then((r) => r.json())
-      .then((res) => {
-        if (res && (res.ok || res.success)) {
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running || res?.alreadyRunning) {
+          pushNotification('COMC Sync Already Running', res?.message || 'COMC RSS sync is already running.', 'Valuation', 'info', { toastOnly: true });
+        } else if (res && (res.ok || res.success)) {
           setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
           if (res.summary) setComcSummary(res.summary);
-          pushNotification('COMC RSS Synced', `Synced ${res.feeds_synced || 0}/${res.feeds_total || 0} feed(s), upserted ${res.total_upserted || 0} floor(s).`, 'Valuation', 'success', { toastOnly: true });
+          const syncedN = Number(res.feeds_synced || 0);
+          const totalN = Number(res.feeds_total || 0);
+          const skippedN = Number(res.feeds_skipped || 0);
+          const failedN = Number(res.feeds_failed || 0);
+          const upsertedN = Number(res.total_upserted || 0);
+          const notes = [];
+          if (skippedN > 0) notes.push(`${skippedN} fresh/TTL skipped`);
+          if (failedN > 0) notes.push(`${failedN} failed`);
+          const fallbackMsg = `Synced ${syncedN}/${totalN} feed(s)${notes.length ? ` (${notes.join(', ')})` : ''}, upserted ${upsertedN} floor(s).`;
+          const toastMsg = String(res.message || fallbackMsg);
+          const toastSev = failedN > 0 ? 'warning' : (syncedN === 0 && skippedN > 0 ? 'info' : 'success');
+          const toastTitle = failedN > 0
+            ? 'COMC RSS Sync (With Errors)'
+            : (syncedN === 0 && skippedN > 0 ? 'COMC Feeds Up to Date' : 'COMC RSS Synced');
+          pushNotification(toastTitle, toastMsg, 'Valuation', toastSev, { toastOnly: true });
         } else {
           pushNotification('COMC Sync Error', res?.error || 'COMC RSS sync failed.', 'Valuation', 'error');
         }
       })
       .catch((e) => pushNotification('COMC Sync Error', e.message, 'Valuation', 'error'))
-      .finally(() => setComcSyncBusy(false));
+      .finally(() => {
+        comcSyncInFlightRef.current = false;
+        setComcSyncBusy(false);
+      });
   };
 
   const handleComcFileUpload = (file) => {
@@ -29004,6 +29064,8 @@ function App() {
   const [liveInlineTasks, setLiveInlineTasks] = useState([]);
   const [resumableCheckpoints, setResumableCheckpoints] = useState([]);
   const [lanePendingAction, setLanePendingAction] = useState({});
+  const [pendingActionKeys, setPendingActionKeys] = useState({});
+  const pendingActionKeysRef = useRef({});
   const [checkpointActionBusy, setCheckpointActionBusy] = useState({});
   const [localActiveTasks, setLocalActiveTasks] = useState([]);
   const [sandboxStatus, setSandboxStatus] = useState(() => {
@@ -32596,7 +32658,8 @@ function App() {
             const curStatus = st?.status || 'IDLE';
             const curUpd = st?.updated_at || '';
             const curPid = st?.pid || '';
-            const completionKey = `${lk}|${st?.job_type || ''}|${curPid}|${curUpd}`;
+            const curJobId = st?.job_id || `${lk}|${st?.job_type || ''}|${curPid || 0}|${st?.start_epoch || ''}`;
+            const completionKey = `${curJobId}|${curStatus}`;
             const updMs = parseLaneTimestampMs(st?.finished_epoch || st?.end_epoch || curUpd);
             const isPriorSession = Boolean(st?.prior_session) || (
               bootEpochMs > 0 && updMs > 0 && updMs < (bootEpochMs - 1000)
@@ -32606,12 +32669,15 @@ function App() {
                 notifiedCompletionKeysRef.current.add(completionKey);
               }
             } else if (prevSt && !isPriorSession && !notifiedCompletionKeysRef.current.has(completionKey)) {
-              const wasActive = prevSt.status === 'RUNNING' || prevSt.status === 'PAUSED';
+              const wasActive = ['STARTING', 'RUNNING', 'PAUSED'].includes(prevSt.status);
               const transitionedToTerminal = wasActive && isTerminalStatus(curStatus);
-              const completedQuickly = !wasActive && curStatus === 'COMPLETED' && curUpd && curUpd !== prevSt.updated_at;
+              const prevJobId = prevSt.job_id || `${lk}|${prevSt.job_type || ''}|${prevSt.pid || 0}|${prevSt.start_epoch || ''}`;
+              const completedQuickly = !wasActive && curStatus === 'COMPLETED' && curJobId !== prevJobId && curUpd && curUpd !== prevSt.updated_at;
               if (transitionedToTerminal || completedQuickly) {
                 notifiedCompletionKeysRef.current.add(completionKey);
                 finishedJobs.push({
+                  jobId: curJobId,
+                  completionKey,
                   lane: lk,
                   status: curStatus,
                   title: st?.title || lk,
@@ -32622,7 +32688,7 @@ function App() {
             }
             if (curStatus === 'PAUSED') {
               const pauseKey = `${st?.job_type || ''}|${st?.start_epoch || ''}|${st?.pause_reason || ''}`;
-              if (prevSt && prevSt.status === 'RUNNING' && notifiedPauseRef.current[lk] !== pauseKey) {
+              if (prevSt && (prevSt.status === 'RUNNING' || prevSt.status === 'STARTING') && notifiedPauseRef.current[lk] !== pauseKey) {
                 notifiedPauseRef.current[lk] = pauseKey;
                 pausedJobs.push({
                   lane: lk,
@@ -32633,7 +32699,14 @@ function App() {
             } else {
               delete notifiedPauseRef.current[lk];
             }
-            prevMap[lk] = { status: curStatus, updated_at: curUpd, job_type: st?.job_type || '', pid: curPid };
+            prevMap[lk] = {
+              status: curStatus,
+              updated_at: curUpd,
+              job_type: st?.job_type || '',
+              pid: curPid,
+              start_epoch: st?.start_epoch || '',
+              job_id: curJobId,
+            };
           });
           if (isBaselineSeed) {
             lanesBaselineSeededRef.current = true;
@@ -32762,8 +32835,12 @@ function App() {
 
             // Targeted domain-scoped refresh for completed jobs (avoids 25-endpoint reload storms)
             refreshForCompletedJobsRef.current(finishedJobs);
+            const _emittedToastKeys = new Set();
             finishedJobs.forEach((fj) => {
               if (fj.jobType === 'system_startup' || fj.jobType === 'cache_prewarm') return;
+              const dedupToastKey = fj.completionKey || `${fj.jobId || fj.lane}|${fj.status}`;
+              if (_emittedToastKeys.has(dedupToastKey)) return;
+              _emittedToastKeys.add(dedupToastKey);
               const ok = fj.status === 'COMPLETED';
               pushNotification(
                 ok ? `✅ Completed: ${fj.title}` : `⚠️ ${fj.status}: ${fj.title}`,
@@ -33534,16 +33611,35 @@ function App() {
       .catch(() => setManualSubsets(['Base']));
   }, [showManualAddInv, manualCard.Set]);
 
-  const triggerJob = (_legacyLane, title, jobType, payloadObj = {}) => {
-    fetch(`${NODE_API_BASE}/jobs/start`, {
+  const triggerJob = (_legacyLane, title, jobType, payloadObj = {}, opts = {}) => {
+    const scopeHint = payloadObj?.batch_name || payloadObj?.batchName || payloadObj?.set_filter || payloadObj?.set_name || '';
+    const actionKey = opts?.actionKey || (scopeHint ? `${jobType}:${scopeHint}` : String(jobType || 'job'));
+    if (pendingActionKeysRef.current[actionKey]) {
+      return Promise.resolve({ already_running: true, client_locked: true });
+    }
+    pendingActionKeysRef.current = { ...pendingActionKeysRef.current, [actionKey]: true };
+    setPendingActionKeys((prev) => ({ ...prev, [actionKey]: true }));
+
+    return fetch(`${NODE_API_BASE}/jobs/start`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lane: null, jobType, title, payload: payloadObj, executionMode: 'queue' }),
     })
       .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
       .then(({ ok, status, res }) => {
+        if (status === 409 || res?.already_running || res?.alreadyRunning) {
+          if (res?.existing_lane) setSelectedMonitorLane(res.existing_lane);
+          pushNotification(
+            'Job Already Running',
+            res?.message || `${title} is already running.`,
+            'Worker',
+            'info',
+            { toastOnly: true }
+          );
+          return res;
+        }
         if (!ok || res?.success === false) {
           pushNotification('Job Start Failed', res?.error || `HTTP ${status} while starting ${title}.`, 'Worker', 'error');
-          return;
+          return res;
         }
         if (res?.lanes) syncLanesPayload(res.lanes);
         const assignedSlot = res?.lane || 'slot_1';
@@ -33587,8 +33683,22 @@ function App() {
             'success'
           );
         }
+        return res;
       })
-      .catch((e) => pushNotification('Job Error', e?.message || `Could not start ${title}.`, 'Worker', 'error'));
+      .catch((e) => {
+        pushNotification('Job Error', e?.message || `Could not start ${title}.`, 'Worker', 'error');
+        return null;
+      })
+      .finally(() => {
+        const nextMap = { ...pendingActionKeysRef.current };
+        delete nextMap[actionKey];
+        pendingActionKeysRef.current = nextMap;
+        setPendingActionKeys((prev) => {
+          const cp = { ...prev };
+          delete cp[actionKey];
+          return cp;
+        });
+      });
   };
 
   // Derived Collections (deduplicated by canonical set key, preferring canonical checklist labels over Folder_Name)
@@ -33943,9 +34053,9 @@ function App() {
     return m;
   }, [trackedSets, selectedTrackedUrls]);
 
-  const anyLaneRunning = Object.values(liveLanes).some((l) => l?.status === 'RUNNING')
-    || liveInlineTasks.some((t) => t?.status === 'RUNNING')
-    || localActiveTasks.some((t) => t?.status === 'RUNNING')
+  const anyLaneRunning = Object.values(liveLanes).some((l) => l?.status === 'STARTING' || l?.status === 'RUNNING')
+    || liveInlineTasks.some((t) => t?.status === 'STARTING' || t?.status === 'RUNNING')
+    || localActiveTasks.some((t) => t?.status === 'STARTING' || t?.status === 'RUNNING')
     || (Array.isArray(liveJobsState?.jobs) && liveJobsState.jobs.some((j) => ['running', 'paused'].includes(String(j?.status || '').toLowerCase())));
 
   const getLaneElapsedSec = (st) => computeLaneElapsedSecAt(st, Date.now() / 1000);
@@ -34547,8 +34657,8 @@ function App() {
 
   const getOrderedLanes = () => {
     const entries = Object.entries(PROCESS_LANES);
-    const running = entries.filter(([lk]) => (liveLanes[lk]?.status || 'IDLE') === 'RUNNING');
-    const idle = entries.filter(([lk]) => (liveLanes[lk]?.status || 'IDLE') !== 'RUNNING');
+    const running = entries.filter(([lk]) => ['STARTING', 'RUNNING'].includes(liveLanes[lk]?.status || 'IDLE'));
+    const idle = entries.filter(([lk]) => !['STARTING', 'RUNNING'].includes(liveLanes[lk]?.status || 'IDLE'));
     running.sort(([a], [b]) => (a === selectedMonitorLane ? -1 : b === selectedMonitorLane ? 1 : 0));
     return { ordered: [...running, ...idle], primaryRunningKey: running[0]?.[0] || '' };
   };
@@ -35177,7 +35287,7 @@ function App() {
         {(() => {
           const isSlotInUse = (lk) => {
             const st = liveLanes[lk] || {};
-            return st.status === 'RUNNING' || st.status === 'PAUSED' || (Array.isArray(st.queued_jobs) && st.queued_jobs.length > 0);
+            return st.status === 'STARTING' || st.status === 'RUNNING' || st.status === 'PAUSED' || (Array.isArray(st.queued_jobs) && st.queued_jobs.length > 0);
           };
           const activeEntries = ordered.filter(([lk]) => isSlotInUse(lk));
           const recentLogEntries = ordered.filter(([lk]) => {
@@ -35187,7 +35297,7 @@ function App() {
 
           const renderLaneCard = ([lk, meta], layoutMode = 'sidebar') => {
             const st = liveLanes[lk] || {};
-            const isRun = st.status === 'RUNNING';
+            const isRun = st.status === 'STARTING' || st.status === 'RUNNING';
             const isPaused = st.status === 'PAUSED';
             const isActiveOrPaused = isRun || isPaused;
             const isPrimaryRun = isRun && lk === primaryRunningKey;
@@ -43415,7 +43525,7 @@ function App() {
                     <button onClick={() => setShowCompsExplorer(!showCompsExplorer)} className={`px-3 py-1.5 rounded-xl border text-xs font-semibold ${showCompsExplorer ? skin.accentActive : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'}`}>📊 Comps Cache ({marketData.comps?.length || 0})</button>
                     <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'purge_comps' }) }).then((r) => r.json()).then((res) => { if (res.success) { refreshAllHubData(); pushNotification('Comps Purged & Recalculated', `Reset ${res.resetCount || 0} mismatched comp(s) across inventory.`, 'Market', 'success', { toastOnly: true }); } })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-semibold">🧹 Purge Mismatched Comps</button>
                     <button onClick={() => fetch(`${NODE_API_BASE}/market/action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'refresh_tiers' }) }).then((r) => r.json()).then((res) => { if (res.success) { setMarketData((m) => ({ ...m, tiers: res.tiers })); pushNotification('Grading Tiers Updated', 'Refreshed live PSA & BGS availability.', 'Market', 'success', { toastOnly: true }); } })} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold">🔄 Refresh Tiers</button>
-                    <button onClick={() => triggerJob('market_analytics', 'Refresh Market Comps & Grading Availability', 'refresh_market_valuations')} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">🚀 Refresh Comps &amp; ROI</button>
+                    <button disabled={Boolean(pendingActionKeys['refresh_market_valuations'])} onClick={() => triggerJob('market_analytics', 'Refresh Market Comps & Grading Availability', 'refresh_market_valuations')} className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs">{pendingActionKeys['refresh_market_valuations'] ? '⏳ Starting...' : '🚀 Refresh Comps & ROI'}</button>
                   </div>
                 </div>
 
@@ -44904,6 +45014,7 @@ function App() {
                 openInventoryEditorForSkus={openInventoryEditorForSkus}
                 pushNotification={pushNotification}
                 triggerJob={triggerJob}
+                pendingActionKeys={pendingActionKeys}
                 onInventoryUpdated={() => {
                   fetch(`${NODE_API_BASE}/inventory`)
                     .then((r) => r.json())
@@ -47340,7 +47451,14 @@ function App() {
                                 <label className="block text-[10px] text-slate-400 mb-1">Target GPU Adapter (dGPU Steered First)</label>
                                 <select
                                   value={cSet.preferred_gpu_device_id ?? -1}
-                                  onChange={(e) => updateComputeCfg({ preferred_gpu_device_id: parseInt(e.target.value, 10) })}
+                                  onChange={(e) => {
+                                    const devId = parseInt(e.target.value, 10);
+                                    const matchedAd = (cs.dxgi_adapters || []).find((ad) => Number(ad.device_id) === devId);
+                                    updateComputeCfg({
+                                      preferred_gpu_device_id: devId,
+                                      preferred_gpu_name: devId >= 0 ? String(matchedAd?.name || '') : '',
+                                    });
+                                  }}
                                   className="w-full bg-slate-900 border border-cyan-700/70 rounded-lg px-2.5 py-1.5 text-xs font-mono text-cyan-200"
                                 >
                                   <option value={-1}>

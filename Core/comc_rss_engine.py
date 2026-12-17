@@ -27,6 +27,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import statistics
 import threading
 import time
@@ -816,22 +817,27 @@ def parse_comc_rss_xml(
 # ==============================================================================
 def list_comc_rss_feeds(*, db_path: Optional[Path | str] = None) -> list[dict[str, Any]]:
     target = _valuation_store.get_valuation_cache_db_path(db_path)
-    if not target.is_file():
+    if not target.is_file() or target.stat().st_size == 0:
         return []
-    with _valuation_store._connect_valuation_cache(target) as conn:
-        rows = conn.execute(
-            "SELECT * FROM comc_rss_feeds ORDER BY set_name ASC, subset_hint ASC, feed_id ASC"
-        ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            d["enabled"] = bool(int(d.get("enabled") or 0))
-            d["auto_discovered"] = bool(int(d.get("auto_discovered") or 0))
-            d["discovery_attempts"] = int(d.get("discovery_attempts") or 0)
-            d["discovery_status"] = _clean_str(d.get("discovery_status")) or "active"
-            d["next_retry_at"] = _clean_str(d.get("next_retry_at"))
-            out.append(d)
-        return out
+    try:
+        with _valuation_store._connect_valuation_cache(target, read_only=True) as conn:
+            rows = conn.execute(
+                "SELECT * FROM comc_rss_feeds ORDER BY set_name ASC, subset_hint ASC, feed_id ASC"
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower() or "no such column" in str(exc).lower():
+            return []
+        raise
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["enabled"] = bool(int(d.get("enabled") or 0))
+        d["auto_discovered"] = bool(int(d.get("auto_discovered") or 0))
+        d["discovery_attempts"] = int(d.get("discovery_attempts") or 0)
+        d["discovery_status"] = _clean_str(d.get("discovery_status")) or "active"
+        d["next_retry_at"] = _clean_str(d.get("next_retry_at"))
+        out.append(d)
+    return out
 
 
 def add_or_update_comc_rss_feed(
@@ -854,47 +860,50 @@ def add_or_update_comc_rss_feed(
     eff_status = _clean_str(discovery_status) or "active"
     now_s = _now_iso(now)
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO comc_rss_feeds (
-                feed_id, set_name, subset_hint, feed_url, source_url,
-                ttl_minutes, enabled, last_fetched_at, last_item_count, last_error,
-                discovery_status, auto_discovered, discovery_attempts, next_retry_at, updated_at
+    def _write_feed() -> dict[str, Any]:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO comc_rss_feeds (
+                    feed_id, set_name, subset_hint, feed_url, source_url,
+                    ttl_minutes, enabled, last_fetched_at, last_item_count, last_error,
+                    discovery_status, auto_discovered, discovery_attempts, next_retry_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, '', ?, ?, 0, '', ?)
+                ON CONFLICT(feed_id) DO UPDATE SET
+                    set_name = excluded.set_name,
+                    subset_hint = excluded.subset_hint,
+                    feed_url = excluded.feed_url,
+                    source_url = excluded.source_url,
+                    ttl_minutes = excluded.ttl_minutes,
+                    enabled = excluded.enabled,
+                    discovery_status = excluded.discovery_status,
+                    auto_discovered = CASE WHEN comc_rss_feeds.auto_discovered = 1 THEN 1 ELSE excluded.auto_discovered END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    feed_id,
+                    eff_set,
+                    eff_sub,
+                    feed_url,
+                    _clean_str(raw_url),
+                    eff_ttl,
+                    1 if enabled else 0,
+                    eff_status,
+                    1 if auto_discovered else 0,
+                    now_s,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, '', ?, ?, 0, '', ?)
-            ON CONFLICT(feed_id) DO UPDATE SET
-                set_name = excluded.set_name,
-                subset_hint = excluded.subset_hint,
-                feed_url = excluded.feed_url,
-                source_url = excluded.source_url,
-                ttl_minutes = excluded.ttl_minutes,
-                enabled = excluded.enabled,
-                discovery_status = excluded.discovery_status,
-                auto_discovered = CASE WHEN comc_rss_feeds.auto_discovered = 1 THEN 1 ELSE excluded.auto_discovered END,
-                updated_at = excluded.updated_at
-            """,
-            (
-                feed_id,
-                eff_set,
-                eff_sub,
-                feed_url,
-                _clean_str(raw_url),
-                eff_ttl,
-                1 if enabled else 0,
-                eff_status,
-                1 if auto_discovered else 0,
-                now_s,
-            ),
-        )
-        row = conn.execute("SELECT * FROM comc_rss_feeds WHERE feed_id = ?", (feed_id,)).fetchone()
-        out = dict(row) if row else {"feed_id": feed_id, "set_name": eff_set, "feed_url": feed_url}
-        out["enabled"] = bool(int(out.get("enabled", 1)))
-        out["auto_discovered"] = bool(int(out.get("auto_discovered", 0)))
-        out["discovery_attempts"] = int(out.get("discovery_attempts") or 0)
-        out["discovery_status"] = _clean_str(out.get("discovery_status")) or "active"
-        out["next_retry_at"] = _clean_str(out.get("next_retry_at"))
-        return out
+            row = conn.execute("SELECT * FROM comc_rss_feeds WHERE feed_id = ?", (feed_id,)).fetchone()
+            out = dict(row) if row else {"feed_id": feed_id, "set_name": eff_set, "feed_url": feed_url}
+            out["enabled"] = bool(int(out.get("enabled", 1)))
+            out["auto_discovered"] = bool(int(out.get("auto_discovered", 0)))
+            out["discovery_attempts"] = int(out.get("discovery_attempts") or 0)
+            out["discovery_status"] = _clean_str(out.get("discovery_status")) or "active"
+            out["next_retry_at"] = _clean_str(out.get("next_retry_at"))
+            return out
+
+    return _valuation_store._run_sqlite_write_with_retry(_write_feed)
 
 
 def delete_comc_rss_feed(feed_id: str, *, db_path: Optional[Path | str] = None) -> bool:
@@ -904,9 +913,13 @@ def delete_comc_rss_feed(feed_id: str, *, db_path: Optional[Path | str] = None) 
     target = _valuation_store.get_valuation_cache_db_path(db_path)
     if not target.is_file():
         return False
-    with _valuation_store._connect_valuation_cache(target) as conn:
-        cur = conn.execute("DELETE FROM comc_rss_feeds WHERE feed_id = ?", (fid,))
-        return cur.rowcount > 0
+
+    def _del_feed() -> bool:
+        with _valuation_store._connect_valuation_cache(target) as conn:
+            cur = conn.execute("DELETE FROM comc_rss_feeds WHERE feed_id = ?", (fid,))
+            return cur.rowcount > 0
+
+    return _valuation_store._run_sqlite_write_with_retry(_del_feed)
 
 
 def replace_comc_rss_feeds_registry(
@@ -1003,38 +1016,41 @@ def upsert_comc_checklist_floors(
     if not rows_to_write:
         return {"upserted": 0}
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        conn.executemany(
-            """
-            INSERT INTO comc_checklist_floors (
-                floor_key, set_norm, set_name, subset_norm, subset_name,
-                card_number_norm, card_number, player_norm, player,
-                condition_bucket, rss_price_usd, shipping_deduction_usd,
-                net_floor_usd, qty, comc_url, item_class,
-                active_ask_ladder_json, print_run_hint, card_family, detail_enriched_at,
-                first_seen_at, last_seen_at
+    def _upsert_floors() -> None:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.executemany(
+                """
+                INSERT INTO comc_checklist_floors (
+                    floor_key, set_norm, set_name, subset_norm, subset_name,
+                    card_number_norm, card_number, player_norm, player,
+                    condition_bucket, rss_price_usd, shipping_deduction_usd,
+                    net_floor_usd, qty, comc_url, item_class,
+                    active_ask_ladder_json, print_run_hint, card_family, detail_enriched_at,
+                    first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(floor_key) DO UPDATE SET
+                    set_name = excluded.set_name,
+                    subset_name = excluded.subset_name,
+                    card_number = excluded.card_number,
+                    player_norm = CASE WHEN excluded.player_norm != '' THEN excluded.player_norm ELSE comc_checklist_floors.player_norm END,
+                    player = CASE WHEN excluded.player != '' THEN excluded.player ELSE comc_checklist_floors.player END,
+                    rss_price_usd = excluded.rss_price_usd,
+                    shipping_deduction_usd = excluded.shipping_deduction_usd,
+                    net_floor_usd = excluded.net_floor_usd,
+                    qty = excluded.qty,
+                    comc_url = CASE WHEN excluded.comc_url != '' THEN excluded.comc_url ELSE comc_checklist_floors.comc_url END,
+                    item_class = excluded.item_class,
+                    active_ask_ladder_json = CASE WHEN excluded.active_ask_ladder_json != '[]' THEN excluded.active_ask_ladder_json ELSE comc_checklist_floors.active_ask_ladder_json END,
+                    print_run_hint = COALESCE(excluded.print_run_hint, comc_checklist_floors.print_run_hint),
+                    card_family = excluded.card_family,
+                    detail_enriched_at = CASE WHEN excluded.detail_enriched_at != '' THEN excluded.detail_enriched_at ELSE comc_checklist_floors.detail_enriched_at END,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                rows_to_write,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(floor_key) DO UPDATE SET
-                set_name = excluded.set_name,
-                subset_name = excluded.subset_name,
-                card_number = excluded.card_number,
-                player_norm = CASE WHEN excluded.player_norm != '' THEN excluded.player_norm ELSE comc_checklist_floors.player_norm END,
-                player = CASE WHEN excluded.player != '' THEN excluded.player ELSE comc_checklist_floors.player END,
-                rss_price_usd = excluded.rss_price_usd,
-                shipping_deduction_usd = excluded.shipping_deduction_usd,
-                net_floor_usd = excluded.net_floor_usd,
-                qty = excluded.qty,
-                comc_url = CASE WHEN excluded.comc_url != '' THEN excluded.comc_url ELSE comc_checklist_floors.comc_url END,
-                item_class = excluded.item_class,
-                active_ask_ladder_json = CASE WHEN excluded.active_ask_ladder_json != '[]' THEN excluded.active_ask_ladder_json ELSE comc_checklist_floors.active_ask_ladder_json END,
-                print_run_hint = COALESCE(excluded.print_run_hint, comc_checklist_floors.print_run_hint),
-                card_family = excluded.card_family,
-                detail_enriched_at = CASE WHEN excluded.detail_enriched_at != '' THEN excluded.detail_enriched_at ELSE comc_checklist_floors.detail_enriched_at END,
-                last_seen_at = excluded.last_seen_at
-            """,
-            rows_to_write,
-        )
+
+    _valuation_store._run_sqlite_write_with_retry(_upsert_floors)
     return {"upserted": len(rows_to_write), "updated_at": now_s}
 
 
@@ -1177,11 +1193,14 @@ def sync_comc_rss_feed(
 
     now_s = _now_iso(ref_now)
     if err_msg:
-        with _valuation_store._connect_valuation_cache(db_path) as conn:
-            conn.execute(
-                "UPDATE comc_rss_feeds SET last_error = ?, updated_at = ? WHERE feed_id = ?",
-                (err_msg[:300], now_s, feed_id),
-            )
+        def _mark_feed_err() -> None:
+            with _valuation_store._connect_valuation_cache(db_path) as conn:
+                conn.execute(
+                    "UPDATE comc_rss_feeds SET last_error = ?, updated_at = ? WHERE feed_id = ?",
+                    (err_msg[:300], now_s, feed_id),
+                )
+
+        _valuation_store._run_sqlite_write_with_retry(_mark_feed_err)
         return {
             "ok": False,
             "feed_id": feed_id,
@@ -1200,19 +1219,22 @@ def sync_comc_rss_feed(
     up_res = upsert_comc_checklist_floors(parsed["items"], db_path=db_path, now=ref_now)
     eff_ttl = max(DEFAULT_COMC_TTL_MINUTES, _to_int(parsed.get("ttl_minutes"), ttl_min))
 
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        conn.execute(
-            """
-            UPDATE comc_rss_feeds
-            SET ttl_minutes = ?,
-                last_fetched_at = ?,
-                last_item_count = ?,
-                last_error = '',
-                updated_at = ?
-            WHERE feed_id = ?
-            """,
-            (eff_ttl, now_s, parsed["parsed_count"], now_s, feed_id),
-        )
+    def _mark_feed_ok() -> None:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.execute(
+                """
+                UPDATE comc_rss_feeds
+                SET ttl_minutes = ?,
+                    last_fetched_at = ?,
+                    last_item_count = ?,
+                    last_error = '',
+                    updated_at = ?
+                WHERE feed_id = ?
+                """,
+                (eff_ttl, now_s, parsed["parsed_count"], now_s, feed_id),
+            )
+
+    _valuation_store._run_sqlite_write_with_retry(_mark_feed_ok)
 
     return {
         "ok": True,
@@ -1224,6 +1246,22 @@ def sync_comc_rss_feed(
         "skipped_count": parsed["skipped_count"],
         "upserted": up_res["upserted"],
     }
+
+
+def format_comc_sync_summary_message(sync_res: Mapping[str, Any]) -> str:
+    """Formats a clear user-facing COMC sync summary distinguishing TTL-skipped fresh feeds from failures."""
+    synced = int(sync_res.get("feeds_synced") or 0)
+    total = int(sync_res.get("feeds_total") or 0)
+    skipped = int(sync_res.get("feeds_skipped") or 0)
+    failed = int(sync_res.get("feeds_failed") or 0)
+    upserted = int(sync_res.get("total_upserted") or 0)
+    notes: list[str] = []
+    if skipped > 0:
+        notes.append(f"{skipped} fresh/TTL skipped")
+    if failed > 0:
+        notes.append(f"{failed} failed")
+    note_str = f" ({', '.join(notes)})" if notes else ""
+    return f"Synced {synced}/{total} feed(s){note_str}, upserted {upserted} floor(s)."
 
 
 def sync_all_comc_rss_feeds(
@@ -1256,6 +1294,8 @@ def sync_all_comc_rss_feeds(
     results: list[dict[str, Any]] = []
     synced_count = 0
     skipped_count = 0
+    ttl_skipped_count = 0
+    failed_count = 0
     total_upserted = 0
     did_live_http = False
 
@@ -1281,23 +1321,30 @@ def sync_all_comc_rss_feeds(
         results.append(res)
         if res.get("skipped"):
             skipped_count += 1
+            if res.get("reason") == "ttl_cooldown_active":
+                ttl_skipped_count += 1
         elif res.get("ok"):
             synced_count += 1
             total_upserted += int(res.get("upserted") or 0)
             if transport is None:
                 did_live_http = True
         else:
+            failed_count += 1
             if transport is None and res.get("reason") != "isolated_no_network":
                 did_live_http = True
 
-    return {
+    out = {
         "ok": True,
         "feeds_total": total_n,
         "feeds_synced": synced_count,
         "feeds_skipped": skipped_count,
+        "feeds_ttl_skipped": ttl_skipped_count,
+        "feeds_failed": failed_count,
         "total_upserted": total_upserted,
         "results": results,
     }
+    out["message"] = format_comc_sync_summary_message(out)
+    return out
 
 
 # ==============================================================================
@@ -1387,14 +1434,20 @@ def lookup_comc_card_floor(
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
 
-    with _valuation_store._connect_valuation_cache(target_db) as conn:
-        rows = conn.execute(
-            """
-            SELECT * FROM comc_checklist_floors
-            WHERE set_norm = ? AND subset_norm = ? AND card_number_norm = ?
-            """,
-            (set_n, sub_n, num_n),
-        ).fetchall()
+    rows: list[Any] = []
+    if target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM comc_checklist_floors
+                    WHERE set_norm = ? AND subset_norm = ? AND card_number_norm = ?
+                    """,
+                    (set_n, sub_n, num_n),
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                raise
 
     if not rows:
         return None
@@ -1464,22 +1517,27 @@ def compute_comc_set_calibration(
         return empty_res
 
     target_db = _valuation_store.get_valuation_cache_db_path(db_path)
-    if not target_db.is_file():
+    if not target_db.is_file() or target_db.stat().st_size == 0:
         return empty_res
 
     ref_now = now or _now_utc()
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
 
-    with _valuation_store._connect_valuation_cache(target_db) as conn:
-        rows = conn.execute(
-            """
-            SELECT card_number_norm, player_norm, net_floor_usd, last_seen_at
-            FROM comc_checklist_floors
-            WHERE set_norm = ? AND subset_norm = ? AND condition_bucket = 'RAW_NM_MT'
-            """,
-            (set_n, sub_n),
-        ).fetchall()
+    try:
+        with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT card_number_norm, player_norm, net_floor_usd, last_seen_at
+                FROM comc_checklist_floors
+                WHERE set_norm = ? AND subset_norm = ? AND condition_bucket = 'RAW_NM_MT'
+                """,
+                (set_n, sub_n),
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower() or "no such column" in str(exc).lower():
+            return empty_res
+        raise
 
     fresh_rows: list[dict[str, Any]] = []
     for r in rows:
@@ -1531,27 +1589,32 @@ def get_comc_set_floors_summary(
 ) -> dict[str, Any]:
     """Returns per-set cached COMC card coverage, condition counts, total floor sum, and Base median."""
     target_db = _valuation_store.get_valuation_cache_db_path(db_path)
-    if not target_db.is_file():
+    if not target_db.is_file() or target_db.stat().st_size == 0:
         return {"sets": [], "total_cards_cached": 0}
 
     set_n_filter = _norm_set(set_name) if _clean_str(set_name) else ""
-    with _valuation_store._connect_valuation_cache(target_db) as conn:
-        if set_n_filter:
-            rows = conn.execute(
-                """
-                SELECT set_norm, set_name, subset_norm, condition_bucket, net_floor_usd, last_seen_at
-                FROM comc_checklist_floors
-                WHERE set_norm = ?
-                """,
-                (set_n_filter,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT set_norm, set_name, subset_norm, condition_bucket, net_floor_usd, last_seen_at
-                FROM comc_checklist_floors
-                """
-            ).fetchall()
+    try:
+        with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+            if set_n_filter:
+                rows = conn.execute(
+                    """
+                    SELECT set_norm, set_name, subset_norm, condition_bucket, net_floor_usd, last_seen_at
+                    FROM comc_checklist_floors
+                    WHERE set_norm = ?
+                    """,
+                    (set_n_filter,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT set_norm, set_name, subset_norm, condition_bucket, net_floor_usd, last_seen_at
+                    FROM comc_checklist_floors
+                    """
+                ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower() or "no such column" in str(exc).lower():
+            return {"sets": [], "total_cards_cached": 0}
+        raise
 
     grouped: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -1805,29 +1868,33 @@ def fetch_comc_year_directory(
 
     if not force:
         target_db = _valuation_store.get_valuation_cache_db_path(db_path)
-        if target_db.is_file():
-            with _valuation_store._connect_valuation_cache(target_db) as conn:
-                row = conn.execute(
-                    "SELECT entries_json, expires_at FROM comc_year_directory_cache WHERE dir_key = ?",
-                    (dir_key,),
-                ).fetchone()
-                if row:
-                    try:
-                        exp_dt = datetime.fromisoformat(str(row["expires_at"]))
-                        if exp_dt.tzinfo is None:
-                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                        if ref_now < exp_dt:
-                            entries = json.loads(row["entries_json"])
-                            if isinstance(entries, list):
-                                return {
-                                    "ok": True,
-                                    "cache_hit": True,
-                                    "http_calls": 0,
-                                    "dir_key": dir_key,
-                                    "entries": entries,
-                                }
-                    except Exception:
-                        pass
+        if target_db.is_file() and target_db.stat().st_size > 0:
+            try:
+                with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                    row = conn.execute(
+                        "SELECT entries_json, expires_at FROM comc_year_directory_cache WHERE dir_key = ?",
+                        (dir_key,),
+                    ).fetchone()
+                    if row:
+                        try:
+                            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+                            if exp_dt.tzinfo is None:
+                                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                            if ref_now < exp_dt:
+                                entries = json.loads(row["entries_json"])
+                                if isinstance(entries, list):
+                                    return {
+                                        "ok": True,
+                                        "cache_hit": True,
+                                        "http_calls": 0,
+                                        "dir_key": dir_key,
+                                        "entries": entries,
+                                    }
+                        except Exception:
+                            pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                    raise
 
     dir_url = f"https://www.comc.com/Cards/{sp_path}/{yr}"
     http_res = _comc_http_get(
@@ -1861,18 +1928,21 @@ def fetch_comc_year_directory(
     entries = _parse_comc_directory_html(str(http_res.get("text") or ""), sp_path, yr)
     fetched_s = _now_iso(ref_now)
     expires_s = _now_iso(ref_now + timedelta(hours=DEFAULT_COMC_DIR_TTL_HOURS))
-    with _valuation_store._connect_valuation_cache(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO comc_year_directory_cache (dir_key, sport, year, entries_json, fetched_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(dir_key) DO UPDATE SET
-                entries_json = excluded.entries_json,
-                fetched_at = excluded.fetched_at,
-                expires_at = excluded.expires_at
-            """,
-            (dir_key, sp_path, yr, json.dumps(entries), fetched_s, expires_s),
-        )
+    def _write_dir_cache() -> None:
+        with _valuation_store._connect_valuation_cache(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO comc_year_directory_cache (dir_key, sport, year, entries_json, fetched_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dir_key) DO UPDATE SET
+                    entries_json = excluded.entries_json,
+                    fetched_at = excluded.fetched_at,
+                    expires_at = excluded.expires_at
+                """,
+                (dir_key, sp_path, yr, json.dumps(entries), fetched_s, expires_s),
+            )
+
+    _valuation_store._run_sqlite_write_with_retry(_write_dir_cache)
     return {
         "ok": True,
         "cache_hit": False,
@@ -2402,16 +2472,22 @@ def estimate_comc_cross_ratio_value(
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     eff_max_age = max(1, int(max_age_days or DEFAULT_COMC_MAX_AGE_DAYS))
 
-    with _valuation_store._connect_valuation_cache(target_db) as conn:
-        rows = conn.execute(
-            """
-            SELECT subset_norm, subset_name, card_number_norm, player_norm, player,
-                   condition_bucket, net_floor_usd, qty, print_run_hint, card_family, last_seen_at
-            FROM comc_checklist_floors
-            WHERE set_norm = ? AND card_family = ? AND condition_bucket = ?
-            """,
-            (set_n, target_family, target_cond),
-        ).fetchall()
+    try:
+        with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT subset_norm, subset_name, card_number_norm, player_norm, player,
+                       condition_bucket, net_floor_usd, qty, print_run_hint, card_family, last_seen_at
+                FROM comc_checklist_floors
+                WHERE set_norm = ? AND card_family = ? AND condition_bucket = ?
+                """,
+                (set_n, target_family, target_cond),
+            ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower() or "no such column" in str(exc).lower():
+            rows = []
+        else:
+            raise
 
     fresh: list[dict[str, Any]] = []
     for r in rows:
@@ -2775,32 +2851,36 @@ def enrich_comc_card_page(
     target_url = _clean_str(comc_url)
 
     target_db = _valuation_store.get_valuation_cache_db_path(db_path)
-    if floor_key and target_db.is_file():
-        with _valuation_store._connect_valuation_cache(target_db) as conn:
-            row = conn.execute(
-                "SELECT comc_url, active_ask_ladder_json, detail_enriched_at FROM comc_checklist_floors WHERE floor_key = ?",
-                (floor_key,),
-            ).fetchone()
-            if row:
-                if not target_url:
-                    target_url = _clean_str(row["comc_url"])
-                if not force and _clean_str(row["detail_enriched_at"]):
-                    age_d = _age_days_from_iso(str(row["detail_enriched_at"]), ref_now)
-                    if age_d is not None and age_d < float(ttl_days):
-                        try:
-                            cached_ladder = json.loads(row["active_ask_ladder_json"] or "[]")
-                        except Exception:
-                            cached_ladder = []
-                        if isinstance(cached_ladder, list) and cached_ladder:
-                            return {
-                                "ok": True,
-                                "cache_hit": True,
-                                "http_calls": 0,
-                                "active_asks": cached_ladder,
-                                "parallels": [],
-                                "grades": [],
-                                "siblings_upserted": 0,
-                            }
+    if floor_key and target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _valuation_store._connect_valuation_cache(target_db, read_only=True) as conn:
+                row = conn.execute(
+                    "SELECT comc_url, active_ask_ladder_json, detail_enriched_at FROM comc_checklist_floors WHERE floor_key = ?",
+                    (floor_key,),
+                ).fetchone()
+                if row:
+                    if not target_url:
+                        target_url = _clean_str(row["comc_url"])
+                    if not force and _clean_str(row["detail_enriched_at"]):
+                        age_d = _age_days_from_iso(str(row["detail_enriched_at"]), ref_now)
+                        if age_d is not None and age_d < float(ttl_days):
+                            try:
+                                cached_ladder = json.loads(row["active_ask_ladder_json"] or "[]")
+                            except Exception:
+                                cached_ladder = []
+                            if isinstance(cached_ladder, list) and cached_ladder:
+                                return {
+                                    "ok": True,
+                                    "cache_hit": True,
+                                    "http_calls": 0,
+                                    "active_asks": cached_ladder,
+                                    "parallels": [],
+                                    "grades": [],
+                                    "siblings_upserted": 0,
+                                }
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                raise
 
     if not target_url:
         return {"ok": False, "skipped": True, "reason": "no_comc_url"}
@@ -2844,15 +2924,18 @@ def enrich_comc_card_page(
     now_s = _now_iso(ref_now)
     asks = parsed.get("active_asks") or []
     if floor_key and asks:
-        with _valuation_store._connect_valuation_cache(db_path) as conn:
-            conn.execute(
-                """
-                UPDATE comc_checklist_floors
-                SET active_ask_ladder_json = ?, detail_enriched_at = ?, last_seen_at = ?
-                WHERE floor_key = ?
-                """,
-                (json.dumps(asks), now_s, now_s, floor_key),
-            )
+        def _upd_detail() -> None:
+            with _valuation_store._connect_valuation_cache(db_path) as conn:
+                conn.execute(
+                    """
+                    UPDATE comc_checklist_floors
+                    SET active_ask_ladder_json = ?, detail_enriched_at = ?, last_seen_at = ?
+                    WHERE floor_key = ?
+                    """,
+                    (json.dumps(asks), now_s, now_s, floor_key),
+                )
+
+        _valuation_store._run_sqlite_write_with_retry(_upd_detail)
 
     # Opportunistically upsert in-stock sibling parallels & graded slab floors
     eff_set = set_val or _clean_str(parsed.get("set_name"))

@@ -38,6 +38,7 @@ MAX_CONCURRENT_SCAN_WORKERS = 3
 DEFAULT_COMPUTE_SETTINGS = {
     "compute_mode": "auto",  # "auto" | "directml" | "cuda" | "cpu"
     "preferred_gpu_device_id": -1,  # -1 = Auto (always prefer discrete GPU / highest dedicated VRAM)
+    "preferred_gpu_name": "",  # Saved adapter name so DXGI index flips never misroute onto iGPU
     "enable_ocr_gpu": False,
     "ocr_gpu": False,
     "enable_opencl_cv": False,
@@ -271,6 +272,7 @@ def load_compute_settings(*, probe_vram: bool = True) -> dict:
         out["preferred_gpu_device_id"] = max(-1, min(15, int(out.get("preferred_gpu_device_id", -1))))
     except Exception:
         out["preferred_gpu_device_id"] = -1
+    out["preferred_gpu_name"] = str(out.get("preferred_gpu_name") or "").strip()
     try:
         out["max_concurrent_scan_workers"] = max(
             1, min(MAX_CONCURRENT_SCAN_WORKERS, int(out.get("max_concurrent_scan_workers", MAX_CONCURRENT_SCAN_WORKERS)))
@@ -312,6 +314,18 @@ def save_compute_settings(updates: dict) -> dict:
             curr["preferred_gpu_device_id"] = max(-1, min(15, int(curr.get("preferred_gpu_device_id", -1))))
         except Exception:
             curr["preferred_gpu_device_id"] = -1
+        curr["preferred_gpu_name"] = str(curr.get("preferred_gpu_name") or "").strip()
+        if isinstance(updates, dict) and "preferred_gpu_device_id" in updates and "preferred_gpu_name" not in updates:
+            if curr["preferred_gpu_device_id"] < 0:
+                curr["preferred_gpu_name"] = ""
+            else:
+                try:
+                    for ad in _probe_dxgi_adapters():
+                        if int(ad.get("device_id", -1)) == curr["preferred_gpu_device_id"]:
+                            curr["preferred_gpu_name"] = str(ad.get("name") or "").strip()
+                            break
+                except Exception:
+                    pass
         curr["enable_ocr_gpu"] = bool(curr.get("enable_ocr_gpu", False))
         curr["ocr_gpu"] = curr["enable_ocr_gpu"]
         curr["enable_opencl_cv"] = bool(curr.get("enable_opencl_cv", False))
@@ -598,38 +612,164 @@ def _probe_dxgi_adapters() -> list[dict]:
     return adapters
 
 
+def _adapter_vram_gb(adapter: dict) -> float:
+    try:
+        v = float(adapter.get("vram_gb") or 0.0)
+        if v > 0.0:
+            return v
+        ded = int(adapter.get("dedicated_vram_bytes") or 0)
+        return round(ded / (1024.0 ** 3), 2) if ded > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _is_qualified_discrete_gpu(adapter: dict) -> bool:
+    return bool(adapter.get("is_discrete")) and _adapter_vram_gb(adapter) >= 4.0
+
+
+def _is_small_igpu(adapter: dict) -> bool:
+    v = _adapter_vram_gb(adapter)
+    return (not bool(adapter.get("is_discrete"))) or (0.0 < v < 2.0)
+
+
 def resolve_target_gpu_device(
     settings: Optional[dict] = None,
     adapters: Optional[list[dict]] = None,
 ) -> tuple[int, dict]:
     """
     Resolves the exact DXGI `device_id` to steer DirectML/CUDA onto:
-      - If `preferred_gpu_device_id >= 0` and present in hardware adapters -> uses that adapter.
+      - First matches `preferred_gpu_name` (surviving DXGI #0 <-> #1 index flips across boots).
+      - Next checks `preferred_gpu_device_id >= 0` when `preferred_gpu_name` is unset.
+      - When `compute_mode == "auto"` and a discrete GPU (`is_discrete=True`, `>= 4 GB`) exists,
+        NEVER selects a `< 2 GB` iGPU even if a stale `preferred_gpu_device_id` points at it.
       - Default (`-1`, Auto) -> ALWAYS prioritizes the discrete GPU (`dGPU`) with the highest
-        dedicated VRAM (e.g. RX 9070 XT 16 GB over Ryzen iGPU 512 MB)!
+        dedicated VRAM (e.g. RX 9070 XT 16 GB over Ryzen iGPU 512 MB).
     """
     cfg = settings if settings is not None else load_compute_settings()
     dxgi_list = adapters if adapters is not None else _probe_dxgi_adapters()
     if not dxgi_list:
         return 0, {"device_id": 0, "name": "Default GPU #0", "vendor": "Unknown", "vram_gb": 0.0, "is_discrete": True, "adapter_type": "GPU"}
 
+    mode = str(cfg.get("compute_mode") or "auto").strip().lower()
+    has_dgpu = any(_is_qualified_discrete_gpu(a) or bool(a.get("is_discrete")) for a in dxgi_list)
+    disallow_igpu = (mode == "auto") and has_dgpu
+
+    pref_name = str(cfg.get("preferred_gpu_name") or "").strip().lower()
+    if pref_name:
+        matched_ad = None
+        for ad in dxgi_list:
+            if str(ad.get("name") or "").strip().lower() == pref_name:
+                matched_ad = ad
+                break
+        if matched_ad is None:
+            for ad in dxgi_list:
+                ad_n = str(ad.get("name") or "").strip().lower()
+                if ad_n and (pref_name in ad_n or ad_n in pref_name):
+                    matched_ad = ad
+                    break
+        if matched_ad is not None and not (disallow_igpu and _is_small_igpu(matched_ad)):
+            return int(matched_ad["device_id"]), matched_ad
+
     pref_id = int(cfg.get("preferred_gpu_device_id", -1))
     if pref_id >= 0:
         for ad in dxgi_list:
             if int(ad.get("device_id", -1)) == pref_id:
-                return pref_id, ad
+                if not (disallow_igpu and _is_small_igpu(ad)):
+                    return pref_id, ad
+                break
 
     ranked = sorted(
         dxgi_list,
         key=lambda a: (
+            1 if _is_qualified_discrete_gpu(a) else 0,
             1 if a.get("is_discrete") else 0,
-            int(a.get("dedicated_vram_bytes", 0)),
+            int(a.get("dedicated_vram_bytes") or int(_adapter_vram_gb(a) * (1024 ** 3))),
             1 if a.get("vendor") in ("NVIDIA", "AMD") else 0,
         ),
         reverse=True,
     )
     best = ranked[0]
     return int(best["device_id"]), best
+
+
+def get_process_gpu_diagnostics(
+    selected_gpu: Optional[dict] = None,
+    dxgi_adapters: Optional[list[dict]] = None,
+    settings: Optional[dict] = None,
+    active_provider: str = "",
+) -> dict:
+    """
+    Read-only diagnostic metadata reporting whether Python ONNX/DirectML and WebView2
+    are configured for dGPU vs iGPU.
+    """
+    cfg = settings if settings is not None else load_compute_settings(probe_vram=False)
+    adapters = dxgi_adapters if dxgi_adapters is not None else []
+    sel = selected_gpu or {}
+    mode = str(cfg.get("compute_mode") or "auto").strip().lower()
+    has_dgpu = any(bool(a.get("is_discrete")) for a in adapters) or bool(sel.get("is_discrete"))
+    has_igpu = any(not bool(a.get("is_discrete")) for a in adapters)
+
+    if mode == "cpu" or active_provider == "CPUExecutionProvider":
+        py_type = "CPU"
+    elif sel:
+        py_type = "dGPU" if (sel.get("is_discrete") and not _is_small_igpu(sel)) else "iGPU"
+    else:
+        py_type = "Unknown"
+
+    wv_args = str(os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") or "")
+    wv_low = wv_args.lower()
+    wv_mode = "windows_default"
+    wv_src = "default"
+    if "--disable-gpu" in wv_low:
+        wv_mode = "software"
+        wv_src = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+    elif "--use-angle=d3d11" in wv_low or "--gpu-preference=high-performance" in wv_low:
+        wv_mode = "dGPU" if has_dgpu else "windows_default"
+        wv_src = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+
+    py_pref_src = "dxgi_auto_dgpu"
+    if str(cfg.get("preferred_gpu_name") or "").strip():
+        py_pref_src = "preferred_gpu_name"
+    elif int(cfg.get("preferred_gpu_device_id", -1)) >= 0:
+        py_pref_src = "preferred_gpu_device_id"
+
+    if os.name == "nt" and wv_src == "default":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\DirectX\UserGpuPreferences") as key:
+                exe_low = str(sys.executable or "").lower()
+                i = 0
+                while i < 64:
+                    try:
+                        val_name, val_data, _ = winreg.EnumValue(key, i)
+                        i += 1
+                    except OSError:
+                        break
+                    vn_low = str(val_name or "").lower()
+                    vd_low = str(val_data or "").lower()
+                    if "msedgewebview2" in vn_low or (exe_low and exe_low in vn_low):
+                        if "gpupreference=2" in vd_low:
+                            wv_mode = "dGPU" if has_dgpu else "high_performance"
+                            wv_src = "windows_user_gpu_preferences"
+                            break
+                        if "gpupreference=1" in vd_low:
+                            wv_mode = "iGPU"
+                            wv_src = "windows_user_gpu_preferences"
+                            break
+        except Exception:
+            pass
+
+    return {
+        "python_target_gpu_type": py_type,
+        "python_target_gpu_name": str(sel.get("name") or ""),
+        "python_target_device_id": int(sel.get("device_id", 0) or 0) if sel else 0,
+        "python_on_dgpu": py_type == "dGPU",
+        "python_gpu_preference_source": py_pref_src,
+        "has_discrete_gpu": has_dgpu,
+        "has_igpu": has_igpu,
+        "webview2_gpu_mode": wv_mode,
+        "webview2_gpu_preference_source": wv_src,
+    }
 
 
 def _probe_windows_gpus() -> list[dict]:
@@ -864,6 +1004,12 @@ def _overlay_dynamic_compute_fields(base_probe: dict, *, refreshing: bool = Fals
     )
     res["recommended_gpu_workers"] = _rec_gpu_w
     res["max_configurable_gpu_workers"] = _cap_gpu_w
+    res["process_gpu_diagnostics"] = get_process_gpu_diagnostics(
+        selected_gpu=res.get("selected_gpu") or res.get("primary_gpu"),
+        dxgi_adapters=res.get("dxgi_adapters") or [],
+        settings=settings,
+        active_provider=active_prov,
+    )
     if refreshing:
         res["refreshing"] = True
     return res
@@ -915,6 +1061,12 @@ def _build_initial_compute_placeholder(refreshing: bool = True) -> dict:
         "active_gpu_workers": claims,
         "active_gpu_worker_count": len(claims),
         "neural_foundation": {},
+        "process_gpu_diagnostics": get_process_gpu_diagnostics(
+            selected_gpu=None,
+            dxgi_adapters=[],
+            settings=settings,
+            active_provider="CPUExecutionProvider",
+        ),
         "phase_b_status": "Planned (Phase A VRAM Guardrails Active; SharedInferenceClient Ready)",
     }
 
@@ -978,6 +1130,12 @@ def _run_full_hardware_probe_sync() -> dict:
         "active_gpu_workers": claims,
         "active_gpu_worker_count": len(claims),
         "neural_foundation": neural_status,
+        "process_gpu_diagnostics": get_process_gpu_diagnostics(
+            selected_gpu=primary_gpu,
+            dxgi_adapters=dxgi_adapters,
+            settings=settings,
+            active_provider=active_prov,
+        ),
         "phase_b_status": "Planned (Phase A VRAM Guardrails Active; SharedInferenceClient Ready)",
     }
     with _HW_PROBE_LOCK:
@@ -1280,6 +1438,10 @@ def create_onnx_session(model_path: Path, prefer_gpu: bool = True, purpose: str 
     if target in ("DmlExecutionProvider", "CUDAExecutionProvider"):
         try:
             dev_id, dev_info = resolve_target_gpu_device(cfg)
+            mode_s = str(cfg.get("compute_mode") or "auto").strip().lower()
+            if target == "DmlExecutionProvider" and mode_s == "auto" and _is_small_igpu(dev_info):
+                # Never silently run DirectML on a <2 GB iGPU in auto mode
+                raise RuntimeError(f"Skipping DirectML on iGPU ({dev_info.get('name', 'iGPU')})")
             opts = ort.SessionOptions()
             if target == "DmlExecutionProvider":
                 opts.enable_mem_pattern = False

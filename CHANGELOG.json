@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.8",
+      "date": "2026-12-17",
+      "title": "SQLite WAL Lock Elimination, In-Flight Duplicate-Job Guard & Instant Click-Lock, Deterministic dGPU Pinning & COMC Sync Toast Clarity",
+      "summary": "Eliminates sqlite3.OperationalError: database is locked crashes during batch valuations and concurrent UI reads, prevents stacked duplicate background worker spawns with backend 409 deduplication + STARTING lane state + instant frontend click-lock, hardens deterministic dGPU pinning and stealth browser GPU isolation, and clarifies COMC RSS TTL-skipped sync toasts.",
+      "sections": {
+        "Bug Fixes": [
+          "SQLite WAL Concurrency & Lock Elimination (Core/valuation_store.py, Core/valuation_engine.py, Core/comc_rss_engine.py, Core/player_thesaurus.py, Core/valuation_ai_pipeline.py, launch_tabulas_hub.py): Increased SQLite connect timeout to 30.0s, executed `PRAGMA busy_timeout=15000;` FIRST on every connection, tracked initialized DB paths in a thread-safe `_INITIALIZED_VALUATION_DBS` cache (`_DB_INIT_LOCK` + `(st_dev, st_ino)` signature) so WAL mode and DDL run once per DB path per process, added jittered exponential-backoff `_run_sqlite_write_with_retry()` (up to 5 attempts) around all write paths, and switched read-only UI/lookup paths to `PRAGMA query_only=ON;` with zero write-locking DDL.",
+          "In-Flight Duplicate-Job Guard & Toast Deduplication (cli.py, Core/job_checkpoints.py, Core/health_checks.py, launch_tabulas_hub.py, App.jsx): Added `SINGLETON_JOB_TYPES`, `build_job_target_signature()`, and `find_inflight_duplicate_job()` returning HTTP `409` (`already_running: true`, `existing_lane`, `existing_pid`) across all background spawn routes; wrote `STARTING` lane state immediately before `subprocess.Popen` with `<5ms` `_fast_lanes_payload_after_dispatch()`; eliminated silent grading-tier network stalls at valuation worker startup; added synchronous `pendingActionKeysRef` click-locks (`⏳ Starting...`) in `App.jsx` (`Value Unvalued Cards`, `Refresh Existing Values`, COMC Discover/Sync, and `triggerJob`); and deduplicated completion toasts per `(job_id, status)`.",
+          "Stealth Browser & Deterministic dGPU Pinning (Core/scraper_engine.py, Core/compute_backend.py, Core/card_geometry.py, Core/parallel_inference.py, App.jsx): Added `build_stealth_browser_chromium_args()` (`--disable-gpu,--disable-gpu-compositing` by default) and explicit `sb.driver.quit()` + `_terminate_session_driver_pids()` cleanup in `launch_stealth_browser()`; persisted `preferred_gpu_name` alongside `preferred_gpu_device_id` so DXGI `#0` <-> `#1` index flips never misroute DirectML onto a `<2 GB` iGPU; prevented silent iGPU fallback in `create_onnx_session()`, `Core/card_geometry.py`, and `Core/parallel_inference.py`; and exposed `process_gpu_diagnostics` in `GET /api/compute/status`."
+        ],
+        "Features & Improvements": [
+          "COMC Sync Toast Clarity (Core/comc_rss_engine.py, launch_tabulas_hub.py, App.jsx): Added `feeds_ttl_skipped`, `feeds_failed`, and `format_comc_sync_summary_message()` so feeds skipped due to the 60-minute TTL cooldown clearly report e.g. `Synced 0/18 feed(s) (18 fresh/TTL skipped), upserted 0 floor(s).` with an info toast instead of looking like failures."
+        ],
+        "Tests": [
+          "Beta.8 SQLite Concurrency, Job Deduplication & dGPU Pinning Suite (tests/test_v030_beta8_sqlite_concurrency_and_job_dedup.py): Added isolated `%TEMP%` offline tests verifying multi-thread/multi-process SQLite concurrency with 0 lock errors and single `_ensure_schema()` execution, HTTP `409` duplicate-job rejection + `STARTING` state, `preferred_gpu_name` index-flip resilience + iGPU rejection + stealth browser `--disable-gpu` flags, and COMC TTL-skipped summary messages."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.7",
       "date": "2026-12-17",
       "title": "Prod/Sandbox Boot & Shutdown Hardening, Clickable Active Listing Exclusions, v2 Valuations Sources/History Integration & _Parked_Unknowns Unparking",

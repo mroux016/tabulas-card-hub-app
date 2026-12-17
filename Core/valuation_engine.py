@@ -41,6 +41,14 @@ from Core.pricing_policy import (
 )
 import Core.secret_vault as _vault
 import Core.valuation_store as _valuation_store
+from Core.valuation_store import (
+    _DB_INIT_LOCK,
+    _INITIALIZED_VALUATION_DBS,
+    _INITIALIZED_VALUATION_DB_SIGS,
+    _db_init_key_and_sig,
+    _run_sqlite_write_with_retry,
+    reset_valuation_db_init_cache,
+)
 
 __version__ = "0.30.0-beta.3"
 
@@ -312,7 +320,7 @@ def normalize_card_input(card: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ==============================================================================
-# SQLite Cache & Quota Ledger (`PRAGMA journal_mode=WAL; busy_timeout=5000;`)
+# SQLite Cache & Quota Ledger (`PRAGMA busy_timeout=15000; PRAGMA journal_mode=WAL;`)
 # ==============================================================================
 def get_valuation_db_path(db_path: Optional[Path | str] = None) -> Path:
     if db_path is not None:
@@ -325,16 +333,55 @@ def get_valuation_db_path(db_path: Optional[Path | str] = None) -> Path:
 
 
 @contextmanager
-def _connect_sqlite(db_path: Optional[Path | str] = None) -> Iterator[sqlite3.Connection]:
+def _connect_sqlite(
+    db_path: Optional[Path | str] = None,
+    *,
+    read_only: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    if read_only:
+        target = get_valuation_db_path(db_path)
+        conn = sqlite3.connect(str(target), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA query_only=ON;")
+            yield conn
+        finally:
+            conn.close()
+        return
+
     target = _cfg.assert_sandbox_write_allowed(get_valuation_db_path(db_path))
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), timeout=10.0)
+    conn = sqlite3.connect(str(target), timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        _ensure_schema(conn)
+        conn.execute("PRAGMA busy_timeout=15000;")
+        db_key, sig, size_ok = _db_init_key_and_sig(target)
+        needs_init = (
+            db_key not in _INITIALIZED_VALUATION_DBS
+            or not size_ok
+            or _INITIALIZED_VALUATION_DB_SIGS.get(db_key) != sig
+        )
+        if needs_init:
+            with _DB_INIT_LOCK:
+                db_key, sig, size_ok = _db_init_key_and_sig(target)
+                needs_init_inner = (
+                    db_key not in _INITIALIZED_VALUATION_DBS
+                    or not size_ok
+                    or _INITIALIZED_VALUATION_DB_SIGS.get(db_key) != sig
+                )
+                if needs_init_inner:
+                    def _init_db() -> None:
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        conn.execute("PRAGMA synchronous=NORMAL;")
+                        _ensure_schema(conn)
+                        conn.commit()
+
+                    _run_sqlite_write_with_retry(_init_db)
+                    _, new_sig, _ = _db_init_key_and_sig(target)
+                    _INITIALIZED_VALUATION_DBS.add(db_key)
+                    if new_sig is not None:
+                        _INITIALIZED_VALUATION_DB_SIGS[db_key] = new_sig
         yield conn
         conn.commit()
     except Exception:
@@ -938,28 +985,40 @@ def get_quota_status(
     m_key = month_key or _current_month_key()
     out: dict[str, Any] = {"month_key": m_key}
 
-    with _connect_sqlite(db_path) as conn:
-        for provider, defaults in DEFAULT_QUOTA_CONFIGS.items():
-            row = conn.execute(
-                "SELECT used_count, monthly_limit, reserve_buffer, updated_at FROM api_quota_ledger WHERE provider = ? AND month_key = ?",
-                (provider, m_key),
-            ).fetchone()
-            used = int(row["used_count"]) if row else 0
-            limit = int(row["monthly_limit"]) if row else int(defaults["monthly_limit"])
-            reserve = int(row["reserve_buffer"]) if row else int(defaults["reserve_buffer"])
-            remaining = max(limit - used, 0)
-            out[provider] = {
-                "provider": provider,
-                "month_key": m_key,
-                "used": used,
-                "limit": limit,
-                "remaining": remaining,
-                "reserve_buffer": reserve,
-                "in_reserve": remaining <= reserve,
-                "exhausted": remaining <= 0,
-                "pct_used": round((used / max(limit, 1)) * 100.0, 2),
-                "updated_at": row["updated_at"] if row else None,
-            }
+    target_db = get_valuation_db_path(db_path)
+    rows_by_prov: dict[str, Any] = {}
+    if target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _connect_sqlite(target_db, read_only=True) as conn:
+                for provider in DEFAULT_QUOTA_CONFIGS:
+                    row = conn.execute(
+                        "SELECT used_count, monthly_limit, reserve_buffer, updated_at FROM api_quota_ledger WHERE provider = ? AND month_key = ?",
+                        (provider, m_key),
+                    ).fetchone()
+                    if row is not None:
+                        rows_by_prov[provider] = dict(row)
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                raise
+
+    for provider, defaults in DEFAULT_QUOTA_CONFIGS.items():
+        row = rows_by_prov.get(provider)
+        used = int(row["used_count"]) if row else 0
+        limit = int(row["monthly_limit"]) if row else int(defaults["monthly_limit"])
+        reserve = int(row["reserve_buffer"]) if row else int(defaults["reserve_buffer"])
+        remaining = max(limit - used, 0)
+        out[provider] = {
+            "provider": provider,
+            "month_key": m_key,
+            "used": used,
+            "limit": limit,
+            "remaining": remaining,
+            "reserve_buffer": reserve,
+            "in_reserve": remaining <= reserve,
+            "exhausted": remaining <= 0,
+            "pct_used": round((used / max(limit, 1)) * 100.0, 2),
+            "updated_at": row["updated_at"] if row else None,
+        }
     return out
 
 
@@ -980,19 +1039,22 @@ def increment_quota_usage(
     inc = max(int(count), 0)
     now_s = _now_iso()
 
-    with _connect_sqlite(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO api_quota_ledger (provider, month_key, used_count, monthly_limit, reserve_buffer, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, month_key) DO UPDATE SET
-                used_count = api_quota_ledger.used_count + excluded.used_count,
-                monthly_limit = COALESCE(?, api_quota_ledger.monthly_limit),
-                reserve_buffer = COALESCE(?, api_quota_ledger.reserve_buffer),
-                updated_at = excluded.updated_at
-            """,
-            (provider, m_key, inc, lim, buf, now_s, monthly_limit, reserve_buffer),
-        )
+    def _inc_quota() -> None:
+        with _connect_sqlite(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO api_quota_ledger (provider, month_key, used_count, monthly_limit, reserve_buffer, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, month_key) DO UPDATE SET
+                    used_count = api_quota_ledger.used_count + excluded.used_count,
+                    monthly_limit = COALESCE(?, api_quota_ledger.monthly_limit),
+                    reserve_buffer = COALESCE(?, api_quota_ledger.reserve_buffer),
+                    updated_at = excluded.updated_at
+                """,
+                (provider, m_key, inc, lim, buf, now_s, monthly_limit, reserve_buffer),
+            )
+
+    _run_sqlite_write_with_retry(_inc_quota)
     return get_quota_status(db_path=db_path, month_key=m_key)[provider]
 
 
@@ -2099,17 +2161,20 @@ def record_scarcity_anchor(
     if not player_norm:
         return
     anchor_id = f"{player_norm}|{set_norm}|{subset_norm}|{pr}"
-    with _connect_sqlite(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO scarcity_sales_anchors (anchor_id, player_norm, set_norm, subset_norm, print_run, market_value, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(anchor_id) DO UPDATE SET
-                market_value = excluded.market_value,
-                updated_at = excluded.updated_at
-            """,
-            (anchor_id, player_norm, set_norm, subset_norm, int(pr), round(float(market_value), 2), _now_iso()),
-        )
+    def _write_anchor() -> None:
+        with _connect_sqlite(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO scarcity_sales_anchors (anchor_id, player_norm, set_norm, subset_norm, print_run, market_value, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(anchor_id) DO UPDATE SET
+                    market_value = excluded.market_value,
+                    updated_at = excluded.updated_at
+                """,
+                (anchor_id, player_norm, set_norm, subset_norm, int(pr), round(float(market_value), 2), _now_iso()),
+            )
+
+    _run_sqlite_write_with_retry(_write_anchor)
 
 
 def estimate_scarcity_model_value(
@@ -2134,13 +2199,18 @@ def estimate_scarcity_model_value(
         anchors.extend((int(pr), float(val)) for pr, val in player_anchors if int(pr) > 0 and float(val) > 0)
     elif target_pr is not None and norm_card["Player"]:
         p_norm = _cfg.norm(norm_card["Player"])
-        if p_norm:
-            with _connect_sqlite(db_path) as conn:
-                rows = conn.execute(
-                    "SELECT print_run, market_value FROM scarcity_sales_anchors WHERE player_norm = ? AND print_run > 0",
-                    (p_norm,),
-                ).fetchall()
-                anchors.extend((int(r["print_run"]), float(r["market_value"])) for r in rows)
+        target_db = get_valuation_db_path(db_path)
+        if p_norm and target_db.is_file() and target_db.stat().st_size > 0:
+            try:
+                with _connect_sqlite(target_db, read_only=True) as conn:
+                    rows = conn.execute(
+                        "SELECT print_run, market_value FROM scarcity_sales_anchors WHERE player_norm = ? AND print_run > 0",
+                        (p_norm,),
+                    ).fetchall()
+                    anchors.extend((int(r["print_run"]), float(r["market_value"])) for r in rows)
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                    raise
 
     # (a) Log-linear print-run interpolation when >= 2 distinct print-run anchors exist
     distinct_prs = {pr for pr, _ in anchors}
@@ -2501,49 +2571,54 @@ def record_card_valuation_audit(
     fb_tier = _clean_str(audit_dict.get("fallback_tier") or v2_sub.get("fallback_tier"))
     v2_json = json.dumps(dict(v2_sub)) if v2_sub else "{}"
 
-    with _connect_sqlite(db_path) as conn:
-        _valuation_store.ensure_v2_valuation_schema(conn)
-        conn.execute(
-            """
-            INSERT INTO card_valuation_audit (
-                sku, stack_key, updated_at, audit_json,
-                schema_version, sold_low_usd, sold_median_usd, sold_high_usd, sold_stale_warning,
-                active_floor_usd, active_median_usd, active_high_usd,
-                tier_a_usd, tier_b_usd, tier_c_usd, liquidity_tier, str_pct,
-                pop_dilution_risk, gyr_ratio, ival_usd, fallback_tier, v2_payload_json
+    audit_json_str = json.dumps(dict(audit_dict))
+    now_s = _now_iso()
+
+    def _write_audit() -> None:
+        with _connect_sqlite(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO card_valuation_audit (
+                    sku, stack_key, updated_at, audit_json,
+                    schema_version, sold_low_usd, sold_median_usd, sold_high_usd, sold_stale_warning,
+                    active_floor_usd, active_median_usd, active_high_usd,
+                    tier_a_usd, tier_b_usd, tier_c_usd, liquidity_tier, str_pct,
+                    pop_dilution_risk, gyr_ratio, ival_usd, fallback_tier, v2_payload_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sku) DO UPDATE SET
+                    stack_key = excluded.stack_key,
+                    updated_at = excluded.updated_at,
+                    audit_json = excluded.audit_json,
+                    schema_version = excluded.schema_version,
+                    sold_low_usd = excluded.sold_low_usd,
+                    sold_median_usd = excluded.sold_median_usd,
+                    sold_high_usd = excluded.sold_high_usd,
+                    sold_stale_warning = excluded.sold_stale_warning,
+                    active_floor_usd = excluded.active_floor_usd,
+                    active_median_usd = excluded.active_median_usd,
+                    active_high_usd = excluded.active_high_usd,
+                    tier_a_usd = excluded.tier_a_usd,
+                    tier_b_usd = excluded.tier_b_usd,
+                    tier_c_usd = excluded.tier_c_usd,
+                    liquidity_tier = excluded.liquidity_tier,
+                    str_pct = excluded.str_pct,
+                    pop_dilution_risk = excluded.pop_dilution_risk,
+                    gyr_ratio = excluded.gyr_ratio,
+                    ival_usd = excluded.ival_usd,
+                    fallback_tier = excluded.fallback_tier,
+                    v2_payload_json = excluded.v2_payload_json
+                """,
+                (
+                    clean_sku, stack_key, now_s, audit_json_str,
+                    schema_ver, sold_low, sold_med, sold_high, stale_warn,
+                    act_floor, act_med, act_high,
+                    tier_a, tier_b, tier_c, liq_tier, str_pct,
+                    pop_dil, gyr_rat, ival_u, fb_tier, v2_json,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(sku) DO UPDATE SET
-                stack_key = excluded.stack_key,
-                updated_at = excluded.updated_at,
-                audit_json = excluded.audit_json,
-                schema_version = excluded.schema_version,
-                sold_low_usd = excluded.sold_low_usd,
-                sold_median_usd = excluded.sold_median_usd,
-                sold_high_usd = excluded.sold_high_usd,
-                sold_stale_warning = excluded.sold_stale_warning,
-                active_floor_usd = excluded.active_floor_usd,
-                active_median_usd = excluded.active_median_usd,
-                active_high_usd = excluded.active_high_usd,
-                tier_a_usd = excluded.tier_a_usd,
-                tier_b_usd = excluded.tier_b_usd,
-                tier_c_usd = excluded.tier_c_usd,
-                liquidity_tier = excluded.liquidity_tier,
-                str_pct = excluded.str_pct,
-                pop_dilution_risk = excluded.pop_dilution_risk,
-                gyr_ratio = excluded.gyr_ratio,
-                ival_usd = excluded.ival_usd,
-                fallback_tier = excluded.fallback_tier,
-                v2_payload_json = excluded.v2_payload_json
-            """,
-            (
-                clean_sku, stack_key, _now_iso(), json.dumps(dict(audit_dict)),
-                schema_ver, sold_low, sold_med, sold_high, stale_warn,
-                act_floor, act_med, act_high,
-                tier_a, tier_b, tier_c, liq_tier, str_pct,
-                pop_dil, gyr_rat, ival_u, fb_tier, v2_json,
-            ),
-        )
+
+    _run_sqlite_write_with_retry(_write_audit)
 
 
 def _adapt_cached_payload_for_card(
@@ -2594,22 +2669,30 @@ def _read_fresh_stack_cache(
     now: Optional[datetime] = None,
 ) -> Optional[dict[str, Any]]:
     ref_now = now or _now_utc()
-    with _connect_sqlite(db_path) as conn:
-        row = conn.execute(
-            "SELECT expires_at, payload_json FROM valuation_stack_cache WHERE stack_key = ?",
-            (stack_key,),
-        ).fetchone()
-        if not row:
+    target_db = get_valuation_db_path(db_path)
+    if not target_db.is_file() or target_db.stat().st_size == 0:
+        return None
+    try:
+        with _connect_sqlite(target_db, read_only=True) as conn:
+            row = conn.execute(
+                "SELECT expires_at, payload_json FROM valuation_stack_cache WHERE stack_key = ?",
+                (stack_key,),
+            ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower() or "no such column" in str(exc).lower():
             return None
-        try:
-            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            if ref_now >= exp_dt:
-                return None
-            return json.loads(row["payload_json"])
-        except Exception:
+        raise
+    if not row:
+        return None
+    try:
+        exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if ref_now >= exp_dt:
             return None
+        return json.loads(row["payload_json"])
+    except Exception:
+        return None
 
 
 def _write_stack_cache(
@@ -2624,36 +2707,42 @@ def _write_stack_cache(
     ttl_days = int(payload.get("cache_ttl_days") or 30)
     cached_at = _clean_str(payload.get("cached_at")) or _now_iso()
     expires_at = _clean_str(payload.get("expires_at")) or (_now_utc() + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+    cond_bucket = build_condition_bucket(norm_card)
+    rip_st = norm_card["Rip_Status"] or "NA"
+    payload_str = json.dumps(dict(payload))
 
-    with _connect_sqlite(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO valuation_stack_cache (
-                stack_key, set_name, subset_name, card_number, condition_bucket, rip_status,
-                ttl_tier, ttl_days, cached_at, expires_at, payload_json
+    def _write_stack() -> None:
+        with _connect_sqlite(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO valuation_stack_cache (
+                    stack_key, set_name, subset_name, card_number, condition_bucket, rip_status,
+                    ttl_tier, ttl_days, cached_at, expires_at, payload_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(stack_key) DO UPDATE SET
+                    ttl_tier = excluded.ttl_tier,
+                    ttl_days = excluded.ttl_days,
+                    cached_at = excluded.cached_at,
+                    expires_at = excluded.expires_at,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    stack_key,
+                    norm_card["Set"],
+                    norm_card["Subset"],
+                    norm_card["Card_Number"],
+                    cond_bucket,
+                    rip_st,
+                    ttl_tier,
+                    ttl_days,
+                    cached_at,
+                    expires_at,
+                    payload_str,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(stack_key) DO UPDATE SET
-                ttl_tier = excluded.ttl_tier,
-                ttl_days = excluded.ttl_days,
-                cached_at = excluded.cached_at,
-                expires_at = excluded.expires_at,
-                payload_json = excluded.payload_json
-            """,
-            (
-                stack_key,
-                norm_card["Set"],
-                norm_card["Subset"],
-                norm_card["Card_Number"],
-                build_condition_bucket(norm_card),
-                norm_card["Rip_Status"] or "NA",
-                ttl_tier,
-                ttl_days,
-                cached_at,
-                expires_at,
-                json.dumps(dict(payload)),
-            ),
-        )
+
+    _run_sqlite_write_with_retry(_write_stack)
 
 
 def price_single_card(
@@ -3663,18 +3752,24 @@ def get_card_valuation_audit(
     """
     clean_sku = _clean_str(sku)
     if clean_sku:
-        with _connect_sqlite(db_path) as conn:
-            row = conn.execute(
-                "SELECT audit_json, updated_at FROM card_valuation_audit WHERE sku = ?",
-                (clean_sku,),
-            ).fetchone()
-            if row:
-                try:
-                    parsed = json.loads(row["audit_json"])
-                    parsed["audit_updated_at"] = row["updated_at"]
-                    return parsed
-                except Exception:
-                    pass
+        target_db = get_valuation_db_path(db_path)
+        if target_db.is_file() and target_db.stat().st_size > 0:
+            try:
+                with _connect_sqlite(target_db, read_only=True) as conn:
+                    row = conn.execute(
+                        "SELECT audit_json, updated_at FROM card_valuation_audit WHERE sku = ?",
+                        (clean_sku,),
+                    ).fetchone()
+                    if row:
+                        try:
+                            parsed = json.loads(row["audit_json"])
+                            parsed["audit_updated_at"] = row["updated_at"]
+                            return parsed
+                        except Exception:
+                            pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                    raise
 
     if isinstance(card_fallback, Mapping):
         fb_card = dict(card_fallback)
@@ -3848,19 +3943,25 @@ def _find_card_record_for_sku(
     inv_rec = _find_inventory_record_by_sku(sku_clean)
     audit_dict: Optional[dict[str, Any]] = None
 
-    with _connect_sqlite(db_path) as conn:
-        row = conn.execute(
-            "SELECT audit_json, updated_at FROM card_valuation_audit WHERE sku = ?",
-            (sku_clean,),
-        ).fetchone()
-        if row:
-            try:
-                parsed = json.loads(row["audit_json"])
-                if isinstance(parsed, dict):
-                    parsed["audit_updated_at"] = row["updated_at"]
-                    audit_dict = parsed
-            except Exception:
-                pass
+    target_db = get_valuation_db_path(db_path)
+    if target_db.is_file() and target_db.stat().st_size > 0:
+        try:
+            with _connect_sqlite(target_db, read_only=True) as conn:
+                row = conn.execute(
+                    "SELECT audit_json, updated_at FROM card_valuation_audit WHERE sku = ?",
+                    (sku_clean,),
+                ).fetchone()
+                if row:
+                    try:
+                        parsed = json.loads(row["audit_json"])
+                        if isinstance(parsed, dict):
+                            parsed["audit_updated_at"] = row["updated_at"]
+                            audit_dict = parsed
+                    except Exception:
+                        pass
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                raise
 
     if inv_rec is not None:
         return inv_rec, audit_dict
@@ -3902,18 +4003,24 @@ def _extract_sold_baseline_inputs(
 
     if not sold_prices:
         stack_key = build_stack_cache_key(norm_card)
-        with _connect_sqlite(db_path) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM valuation_stack_cache WHERE stack_key = ?",
-                (stack_key,),
-            ).fetchone()
-            if row:
-                try:
-                    cached = json.loads(row["payload_json"])
-                    if isinstance(cached, Mapping):
-                        _consume_comps(cached.get("accepted_comps"))
-                except Exception:
-                    pass
+        target_db = get_valuation_db_path(db_path)
+        if target_db.is_file() and target_db.stat().st_size > 0:
+            try:
+                with _connect_sqlite(target_db, read_only=True) as conn:
+                    row = conn.execute(
+                        "SELECT payload_json FROM valuation_stack_cache WHERE stack_key = ?",
+                        (stack_key,),
+                    ).fetchone()
+                    if row:
+                        try:
+                            cached = json.loads(row["payload_json"])
+                            if isinstance(cached, Mapping):
+                                _consume_comps(cached.get("accepted_comps"))
+                        except Exception:
+                            pass
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).lower() and "no such column" not in str(exc).lower():
+                    raise
 
     if not sold_prices:
         try:

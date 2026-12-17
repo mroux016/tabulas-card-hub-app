@@ -4430,7 +4430,7 @@ def _get_live_lanes_and_logs() -> dict:
             clean_st["active_elapsed_seconds"] = round(max(0.0, float(active_el_val)), 1)
             clean_st["elapsed_seconds"] = clean_st["active_elapsed_seconds"]
 
-            if clean_st.get("status") in ("RUNNING", "PAUSED"):
+            if clean_st.get("status") in ("STARTING", "RUNNING", "PAUSED"):
                 lane_log_txt = str(logs_by_lane.get(lk) or "")
                 pause_reason_l = str(clean_st.get("pause_reason") or "").lower()
                 if (
@@ -4820,6 +4820,7 @@ def _build_fast_initial_live_jobs_snapshot() -> dict:
                 seen_ids.add(rid)
                 st_raw = str(bg.get("status") or "RUNNING").strip().upper()
                 st_norm = {
+                    "STARTING": "running",
                     "RUNNING": "running",
                     "COMPLETED": "completed",
                     "FAILED": "failed",
@@ -4856,7 +4857,7 @@ def _build_fast_initial_live_jobs_snapshot() -> dict:
                 continue
             seen_ids.add(tid)
             st_raw = str(it.get("status") or "RUNNING").strip().upper()
-            st_norm = "running" if st_raw == "RUNNING" else ("failed" if st_raw == "FAILED" else "completed")
+            st_norm = "running" if st_raw in ("STARTING", "RUNNING") else ("failed" if st_raw == "FAILED" else "completed")
             jobs.append({
                 "job_id": tid,
                 "lane": tid,
@@ -4892,6 +4893,65 @@ def get_cached_live_jobs_snapshot() -> dict:
         return snap
     _LANES_REFRESH_WAKE.set()
     return _build_fast_initial_live_jobs_snapshot()
+
+
+def _send_duplicate_job_409(handler, res_job: dict, fallback_job_type: str) -> bool:
+    """Returns True and sends HTTP 409 if `res_job` indicates an in-flight duplicate job."""
+    if not isinstance(res_job, dict) or not (res_job.get("already_running") or res_job.get("alreadyRunning")):
+        return False
+    handler._send_json(
+        {
+            "ok": False,
+            "success": False,
+            "already_running": True,
+            "existing_lane": str(res_job.get("existing_lane") or res_job.get("lane") or ""),
+            "existing_pid": int(res_job.get("existing_pid") or res_job.get("pid") or 0),
+            "job_type": str(res_job.get("job_type") or fallback_job_type),
+            "message": str(res_job.get("message") or f"{fallback_job_type} is already running."),
+        },
+        status=409,
+        no_cache=True,
+    )
+    return True
+
+
+def _fast_lanes_payload_after_dispatch(res_job: Optional[dict] = None) -> dict:
+    """
+    Returns a fresh lanes payload in <5ms after dispatching a background job by patching
+    the newly-started lane into the cached RAM snapshot and waking the background refresher.
+    """
+    _bump_revision("lanes")
+    wake_lanes_snapshot_refresher()
+    pair = _LANES_SNAPSHOT_PAIR
+    if isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[1], dict):
+        snap_copy = dict(pair[1])
+        lanes_map = dict(snap_copy.get("lanes") or {})
+        target_lane = str((res_job or {}).get("lane") or "").strip()
+        if target_lane:
+            try:
+                import cli as _cli_mod
+                lane_st = _cli_mod.get_active_job_state(lane=target_lane)
+                base_l = _cli_mod.base_lane_from_slot(target_lane)
+                if base_l in lanes_map and isinstance(lanes_map[base_l], dict):
+                    base_copy = dict(lanes_map[base_l])
+                    if target_lane == base_l:
+                        base_copy.update(lane_st)
+                    workers = list(base_copy.get("parallel_workers") or [])
+                    replaced = False
+                    for idx_w, w in enumerate(workers):
+                        if isinstance(w, dict) and str(w.get("lane") or "") == target_lane:
+                            workers[idx_w] = lane_st
+                            replaced = True
+                            break
+                    if not replaced:
+                        workers.append(lane_st)
+                    base_copy["parallel_workers"] = workers
+                    lanes_map[base_l] = base_copy
+            except Exception:
+                pass
+        snap_copy["lanes"] = lanes_map
+        return snap_copy
+    return _get_live_lanes_and_logs()
 
 
 def _collect_live_lanes_snapshot_once() -> tuple[str, dict]:
@@ -8325,24 +8385,25 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 load_player_thesaurus_overrides,
                 resolve_three_tier_comp_fallback,
             )
-            from Core.valuation_store import _connect_valuation_cache, ensure_v2_valuation_schema
+            from Core.valuation_store import _connect_valuation_cache, get_valuation_cache_db_path
 
             ovr_data = load_player_thesaurus_overrides()
             clusters_count = 0
             benchmarks_count = 0
             sample_clusters: list[dict] = []
             try:
-                with _connect_valuation_cache(_DEFAULT_VALUATION_DB_PATH) as conn:
-                    ensure_v2_valuation_schema(conn)
-                    c_row = conn.execute("SELECT COUNT(*) AS cnt FROM player_thesaurus_clusters").fetchone()
-                    b_row = conn.execute("SELECT COUNT(*) AS cnt FROM player_benchmark_medians").fetchone()
-                    clusters_count = int(c_row["cnt"] if c_row else 0)
-                    benchmarks_count = int(b_row["cnt"] if b_row else 0)
-                    s_rows = conn.execute(
-                        "SELECT player_norm, display_name, sport, position_group, career_stage, cluster_id, hobby_tier, liquid_anchor_usd, source, updated_at "
-                        "FROM player_thesaurus_clusters ORDER BY updated_at DESC LIMIT 20"
-                    ).fetchall()
-                    sample_clusters = [dict(r) for r in s_rows]
+                t_db = get_valuation_cache_db_path(_DEFAULT_VALUATION_DB_PATH)
+                if t_db.is_file() and t_db.stat().st_size > 0:
+                    with _connect_valuation_cache(t_db, read_only=True) as conn:
+                        c_row = conn.execute("SELECT COUNT(*) AS cnt FROM player_thesaurus_clusters").fetchone()
+                        b_row = conn.execute("SELECT COUNT(*) AS cnt FROM player_benchmark_medians").fetchone()
+                        clusters_count = int(c_row["cnt"] if c_row else 0)
+                        benchmarks_count = int(b_row["cnt"] if b_row else 0)
+                        s_rows = conn.execute(
+                            "SELECT player_norm, display_name, sport, position_group, career_stage, cluster_id, hobby_tier, liquid_anchor_usd, source, updated_at "
+                            "FROM player_thesaurus_clusters ORDER BY updated_at DESC LIMIT 20"
+                        ).fetchall()
+                        sample_clusters = [dict(r) for r in s_rows]
             except Exception:
                 pass
 
@@ -8982,6 +9043,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         lane=None,
                         execution_mode=exec_mode,
                     )
+                    if _send_duplicate_job_409(self, res_j, "sync_set_library_status"):
+                        return
                     self._send_json({"success": True, **res_j, "asyncJob": True, "message": f"Launched Set Library Status Sync on {res_j.get('lane')}!"})
                 elif act == "repair_checklists":
                     res_j = cli.start_or_queue_background_job(
@@ -8991,6 +9054,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         lane=None,
                         execution_mode=exec_mode,
                     )
+                    if _send_duplicate_job_409(self, res_j, "repair_checklists"):
+                        return
                     self._send_json({"success": True, **res_j, "asyncJob": True, "message": f"Launched Checklist CSV Repair ({est_sets} sets) on {res_j.get('lane')}!"})
                 elif act == "clean_reference_library":
                     res_j = cli.start_or_queue_background_job(
@@ -9003,6 +9068,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         lane=None,
                         execution_mode=exec_mode,
                     )
+                    if _send_duplicate_job_409(self, res_j, "clean_reference_library"):
+                        return
                     self._send_json({"success": True, **res_j, "asyncJob": True, "message": f"Launched Reference Library Folder & Filename Cleanup on {res_j.get('lane')}!"})
                 elif act == "repair_directory":
                     from Core.scraper_engine import repair_tcdb_set_directory
@@ -9205,6 +9272,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 lane=None,
                 execution_mode="queue",
             )
+            if _send_duplicate_job_409(self, res_job, "rebuild_prototypes"):
+                return
             _log_ui_action_to_file("DevTools", title_rb, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
             self._send_json({
                 "ok": True,
@@ -9213,7 +9282,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "incremental": inc_flag,
                 "set_names": set_names_list,
                 **res_job,
-                "lanes": _get_live_lanes_and_logs(),
+                "lanes": _fast_lanes_payload_after_dispatch(res_job),
             })
             return
 
@@ -10199,6 +10268,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 lane=None,
                 execution_mode="queue",
             )
+            if _send_duplicate_job_409(self, res_job, "reprocess_batch_cards"):
+                return
             _log_ui_action_to_file("Batch", job_title, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
             self._send_json({
                 "success": True,
@@ -10206,7 +10277,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "skus": skus_list,
                 **({"has_session_snapshot": True} if has_snap else {}),
                 **res_job,
-                "lanes": _get_live_lanes_and_logs(),
+                "lanes": _fast_lanes_payload_after_dispatch(res_job),
             })
             return
 
@@ -10271,6 +10342,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 lane=None,
                 execution_mode="queue",
             )
+            if _send_duplicate_job_409(self, res_job, "redetect_parallels"):
+                return
             _log_ui_action_to_file("Batch", job_title, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
             self._send_json({
                 "ok": True,
@@ -10279,7 +10352,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "batch_name": b_name,
                 "skus": skus_list,
                 **res_job,
-                "lanes": _get_live_lanes_and_logs(),
+                "lanes": _fast_lanes_payload_after_dispatch(res_job),
             })
             return
 
@@ -10314,6 +10387,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 lane=None,
                 execution_mode="queue",
             )
+            if _send_duplicate_job_409(self, res_job, "reprocess_inventory_skus"):
+                return
             _log_ui_action_to_file("Inventory", job_title, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
             self._send_json({
                 "success": True,
@@ -10321,7 +10396,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "skus": skus_list,
                 **({"has_session_snapshot": True} if has_snap else {}),
                 **res_job,
-                "lanes": _get_live_lanes_and_logs(),
+                "lanes": _fast_lanes_payload_after_dispatch(res_job),
             })
             return
 
@@ -11996,7 +12071,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     lane=payload.get("lane") or None,
                     execution_mode=str(payload.get("executionMode") or "queue"),
                 )
-            _bump_revision("lanes")
+                if _send_duplicate_job_409(self, res_job, job_type_str):
+                    return
+            lanes_payload = _fast_lanes_payload_after_dispatch(res_job)
             _log_worker_event_safe(
                 "job_dispatched",
                 lane=str(res_job.get("lane") or payload.get("lane") or ""),
@@ -12007,7 +12084,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "success": True,
                 **res_job,
-                "lanes": _get_live_lanes_and_logs(),
+                "lanes": lanes_payload,
             })
             return
 
@@ -13568,6 +13645,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             p_dict = payload if isinstance(payload, dict) else {}
             fetch_online_flag = bool(p_dict.get("fetch_online") or p_dict.get("fetchOnline") or False)
             set_names_arg = p_dict.get("set_names") or p_dict.get("setNames")
+            for _it in _get_active_inline_tasks() or []:
+                if (
+                    isinstance(_it, dict)
+                    and str(_it.get("job_type") or "") == "refresh_pack_odds"
+                    and str(_it.get("status") or "").upper() in ("STARTING", "RUNNING")
+                ):
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "success": False,
+                            "already_running": True,
+                            "existing_lane": str(_it.get("task_id") or "refresh_pack_odds"),
+                            "existing_pid": 0,
+                            "job_type": "refresh_pack_odds",
+                            "message": "Refresh Pack Odds is already running.",
+                        },
+                        status=409,
+                        no_cache=True,
+                    )
+                    return
             with _track_inline_task("refresh_pack_odds", "🎲 Refresh Pack Odds", icon="🎲", detail="Refreshing pack odds store..."):
                 res = refresh_all_pack_odds(
                     set_names=set_names_arg if isinstance(set_names_arg, list) else None,
@@ -13709,6 +13806,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     lane=None,
                     execution_mode="queue",
                 )
+                if _send_duplicate_job_409(self, res_job, "slab_squatch_etl"):
+                    return
                 self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
                 return
 
@@ -14608,6 +14707,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 lane=None,
                 execution_mode="queue",
             )
+            if _send_duplicate_job_409(self, res_job, "price_cards"):
+                return
+            lanes_payload = _fast_lanes_payload_after_dispatch(res_job)
             _log_ui_action_to_file("Valuation", job_title, f"Dispatched to {res_job.get('lane')} (PID {res_job.get('pid')})")
             self._send_json(
                 {
@@ -14616,7 +14718,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "mode": "background",
                     "asyncJob": True,
                     **res_job,
-                    "lanes": _get_live_lanes_and_logs(),
+                    "lanes": lanes_payload,
                     "quotas": _safe_quota_status(),
                     "ai_budget": _safe_ai_budget_summary(),
                 },
@@ -15282,6 +15384,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     lane=None,
                     execution_mode="queue",
                 )
+                if _send_duplicate_job_409(self, res_job, "thesaurus_refresh"):
+                    return
                 self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
                 return
 
@@ -15354,6 +15458,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     lane=None,
                     execution_mode="queue",
                 )
+                if _send_duplicate_job_409(self, res_job, "comc_rss_discover"):
+                    return
                 self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
                 return
 
@@ -15377,7 +15483,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/valuation/comc-feeds/sync":
             import cli as _cli_mod
-            from Core.comc_rss_engine import get_comc_set_floors_summary, list_comc_rss_feeds, sync_all_comc_rss_feeds
+            from Core.comc_rss_engine import (
+                format_comc_sync_summary_message,
+                get_comc_set_floors_summary,
+                list_comc_rss_feeds,
+                sync_all_comc_rss_feeds,
+            )
 
             p_in = payload if isinstance(payload, dict) else {}
             feed_ids = p_in.get("feed_ids") if isinstance(p_in.get("feed_ids"), list) else (
@@ -15392,6 +15503,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     lane=None,
                     execution_mode="queue",
                 )
+                if _send_duplicate_job_409(self, res_job, "comc_rss_sync"):
+                    return
                 self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
                 return
 
@@ -15404,6 +15517,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     **sync_res,
+                    "message": str(sync_res.get("message") or format_comc_sync_summary_message(sync_res)),
                     "success": True,
                     "mode": "instant",
                     "feeds": list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH),
