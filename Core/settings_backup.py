@@ -36,6 +36,7 @@ __version__ = "0.29.0-beta.16"
 
 SCHEMA_VERSION = 1
 MAX_ROLLING_SNAPSHOTS = 20
+UI_PREFS_SNAPSHOT_DEBOUNCE_SECONDS = 600
 LATEST_FILENAME = "settings_backup_latest.json"
 SNAPSHOT_FILE_RE = re.compile(r"^settings_backup_(\d{8}_\d{6}(?:_\d{2})?)\.json$")
 BACKUP_PREFS_FILENAME = "settings_backup_prefs.json"
@@ -197,13 +198,32 @@ def _resolve_backup_prefs_path(backup_dir: Optional[Path | str] = None) -> Path:
     return _resolve_settings_dir() / BACKUP_PREFS_FILENAME
 
 
+def _is_sandbox_mode_active() -> bool:
+    try:
+        return bool(_cfg.is_sandbox_write_redirect_active() or _cfg.get_app_mode() == "sandbox")
+    except Exception:
+        return str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox"
+
+
+def resolve_effective_gdrive_backup_dir(gdrive_dir: Optional[Path | str]) -> str:
+    """Routes Google Drive settings backup mirror into `...\\Sandbox` when Sandbox mode is active."""
+    s = str(gdrive_dir or "").strip()
+    if not s:
+        return ""
+    if _is_sandbox_mode_active():
+        p = Path(s)
+        if p.name.lower() != "sandbox":
+            return str(p / "Sandbox")
+    return s
+
+
 def get_default_gdrive_backup_dir() -> str:
-    """Returns G:\\My Drive\\Tabulas Card Hub\\Settings Backups when Drive is mounted and not in temp test isolation."""
+    """Returns G:\\My Drive\\Tabulas Card Hub\\Settings Backups (or ...\\Sandbox in Sandbox mode) when Drive is mounted."""
     try:
         if os.environ.get("TABULAS_TEST_VAULT_DIR") or _cfg._is_temp_override_path(_resolve_data_dir()):
             return ""
         if DEFAULT_GDRIVE_MOUNT.is_dir():
-            return str(DEFAULT_GDRIVE_SETTINGS_BACKUP_DIR)
+            return resolve_effective_gdrive_backup_dir(DEFAULT_GDRIVE_SETTINGS_BACKUP_DIR)
     except Exception:
         pass
     return ""
@@ -401,8 +421,13 @@ def collect_current_settings(*, backup_dir: Optional[Path | str] = None) -> dict
     try:
         import updater as _upd
         uc_raw = _upd.load_updater_config() or {}
+        u_owner = str(uc_raw.get("github_owner") or "").strip()
+        u_repo = str(uc_raw.get("github_repo") or "").strip()
+        u_slug = str(uc_raw.get("repo") or "").strip()
+        if not u_slug:
+            u_slug = f"{u_owner}/{u_repo}" if (u_owner and u_repo) else (u_owner or u_repo)
         sections["updater"] = {
-            "repo": str(uc_raw.get("repo") or ""),
+            "repo": u_slug,
             "channel": str(uc_raw.get("channel") or "beta"),
             "auto_check": bool(uc_raw.get("auto_check", True)),
         }
@@ -446,14 +471,15 @@ def _build_snapshot_envelope(
     *,
     reason: str = "manual",
     snapshot_id: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     clean_sections = sanitize_settings_payload(dict(sections))
-    now = datetime.now()
-    sid = snapshot_id or now.strftime("%Y%m%d_%H%M%S")
+    now_dt = now if isinstance(now, datetime) else datetime.now()
+    sid = snapshot_id or now_dt.strftime("%Y%m%d_%H%M%S")
     return {
         "schema_version": SCHEMA_VERSION,
         "snapshot_id": sid,
-        "created_at": now.isoformat(timespec="seconds"),
+        "created_at": now_dt.isoformat(timespec="seconds"),
         "reason": str(reason or "manual"),
         "app_version": str(getattr(_app_ver, "APP_VERSION", "0.29.0-beta.16")),
         "app_mode": str(_cfg.get_app_mode() if hasattr(_cfg, "get_app_mode") else "prod"),
@@ -493,13 +519,13 @@ def _unique_snapshot_id(folder: Path, base_ts: str) -> str:
 
 def _mirror_to_gdrive(
     envelope: dict[str, Any],
-    filename: str,
+    filename: Optional[str],
     gdrive_dir: Optional[Path | str],
     sync_enabled: bool,
 ) -> tuple[bool, str, str]:
     if not sync_enabled:
         return False, "", "Google Drive mirror disabled"
-    target_str = str(gdrive_dir or "").strip()
+    target_str = resolve_effective_gdrive_backup_dir(gdrive_dir)
     if not target_str:
         return False, "", "Google Drive not mounted or folder not configured"
     if not _is_gdrive_target_writable(target_str):
@@ -508,12 +534,51 @@ def _mirror_to_gdrive(
         gdir = Path(target_str)
         gdir.mkdir(parents=True, exist_ok=True)
         payload_txt = json.dumps(envelope, indent=2, ensure_ascii=False)
-        _cfg.atomic_write_text(gdir / filename, payload_txt, encoding="utf-8")
+        if filename:
+            _cfg.atomic_write_text(gdir / filename, payload_txt, encoding="utf-8")
         _cfg.atomic_write_text(gdir / LATEST_FILENAME, payload_txt, encoding="utf-8")
         _prune_rolling_snapshots(gdir, MAX_ROLLING_SNAPSHOTS)
-        return True, str(gdir / filename), ""
+        return True, str(gdir / (filename or LATEST_FILENAME)), ""
     except Exception as e:
         return False, target_str, str(e)
+
+
+def _latest_timestamped_snapshot_age_seconds(
+    bdir: Path,
+    *,
+    reason: str,
+    now_dt: datetime,
+) -> Optional[float]:
+    if not bdir.is_dir():
+        return None
+    files = sorted(
+        (p for p in bdir.iterdir() if p.is_file() and SNAPSHOT_FILE_RE.match(p.name)),
+        key=lambda x: x.name,
+        reverse=True,
+    )
+    for p in files:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        if str(raw.get("reason") or "") != str(reason):
+            continue
+        snap_dt: Optional[datetime] = None
+        created_str = str(raw.get("created_at") or "").strip()
+        if created_str:
+            try:
+                snap_dt = datetime.fromisoformat(created_str)
+            except Exception:
+                snap_dt = None
+        if snap_dt is None:
+            try:
+                snap_dt = datetime.fromtimestamp(p.stat().st_mtime)
+            except OSError:
+                continue
+        return max(0.0, (now_dt - snap_dt).total_seconds())
+    return None
 
 
 def create_snapshot(
@@ -522,6 +587,7 @@ def create_snapshot(
     backup_dir: Optional[Path | str] = None,
     gdrive_dir: Optional[Path | str] = None,
     sync_to_gdrive: Optional[bool] = None,
+    now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     with _SNAPSHOT_LOCK:
         bdir = _resolve_backup_dir(backup_dir)
@@ -530,11 +596,12 @@ def create_snapshot(
         eff_sync = prefs["sync_to_gdrive"] if sync_to_gdrive is None else bool(sync_to_gdrive)
         eff_gdrive = prefs["gdrive_backup_dir"] if gdrive_dir is None else str(gdrive_dir or "").strip()
 
+        now_dt = now if isinstance(now, datetime) else datetime.now()
         sections = collect_current_settings(backup_dir=backup_dir)
-        base_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_ts = now_dt.strftime("%Y%m%d_%H%M%S")
         sid = _unique_snapshot_id(bdir, base_ts)
         filename = f"settings_backup_{sid}.json"
-        envelope = _build_snapshot_envelope(sections, reason=reason, snapshot_id=sid)
+        envelope = _build_snapshot_envelope(sections, reason=reason, snapshot_id=sid, now=now_dt)
         payload_txt = json.dumps(envelope, indent=2, ensure_ascii=False)
 
         snap_path = bdir / filename
@@ -567,6 +634,8 @@ def create_snapshot_if_changed(
     *,
     reason: str = "startup",
     backup_dir: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+    debounce_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     with _SNAPSHOT_LOCK:
         bdir = _resolve_backup_dir(backup_dir)
@@ -587,7 +656,45 @@ def create_snapshot_if_changed(
                     }
             except Exception:
                 pass
-        return create_snapshot(reason=reason, backup_dir=backup_dir)
+
+        now_dt = now if isinstance(now, datetime) else datetime.now()
+        if str(reason or "") == "ui_prefs_saved":
+            eff_debounce = (
+                float(UI_PREFS_SNAPSHOT_DEBOUNCE_SECONDS)
+                if debounce_seconds is None
+                else max(0.0, float(debounce_seconds))
+            )
+            age_s = _latest_timestamped_snapshot_age_seconds(bdir, reason="ui_prefs_saved", now_dt=now_dt)
+            if age_s is not None and age_s < eff_debounce:
+                bdir.mkdir(parents=True, exist_ok=True)
+                prefs = load_backup_prefs(backup_dir=backup_dir)
+                envelope = _build_snapshot_envelope(sections, reason=reason, now=now_dt)
+                payload_txt = json.dumps(envelope, indent=2, ensure_ascii=False)
+                lock_path = bdir / ".settings_backup.lock"
+                with _cfg.interprocess_file_lock(lock_path):
+                    _cfg.atomic_write_text(latest_path, payload_txt, encoding="utf-8")
+                gd_ok, gd_path, gd_err = _mirror_to_gdrive(
+                    envelope,
+                    None,
+                    prefs["gdrive_backup_dir"],
+                    prefs["sync_to_gdrive"],
+                )
+                return {
+                    "created": False,
+                    "debounced": True,
+                    "latest_updated": True,
+                    "snapshot_id": envelope["snapshot_id"],
+                    "latest_path": str(latest_path),
+                    "created_at": envelope["created_at"],
+                    "reason": envelope["reason"],
+                    "app_version": envelope["app_version"],
+                    "content_hash": cur_hash,
+                    "gdrive_synced": gd_ok,
+                    "gdrive_path": gd_path,
+                    "gdrive_error": gd_err,
+                }
+
+        return create_snapshot(reason=reason, backup_dir=backup_dir, now=now_dt)
 
 
 def trigger_auto_snapshot(reason: str = "settings_saved") -> dict[str, Any]:

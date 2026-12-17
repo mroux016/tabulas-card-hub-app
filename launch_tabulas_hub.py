@@ -2447,7 +2447,9 @@ def _get_cached_directory_records() -> list[dict]:
         def _enrich_dir_rows(raw_rows: list[dict]) -> list[dict]:
             rel_store = load_release_dates_store()
             enriched = []
-            for row in raw_rows:
+            for idx, row in enumerate(raw_rows):
+                if idx and (idx % 2000 == 0):
+                    time.sleep(0)
                 r = dict(row)
                 canon_sid = canonical_tcdb_sid(sid=r.get("SID"), url=r.get("TCDB_URL"))
                 if canon_sid:
@@ -2636,6 +2638,8 @@ def _start_background_cache_prewarm():
         except Exception:
             with _CACHE_PREWARM_LOCK:
                 _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "error", "count": 0}
+        if not os.environ.get("TABULAS_TEST_VAULT_DIR"):
+            time.sleep(1.5)
         try:
             dir_rows = _get_cached_directory_records()
             parts.append(f"Set Directory ({len(dir_rows):,} sets)")
@@ -2697,6 +2701,7 @@ def _start_background_proxy_bootstrap():
             pool = (load_scraper_settings() or {}).get("scraper_proxy_pool") or []
             if not pool:
                 return
+            print(f"  [PROXY] Bootstrapping {len(pool)} configured proxy profile(s)...", flush=True)
             res = initialize_configured_proxy(pool, launch_local=True, reason="hub boot auto-init")
             for item in res.get("results") or []:
                 hp = str(item.get("proxy") or "").replace("http://", "").replace("https://", "")
@@ -2765,6 +2770,26 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
     from Core.checklist_cleaner import build_canonical_set_name_lookup, normalize_set_name_casing
     from Core.config import CHECKLIST_COLUMNS, CHECKLIST_PATH, MASTER_DIRECTORY_CSV_FILE, SET_CHECKLISTS_DIR, sanitize_filename_part
     from Core.database import normalize_set_name
+
+    if not set_name and CHECKLIST_PATH.exists():
+        import Core.config as _cfg_fast
+        ov_p_fast = None
+        ov_mt_fast = 0
+        if getattr(_cfg_fast, "is_dev_sandbox_overlay", lambda: False)():
+            ov_p_fast = _cfg_fast.get_sandbox_checklist_overlay_path()
+            if ov_p_fast.is_file():
+                try:
+                    ov_mt_fast = int(ov_p_fast.stat().st_mtime_ns)
+                except OSError:
+                    ov_mt_fast = 0
+        mt_fast = (int(CHECKLIST_PATH.stat().st_mtime_ns), ov_mt_fast)
+        with _MEM_CACHE_LOCK:
+            if (
+                _CHK_MASTER_CACHE["df"] is not None
+                and _CHK_MASTER_CACHE["mtime"] == mt_fast
+                and _CHK_MASTER_CACHE.get("path") == str(CHECKLIST_PATH)
+            ):
+                return _CHK_MASTER_CACHE["df"], mt_fast
 
     canon_lkp = build_canonical_set_name_lookup(
         set_checklists_dir=SET_CHECKLISTS_DIR,
@@ -2860,6 +2885,7 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
                 )
             if need_master:
                 df_m = _ensure_cols(pd.read_csv(CHECKLIST_PATH, dtype=str, keep_default_na=False))
+                time.sleep(0)
                 if ov_p is not None and ov_p.is_file() and ov_p.stat().st_size > 0:
                     try:
                         ov_df = _ensure_cols(pd.read_csv(ov_p, dtype=str, keep_default_na=False))
@@ -3396,7 +3422,14 @@ def _discover_uncommitted_batches(include_cards_for: str = "") -> list[dict]:
                         if vmk in m_entry and m_entry[vmk] is not None:
                             row_copy[vmk] = m_entry[vmk]
                 tagged_rows.append(row_copy)
-            enrich_batch_cards_for_guided_review(d, d.name, tagged_rows, items_meta, include_subset_options=False)
+            enrich_batch_cards_for_guided_review(
+                d,
+                d.name,
+                tagged_rows,
+                items_meta,
+                include_subset_options=False,
+                allow_master_csv_scan=False,
+            )
         lock_reason = str(lock_map.get(d.name) or "")
         out.append({
             "batchName": d.name,
@@ -5964,8 +5997,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     return
             from Core.app_version import APP_RELEASE_DATE, APP_RELEASE_TITLE, APP_VERSION
             from Core.config import inspect_all_module_versions
-            from Core.scraper_engine import load_resume_state
+            import Core.config as _cfg_st
             import updater
+
+            def _load_resume_state_fast() -> dict:
+                try:
+                    raw_rf = getattr(_cfg_st, "RESUME_FILE", None)
+                    if raw_rf is None:
+                        return {}
+                    res_p = _cfg_st.resolve_sandbox_read_path(raw_rf) if hasattr(_cfg_st, "resolve_sandbox_read_path") else Path(raw_rf)
+                    if not res_p.is_file():
+                        return {}
+                    data_rf = json.loads(res_p.read_text(encoding="utf-8-sig"))
+                    return data_rf if isinstance(data_rf, dict) else {}
+                except Exception:
+                    return {}
+
             upd_check = updater.check_and_apply_pending_updates(auto_apply=False)
             pending_mod_map = updater.get_pending_module_updates(upd_check.get("pending_packages"))
             timeline = updater.build_unified_updater_timeline(
@@ -5982,7 +6029,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "baseDir": str(HUB_DIR),
                 "setLibraryDir": str(SET_LIBRARY_DIR),
                 "modules": inspect_all_module_versions(pending_updates_map=pending_mod_map),
-                "resumeState": load_resume_state(),
+                "resumeState": _load_resume_state_fast(),
                 "app_mode": _current_app_mode_safe(),
                 "data_mode": _current_app_mode_safe(),
                 "code_env": _current_code_env_safe(),
@@ -14104,6 +14151,11 @@ def launch_zero_node_python_react_server(
     _start_background_vendor_js_prewarm()
     _start_background_proxy_bootstrap()
     try:
+        from Core.compute_backend import trigger_background_hardware_probe
+        trigger_background_hardware_probe(force=False)
+    except Exception:
+        pass
+    try:
         from Core.health_checks import start_startup_health_sweep
 
         start_startup_health_sweep()
@@ -14128,6 +14180,11 @@ def launch_zero_node_python_react_server(
         pass
     try:
         def _startup_settings_snapshot_worker():
+            try:
+                from Core.compute_backend import wait_for_hardware_probe
+                wait_for_hardware_probe(timeout=15.0)
+            except Exception:
+                pass
             try:
                 from Core.settings_backup import create_snapshot_if_changed
                 create_snapshot_if_changed(reason="startup")

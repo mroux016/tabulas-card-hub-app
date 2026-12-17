@@ -6948,6 +6948,7 @@ def get_set_checklist_cid_index(
     *,
     checklist_path: Optional[Path | str] = None,
     set_checklists_dir: Optional[Path | str] = None,
+    allow_master_csv_scan: bool = True,
 ) -> dict[str, Any]:
     """
     Fast `<5ms` mtime-cached per-set checklist CID lookup map:
@@ -7074,6 +7075,9 @@ def get_set_checklist_cid_index(
                     while len(_MASTER_CHECKLIST_CID_FILE_CACHE) > 32:
                         _MASTER_CHECKLIST_CID_FILE_CACHE.popitem(last=False)
                 return built_cat
+
+            if not allow_master_csv_scan:
+                return _empty_set_checklist_cid_index(set_clean)
 
             with _SET_CHECKLIST_CID_BUILD_LOCK:
                 with _SET_CHECKLIST_CID_LOCK:
@@ -8540,6 +8544,7 @@ def enrich_batch_cards_for_guided_review(
     set_checklists_dir: Optional[Path | str] = None,
     pack_odds_path: Optional[Path | str] = None,
     include_subset_options: bool = True,
+    allow_master_csv_scan: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Pre-resolves `tcdb_front_url`, `tcdb_back_url`, `scan_front_url`, `scan_back_url`, and
@@ -8662,6 +8667,7 @@ def enrich_batch_cards_for_guided_review(
                     set_clean,
                     checklist_path=checklist_path,
                     set_checklists_dir=set_checklists_dir,
+                    allow_master_csv_scan=allow_master_csv_scan,
                 )
             cid_idx_s = cid_idx_by_set[set_clean]
 
@@ -8681,6 +8687,7 @@ def enrich_batch_cards_for_guided_review(
                             set_clean,
                             checklist_path=checklist_path,
                             set_checklists_dir=set_checklists_dir,
+                            allow_master_csv_scan=allow_master_csv_scan,
                         )
                     cid_idx_s = cid_idx_by_set[set_clean]
                 ref_res = _resolve_card_parallel_strict(

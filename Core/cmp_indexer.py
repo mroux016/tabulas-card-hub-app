@@ -270,7 +270,10 @@ def record_cmp_code_observation(
         return None
 
     prod_path = Path(index_path) if index_path is not None else _get_prod_cmp_index_path()
+    write_target = resolve_sandbox_write_path(prod_path)
     path = prepare_sandbox_cow_write_path(prod_path, copy_if_missing=True)
+    if path != write_target:
+        path = write_target
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_p = path.with_suffix(".json.lock")
     conf_clamped = round(float(np.clip(confidence, 0.05, 1.0)), 4)
@@ -710,7 +713,10 @@ def harvest_cmp_codes_from_library(
                 f"(consensus={is_cons}, conf={ocr_res.get('confidence', 0.0):.2f})"
             )
 
-    out_path = Path(index_path) if index_path is not None else get_cmp_index_path()
+    if not dry_run:
+        out_path = resolve_sandbox_write_path(index_path) if index_path is not None else get_cmp_index_write_path()
+    else:
+        out_path = Path(index_path) if index_path is not None else get_cmp_index_path()
     return {
         "ok": True,
         "success": True,

@@ -37,6 +37,7 @@ SUPPORTED_SECRET_KEYS: tuple[str, ...] = (
 OPTIONAL_SECRET_KEYS: tuple[str, ...] = (
     "EBAY_USER_TOKEN",
     "EBAY_USER_REFRESH_TOKEN",
+    "GITHUB_TOKEN",
 )
 
 SECRET_PROVIDER_LABELS: dict[str, str] = {
@@ -45,6 +46,7 @@ SECRET_PROVIDER_LABELS: dict[str, str] = {
     "EBAY_CLIENT_ID": "eBay Client ID",
     "EBAY_CLIENT_SECRET": "eBay Client Secret",
     "CARDHEDGE_API_KEY": "CardHedge",
+    "GITHUB_TOKEN": "GitHub Updater Token",
 }
 
 _SECRET_KEY_ALIASES: dict[str, str] = {
@@ -73,6 +75,10 @@ _SECRET_KEY_ALIASES: dict[str, str] = {
     "EBAY_USER_OAUTH_TOKEN": "EBAY_USER_TOKEN",
     "EBAY_USER_REFRESH_TOKEN": "EBAY_USER_REFRESH_TOKEN",
     "EBAY_REFRESH_TOKEN": "EBAY_USER_REFRESH_TOKEN",
+    "GITHUB_TOKEN": "GITHUB_TOKEN",
+    "TABULAS_GITHUB_TOKEN": "GITHUB_TOKEN",
+    "GITHUB_UPDATER_TOKEN": "GITHUB_TOKEN",
+    "GH_TOKEN": "GITHUB_TOKEN",
 }
 
 _LEGACY_JSON_KEY_MAP: dict[str, str] = {
@@ -582,6 +588,8 @@ def get_secret(key_name: str) -> Optional[SecretValue]:
         env_val = str(os.environ.get(canon_key) or "").strip()
         if not env_val and canon_key == "CARDHEDGE_API_KEY":
             env_val = str(os.environ.get("CARDHEDGER_API_KEY") or "").strip()
+        if not env_val and canon_key == "GITHUB_TOKEN":
+            env_val = str(os.environ.get("TABULAS_GITHUB_TOKEN") or "").strip()
         if env_val:
             return SecretValue(env_val, key_name=canon_key)
     return None

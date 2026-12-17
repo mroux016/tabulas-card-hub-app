@@ -27257,8 +27257,8 @@ function App() {
   const [showNotifPopup, setShowNotifPopup] = useState(false);
   const [activeToasts, setActiveToasts] = useState([]);
   const notifContainerRef = useRef(null);
-  const [showDisplayPopover, setShowDisplayPopover] = useState(false);
-  const displayPopoverRef = useRef(null);
+  const [showAppearancePopover, setShowAppearancePopover] = useState(false);
+  const appearancePopoverRef = useRef(null);
 
   const pushNotification = useCallback((title, message, category = 'System', severity = 'info', extra = {}) => {
     const nowMs = Date.now();
@@ -34348,6 +34348,173 @@ function App() {
             })}
           </nav>
 
+          {/* Combined Appearance Paint Palette (Theme Skins + WYSIWYG Text Size) */}
+          <div ref={appearancePopoverRef} className={`p-2 border-t ${skin.border} shrink-0 flex justify-center`}>
+            <button
+              type="button"
+              data-testid="nav-appearance-palette-btn"
+              aria-haspopup="dialog"
+              aria-expanded={showAppearancePopover}
+              aria-label="Appearance: Theme Skins & Text Size"
+              title="Appearance: Theme Skins & Text Size"
+              onClick={() => setShowAppearancePopover((prev) => !prev)}
+              className={`w-full flex items-center ${navExpanded ? 'justify-between px-2.5' : 'justify-center px-1'} py-2 rounded-xl border transition cursor-pointer ${
+                showAppearancePopover
+                  ? `${skin.accentActive} shadow-md ring-1 ring-white/20`
+                  : `${skin.iconBg} ${skin.accentText} hover:brightness-110`
+              }`}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                  className="shrink-0"
+                >
+                  <path
+                    d="M12 2.5C6.75 2.5 2.5 6.48 2.5 11.4c0 4.35 3.36 7.82 7.58 7.82 1.12 0 1.98-.88 1.98-1.95 0-.52-.2-.99-.52-1.34-.3-.33-.48-.76-.48-1.23 0-1.02.83-1.85 1.85-1.85h2.17c3.52 0 6.42-2.66 6.42-6.15 0-2.6-4.2-4.2-9.5-4.2Z"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinejoin="round"
+                  />
+                  <circle cx="7.4" cy="10.2" r="1.2" fill="#38bdf8" />
+                  <circle cx="10.4" cy="6.8" r="1.2" fill="#34d399" />
+                  <circle cx="14.7" cy="6.9" r="1.2" fill="#fbbf24" />
+                  <circle cx="17.2" cy="10.4" r="1.2" fill="#f472b6" />
+                </svg>
+                {navExpanded && (
+                  <span className="text-xs font-bold truncate text-slate-100">Appearance</span>
+                )}
+              </span>
+              {navExpanded ? (
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <span
+                    className="w-3 h-3 rounded-full ring-1 ring-white/40 shrink-0"
+                    style={{ background: skin.swatch }}
+                  />
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-950/75 border border-slate-700/70 text-slate-200">
+                    {UI_TEXT_SIZE_OPTIONS.find((o) => o.id === uiTextSize)?.shortLabel || 'Auto'}
+                  </span>
+                </span>
+              ) : (
+                <span
+                  className="w-2 h-2 rounded-full ring-1 ring-white/50 ml-0.5 shrink-0"
+                  style={{ background: skin.swatch }}
+                />
+              )}
+            </button>
+            <FloatingPortalPopover
+              open={showAppearancePopover}
+              onClose={() => setShowAppearancePopover(false)}
+              anchorRef={appearancePopoverRef}
+              align="left"
+              minWidth={336}
+              maxWidth={376}
+              preferredMaxHeight={520}
+              offset={8}
+              closeOnEscape={true}
+              className={`${skin.cardBg} border ${skin.border} rounded-2xl shadow-2xl p-3 backdrop-blur-xl`}
+            >
+              <div data-testid="nav-appearance-popover" className="space-y-3" style={{ fontSize: '12px' }}>
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/90">
+                  <span className="text-xs font-extrabold text-white tracking-wide flex items-center gap-1.5">
+                    <span>🎨</span>
+                    <span>Appearance</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="nav-appearance-reset-btn"
+                    onClick={() => {
+                      changeSkin('screenshot_signature_3d');
+                      changeUiTextSize('auto');
+                    }}
+                    title="Reset Theme Skin & Text Size to defaults"
+                    className="text-[11px] font-semibold text-slate-400 hover:text-white underline-offset-2 hover:underline"
+                  >
+                    Reset
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-slate-300">Theme Skins</span>
+                    <span className="text-[10px] text-slate-400 truncate max-w-[190px]">{skin.name}</span>
+                  </div>
+                  <div
+                    data-testid="nav-appearance-skins-group"
+                    className="grid grid-cols-3 gap-1.5"
+                  >
+                    {Object.entries(CHROME_PULSE_SKINS).map(([k, sObj]) => {
+                      const activeSkin = skinKey === k;
+                      const shortName = String(sObj.name || k).split('(')[0].trim();
+                      return (
+                        <button
+                          key={k}
+                          type="button"
+                          data-appearance-skin-option={k}
+                          aria-pressed={activeSkin}
+                          onClick={() => changeSkin(k)}
+                          title={`${sObj.name}${sObj.tagline ? ` — ${sObj.tagline}` : ''}`}
+                          className={`px-2 py-1.5 rounded-xl border text-left flex items-center gap-1.5 transition min-w-0 ${
+                            activeSkin
+                              ? `${sObj.accentActive} border-2 shadow`
+                              : 'bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-full shrink-0 ring-1 ring-white/35"
+                            style={{ background: sObj.swatch }}
+                          />
+                          <span className="text-[10.5px] font-bold truncate">{shortName}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-slate-300">Text Size</span>
+                    <span className="text-[10px] text-slate-400 font-mono">
+                      {UI_TEXT_SIZE_OPTIONS.find((o) => o.id === uiTextSize)?.shortLabel || 'Auto'}
+                    </span>
+                  </div>
+                  <div
+                    data-testid="nav-appearance-text-size-group"
+                    className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-6 gap-1"
+                  >
+                    {UI_TEXT_SIZE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-density-ignore="1"
+                        data-appearance-text-size-option={opt.id}
+                        aria-pressed={uiTextSize === opt.id}
+                        onClick={() => changeUiTextSize(opt.id)}
+                        title={opt.desc}
+                        style={{
+                          minHeight: '36px',
+                          fontSize: `${opt.previewPx}px`,
+                          lineHeight: 1,
+                          padding: '0 4px',
+                        }}
+                        className={`inline-flex items-center justify-center rounded-lg font-bold transition whitespace-nowrap ${
+                          uiTextSize === opt.id
+                            ? `${skin.accentActive} shadow`
+                            : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                        }`}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </FloatingPortalPopover>
+          </div>
+
           {/* Compact DEV Mode Pill (Click to Open Dedicated Developer Tools Page) */}
           {devMode && (
             <div className={`p-2.5 border-t ${skin.border} shrink-0 flex justify-center`}>
@@ -34834,123 +35001,32 @@ function App() {
                 {showMonitor ? '▶️ Hide Monitor' : `🖥️ Monitor${anyLaneRunning ? ' (Live)' : ''}`}
               </button>
             )}
-            <div ref={displayPopoverRef} className="relative shrink-0">
-              <button
-                type="button"
-                data-testid="header-display-dropdown-btn"
-                aria-haspopup="dialog"
-                aria-expanded={showDisplayPopover}
-                onClick={() => setShowDisplayPopover((prev) => !prev)}
-                title="Display: Spacing & Text Size"
-                style={{ height: '34px', fontSize: '12px', lineHeight: 1 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 rounded-xl border font-bold transition shrink-0 ${
-                  showDisplayPopover
-                    ? `${skin.accentActive} shadow`
-                    : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200'
-                }`}
-              >
-                <span className="font-extrabold tracking-tight">Aa</span>
-                <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" className="opacity-85 shrink-0">
-                  <path d="M1.5 3h9M1.5 6h9M1.5 9h6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                </svg>
-                <span className="text-[10px] opacity-80">▾</span>
-              </button>
-              <FloatingPortalPopover
-                open={showDisplayPopover}
-                onClose={() => setShowDisplayPopover(false)}
-                anchorRef={displayPopoverRef}
-                align="right"
-                minWidth={304}
-                maxWidth={344}
-                preferredMaxHeight={360}
-                className={`${skin.cardBg} border ${skin.border} rounded-2xl shadow-2xl p-3 backdrop-blur-xl`}
-              >
-                <div data-testid="header-display-popover" className="space-y-3" style={{ fontSize: '12px' }}>
-                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/90">
-                    <span className="text-xs font-extrabold text-white tracking-wide">Display</span>
-                    <button
-                      type="button"
-                      data-testid="header-display-reset-btn"
-                      onClick={() => {
-                        changeUiDensity('standard');
-                        changeUiTextSize('auto');
-                      }}
-                      className="text-[11px] font-semibold text-slate-400 hover:text-white underline-offset-2 hover:underline"
-                    >
-                      Reset
-                    </button>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-bold text-slate-300">Spacing</span>
-                      <span className="text-[10px] text-slate-400 font-mono">
-                        {UI_DENSITY_OPTIONS.find((o) => o.id === uiDensity)?.label || 'Standard'}
-                      </span>
-                    </div>
-                    <div
-                      data-testid="header-display-density-group"
-                      className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-3 gap-1"
-                    >
-                      {UI_DENSITY_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          data-header-density-option={opt.id}
-                          aria-pressed={uiDensity === opt.id}
-                          onClick={() => changeUiDensity(opt.id)}
-                          title={`${opt.label} Density — ${opt.desc}`}
-                          style={{ minHeight: '32px', fontSize: '12px', lineHeight: 1 }}
-                          className={`inline-flex items-center justify-center rounded-lg px-2 font-bold transition whitespace-nowrap ${
-                            uiDensity === opt.id
-                              ? `${skin.accentActive} shadow`
-                              : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-bold text-slate-300">Font Size</span>
-                      <span className="text-[10px] text-slate-400 font-mono">
-                        {UI_TEXT_SIZE_OPTIONS.find((o) => o.id === uiTextSize)?.shortLabel || 'Auto'}
-                      </span>
-                    </div>
-                    <div
-                      data-testid="header-display-text-size-group"
-                      className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-6 gap-1"
-                    >
-                      {UI_TEXT_SIZE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          data-header-text-size-option={opt.id}
-                          aria-pressed={uiTextSize === opt.id}
-                          onClick={() => changeUiTextSize(opt.id)}
-                          title={opt.desc}
-                          style={{
-                            minHeight: '36px',
-                            fontSize: `${opt.previewPx}px`,
-                            lineHeight: 1,
-                            padding: '0 4px',
-                          }}
-                          className={`inline-flex items-center justify-center rounded-lg font-bold transition whitespace-nowrap ${
-                            uiTextSize === opt.id
-                              ? `${skin.accentActive} shadow`
-                              : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
-                          }`}
-                        >
-                          {opt.shortLabel}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </FloatingPortalPopover>
+            <div
+              data-testid="header-density-toggle"
+              role="group"
+              aria-label="UI Spacing"
+              style={{ height: '34px' }}
+              className="inline-flex items-center rounded-xl bg-slate-950/90 border border-slate-700/80 p-0.5 gap-0.5 shrink-0"
+            >
+              {UI_DENSITY_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-density-ignore="1"
+                  data-header-density-option={opt.id}
+                  aria-pressed={uiDensity === opt.id}
+                  onClick={() => changeUiDensity(opt.id)}
+                  title={`${opt.label} Spacing — ${opt.desc}`}
+                  style={{ minWidth: '26px', height: '28px', fontSize: '11px', lineHeight: 1 }}
+                  className={`inline-flex items-center justify-center rounded-lg px-1.5 font-extrabold transition whitespace-nowrap ${
+                    uiDensity === opt.id
+                      ? `${skin.accentActive} shadow`
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                  }`}
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
             </div>
             <button
               type="button"

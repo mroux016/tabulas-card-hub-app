@@ -2490,27 +2490,69 @@ def format_proxy_host_port(proxy_url: str) -> str:
 
 
 def load_scraper_settings(settings_file: Optional[Path] = None) -> dict:
-    """Loads persisted scraper settings (`scraper_proxy_pool`) with safe defaults."""
-    target = Path(settings_file) if settings_file is not None else SCRAPER_SETTINGS_FILE
+    """Loads persisted scraper settings (`scraper_proxy_pool`) with safe defaults and Sandbox read-through."""
+    sb_active = is_sandbox_write_redirect_active()
+    if settings_file is not None:
+        explicit_p = Path(settings_file)
+        if sb_active:
+            sb_p = resolve_sandbox_write_path(explicit_p)
+            prod_p = explicit_p if sb_p != explicit_p else get_prod_fallback_path(explicit_p)
+        else:
+            sb_p = explicit_p
+            prod_p = None
+    else:
+        base_p = Path(SCRAPER_SETTINGS_FILE)
+        if sb_active:
+            sb_p = resolve_sandbox_write_path(base_p)
+            prod_p = get_prod_fallback_path(sb_p, const_name="SCRAPER_SETTINGS_FILE")
+        else:
+            sb_p = base_p
+            prod_p = None
+
     out = dict(DEFAULT_SCRAPER_SETTINGS)
     out["scraper_proxy_pool"] = []
-    if target.exists():
+    sb_data: dict = {}
+    if sb_p.is_file():
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
+            raw = json.loads(sb_p.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
+                sb_data = raw
                 out.update(raw)
         except Exception:
             pass
+    sb_pool = normalize_proxy_pool(sb_data.get("scraper_proxy_pool"))
+
+    if sb_active and prod_p is not None and prod_p != sb_p and prod_p.is_file():
+        if (not sb_p.is_file()) or (not sb_pool):
+            try:
+                prod_raw = json.loads(prod_p.read_text(encoding="utf-8-sig"))
+                if isinstance(prod_raw, dict):
+                    if not sb_p.is_file():
+                        out.update(prod_raw)
+                    else:
+                        prod_pool = normalize_proxy_pool(prod_raw.get("scraper_proxy_pool"))
+                        if prod_pool:
+                            out["scraper_proxy_pool"] = prod_pool
+                        if "include_direct_in_rotation" not in sb_data and "include_direct_in_rotation" in prod_raw:
+                            out["include_direct_in_rotation"] = prod_raw["include_direct_in_rotation"]
+            except Exception:
+                pass
+
     out["scraper_proxy_pool"] = normalize_proxy_pool(out.get("scraper_proxy_pool"))
     return out
 
 
 def save_scraper_settings(payload: dict, settings_file: Optional[Path] = None) -> dict:
-    """Normalizes and atomically persists scraper settings to JSON."""
-    target = Path(settings_file) if settings_file is not None else SCRAPER_SETTINGS_FILE
+    """Normalizes and atomically persists scraper settings to JSON (routed to Sandbox_Data in sandbox mode)."""
+    raw_target = Path(settings_file) if settings_file is not None else Path(SCRAPER_SETTINGS_FILE)
+    target = resolve_sandbox_write_path(raw_target)
     current = load_scraper_settings(settings_file=target)
-    if isinstance(payload, dict) and "scraper_proxy_pool" in payload:
-        current["scraper_proxy_pool"] = normalize_proxy_pool(payload.get("scraper_proxy_pool"))
+    if isinstance(payload, dict):
+        if "scraper_proxy_pool" in payload:
+            current["scraper_proxy_pool"] = normalize_proxy_pool(payload.get("scraper_proxy_pool"))
+        if "include_direct_in_rotation" in payload:
+            current["include_direct_in_rotation"] = bool(payload.get("include_direct_in_rotation"))
+    target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(target, json.dumps(current, indent=2))
     return current
 
@@ -2602,6 +2644,11 @@ BRAND_NORMALIZATION_RULES: tuple[tuple[str, str], ...] = (
 )
 
 
+_COMPILED_BRAND_NORMALIZATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), brand_name) for pat, brand_name in BRAND_NORMALIZATION_RULES
+)
+
+
 def normalize_brand_name(set_title: str, url: str = "", existing_mfg: str = "", category: str = "") -> str:
     """
     Resolves brand/manufacturer consistently from set title & URL using config-driven
@@ -2609,8 +2656,8 @@ def normalize_brand_name(set_title: str, url: str = "", existing_mfg: str = "", 
     map to their actual brand line rather than being flattened into parent companies.
     """
     combined = f"{set_title} {url}".replace("_", " ").replace("-", " ")
-    for pat, brand_name in BRAND_NORMALIZATION_RULES:
-        if re.search(pat, combined, re.IGNORECASE):
+    for pat_re, brand_name in _COMPILED_BRAND_NORMALIZATION_RULES:
+        if pat_re.search(combined):
             return brand_name
     ex_clean = str(existing_mfg or "").strip()
     if ex_clean and ex_clean.lower() not in ("topps", "panini", "unknown", "none", "nan"):
@@ -2733,13 +2780,58 @@ def _build_sandbox_root_map(sandbox_root: Optional[Path] = None) -> list[tuple[P
 
 def sandbox_equivalent_path(live_path: Path | str, sandbox_root: Optional[Path] = None) -> Optional[Path]:
     """Maps a live path into its `Sandbox_Data` equivalent, or None when it is shared/unmapped."""
-    p = Path(live_path)
+    raw_p = Path(live_path)
+    try:
+        p = Path(os.path.abspath(str(raw_p))).resolve()
+    except Exception:
+        p = Path(os.path.abspath(str(raw_p)))
     for live_root, sb_root in _build_sandbox_root_map(sandbox_root):
         try:
-            rel = p.relative_to(live_root)
+            lr_norm = Path(os.path.abspath(str(live_root))).resolve()
+        except Exception:
+            lr_norm = Path(os.path.abspath(str(live_root)))
+        try:
+            rel = p.relative_to(lr_norm)
         except ValueError:
             continue
         return sb_root / rel
+    return None
+
+
+def get_prod_fallback_path(target_path: Path | str, *, const_name: str = "") -> Optional[Path]:
+    """
+    When sandbox write redirection is active, returns the read-only Prod equivalent
+    for `target_path` (e.g. `Sandbox_Data/Data/updater_config.json` -> `Data/updater_config.json`),
+    or `None` outside sandbox mode or across temp-test isolation boundaries.
+    """
+    if not is_sandbox_write_redirect_active():
+        return None
+    p = Path(target_path)
+    live_base = get_live_base_dir()
+    if _is_temp_override_path(p) and not _is_temp_override_path(live_base):
+        return None
+    sb_root = _resolve_sandbox_data_dir()
+    try:
+        p_res = Path(os.path.abspath(str(p))).resolve()
+    except Exception:
+        p_res = Path(os.path.abspath(str(p)))
+    try:
+        sb_res = Path(os.path.abspath(str(sb_root))).resolve()
+    except Exception:
+        sb_res = Path(os.path.abspath(str(sb_root)))
+    if _is_subpath(p_res, sb_res):
+        rel = p_res.relative_to(sb_res)
+        return live_base / rel
+    if const_name and const_name in LIVE_PATH_CONSTANTS:
+        try:
+            if live_base.resolve() == Path(_INITIAL_BASE_DIR).resolve():
+                return Path(LIVE_PATH_CONSTANTS[const_name])
+        except Exception:
+            if live_base == _INITIAL_BASE_DIR:
+                return Path(LIVE_PATH_CONSTANTS[const_name])
+    sb_mapped = resolve_sandbox_write_path(p)
+    if sb_mapped != p:
+        return p
     return None
 
 

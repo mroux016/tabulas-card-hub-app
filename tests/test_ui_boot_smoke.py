@@ -672,14 +672,19 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                             )
 
                         def _click_header_density(opt_id: str) -> None:
-                            popover = page.locator("[data-testid='header-display-popover']")
-                            if not (popover.count() > 0 and popover.is_visible()):
-                                page.locator("[data-testid='header-display-dropdown-btn']").click()
-                                page.wait_for_timeout(120)
-                            page.locator(f"[data-header-density-option='{opt_id}']").click()
+                            toggle = page.locator("[data-testid='header-density-toggle']")
+                            assert toggle.is_visible()
+                            toggle.locator(f"[data-header-density-option='{opt_id}']").click()
                             page.wait_for_timeout(180)
-                            page.keyboard.press("Escape")
-                            page.wait_for_timeout(80)
+
+                        # Verify bottom-nav Paint Palette popover opens cleanly
+                        palette_btn = page.locator("[data-testid='nav-appearance-palette-btn']")
+                        assert palette_btn.is_visible()
+                        palette_btn.click()
+                        page.wait_for_timeout(120)
+                        assert page.locator("[data-testid='nav-appearance-popover']").is_visible()
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(80)
 
                         _click_header_density("compact")
                         m_compact = _measure_batch_density_metrics()

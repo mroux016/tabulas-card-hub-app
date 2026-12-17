@@ -1377,11 +1377,53 @@ def is_newer_release_version(candidate_ver: str, current_ver: str) -> bool:
     return _fallback_parse_semver(candidate_ver) > _fallback_parse_semver(current_ver)
 
 
+def _get_vault_github_token() -> str:
+    """Reads optional `GITHUB_TOKEN` from the shared DPAPI/CredMan vault (read-only) without logging it."""
+    try:
+        from Core.secret_vault import get_secret
+
+        sv = get_secret("GITHUB_TOKEN")
+        return sv.reveal().strip() if sv else ""
+    except Exception:
+        return ""
+
+
+def _resolve_updater_config_paths(config_path: Optional[Path] = None) -> tuple[Path, Optional[Path]]:
+    """
+    Returns `(write_or_primary_path, prod_fallback_path)` for `updater_config.json`.
+    In Sandbox mode, writes always target `Sandbox_Data/Data/updater_config.json` while
+    allowing read-only fallback to Prod's `Data/updater_config.json`.
+    """
+    sb_active = _cfg_u.is_sandbox_write_redirect_active()
+    if config_path is not None:
+        explicit_p = Path(config_path)
+        if sb_active:
+            sb_p = _cfg_u.resolve_sandbox_write_path(explicit_p)
+            prod_p = explicit_p if sb_p != explicit_p else _cfg_u.get_prod_fallback_path(sb_p)
+            return sb_p, prod_p
+        return explicit_p, None
+    base_p = Path(UPDATER_CONFIG_FILE)
+    if sb_active:
+        sb_p = _cfg_u.resolve_sandbox_write_path(base_p)
+        prod_p = _cfg_u.get_prod_fallback_path(sb_p, const_name="UPDATER_CONFIG_FILE")
+        return sb_p, prod_p
+    return base_p, None
+
+
 def _resolve_github_token(config: Optional[dict] = None) -> tuple[str, str]:
     cfg = config or {}
     saved_tok = str(cfg.get("github_token") or "").strip()
     if saved_tok:
-        return saved_tok, "config"
+        try:
+            from Core.secret_vault import register_secret_for_redaction
+
+            register_secret_for_redaction(saved_tok)
+        except Exception:
+            pass
+        return saved_tok, str(cfg.get("token_source") or "config")
+    vault_tok = _get_vault_github_token()
+    if vault_tok:
+        return vault_tok, "vault"
     env_tok = str(os.environ.get("TABULAS_GITHUB_TOKEN") or "").strip()
     if env_tok:
         return env_tok, "env"
@@ -1389,41 +1431,102 @@ def _resolve_github_token(config: Optional[dict] = None) -> tuple[str, str]:
 
 
 def load_updater_config(config_path: Optional[Path] = None) -> dict:
-    """Loads `Data/updater_config.json` with `TABULAS_GITHUB_TOKEN` env fallback."""
-    cfg_p = Path(config_path) if config_path else UPDATER_CONFIG_FILE
+    """
+    Loads `Data/updater_config.json` with Sandbox read-through to Prod config,
+    shared DPAPI vault `GITHUB_TOKEN`, and `TABULAS_GITHUB_TOKEN` env fallback.
+    """
+    sb_p, prod_p = _resolve_updater_config_paths(config_path)
     data: dict[str, Any] = {}
-    if cfg_p.exists():
+    if sb_p.is_file():
         try:
-            raw = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+            raw = json.loads(sb_p.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 data = raw
         except Exception:
             data = {}
 
-    owner = str(data.get("github_owner") or "").strip()
-    repo = str(data.get("github_repo") or "").strip()
+    def _extract_owner_repo(d: dict[str, Any]) -> tuple[str, str]:
+        ow = str(d.get("github_owner") or "").strip()
+        rp = str(d.get("github_repo") or "").strip()
+        slug = str(d.get("repo") or "").strip()
+        if (not ow or not rp) and "/" in slug:
+            p0, p1 = [x.strip() for x in slug.split("/", 1)]
+            if p0 and p1:
+                ow = ow or p0
+                rp = rp or p1
+        return ow, rp
+
+    owner, repo = _extract_owner_repo(data)
+    saved_token = str(data.get("github_token") or "").strip()
+    prod_data: dict[str, Any] = {}
+
+    if (
+        _cfg_u.is_sandbox_write_redirect_active()
+        and prod_p is not None
+        and prod_p != sb_p
+        and prod_p.is_file()
+        and ((not sb_p.is_file()) or (not owner and not repo))
+    ):
+        try:
+            raw_prod = json.loads(prod_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_prod, dict):
+                prod_data = raw_prod
+        except Exception:
+            prod_data = {}
+        if prod_data:
+            p_owner, p_repo = _extract_owner_repo(prod_data)
+            if not owner and p_owner:
+                owner = p_owner
+            if not repo and p_repo:
+                repo = p_repo
+            if "channel" not in data and prod_data.get("channel"):
+                data["channel"] = prod_data["channel"]
+            if "auto_check" not in data and "auto_check" in prod_data:
+                data["auto_check"] = prod_data["auto_check"]
+            if not saved_token and str(prod_data.get("github_token") or "").strip():
+                saved_token = str(prod_data.get("github_token") or "").strip()
+
     channel = str(data.get("channel") or "beta").strip().lower()
     if channel not in ("stable", "beta"):
         channel = "beta"
+    auto_check = bool(data.get("auto_check", True))
 
-    saved_token = str(data.get("github_token") or "").strip()
+    vault_token = _get_vault_github_token()
     env_token = str(os.environ.get("TABULAS_GITHUB_TOKEN") or "").strip()
-    effective_token = saved_token or env_token
-    token_source = "config" if saved_token else ("env" if env_token else "")
+    if saved_token:
+        effective_token = saved_token
+        token_source = "config"
+        try:
+            from Core.secret_vault import register_secret_for_redaction
+
+            register_secret_for_redaction(saved_token)
+        except Exception:
+            pass
+    elif vault_token:
+        effective_token = vault_token
+        token_source = "vault"
+    elif env_token:
+        effective_token = env_token
+        token_source = "env"
+    else:
+        effective_token = ""
+        token_source = ""
 
     return {
         "github_owner": owner,
         "github_repo": repo,
+        "repo": f"{owner}/{repo}" if (owner and repo) else (owner or repo),
         "channel": channel,
+        "auto_check": auto_check,
         "github_token": effective_token,
-        "has_saved_token": bool(saved_token),
+        "has_saved_token": bool(saved_token or vault_token),
         "token_source": token_source,
     }
 
 
 def save_updater_config(cfg: dict, config_path: Optional[Path] = None) -> dict:
-    """Atomically saves GitHub updater config to `Data/updater_config.json`."""
-    cfg_p = Path(config_path) if config_path else UPDATER_CONFIG_FILE
+    """Atomically saves GitHub updater config to `Data/updater_config.json` (or `Sandbox_Data` in sandbox mode)."""
+    cfg_p, _ = _resolve_updater_config_paths(config_path)
     cfg_p.parent.mkdir(parents=True, exist_ok=True)
     lock_p = cfg_p.with_suffix(".lock")
 
@@ -1448,6 +1551,7 @@ def save_updater_config(cfg: dict, config_path: Optional[Path] = None) -> dict:
         channel = str(cfg.get("channel") or existing.get("channel") or "beta").strip().lower()
         if channel not in ("stable", "beta"):
             channel = "beta"
+        auto_check = bool(cfg.get("auto_check") if cfg.get("auto_check") is not None else existing.get("auto_check", True))
 
         clear_tok = bool(cfg.get("clear_token"))
         incoming_tok = cfg.get("github_token")
@@ -1468,6 +1572,7 @@ def save_updater_config(cfg: dict, config_path: Optional[Path] = None) -> dict:
             "github_owner": owner,
             "github_repo": repo,
             "channel": channel,
+            "auto_check": auto_check,
             "github_token": saved_tok,
         }
         atomic_write_text(cfg_p, json.dumps(to_write, indent=2), encoding="utf-8")

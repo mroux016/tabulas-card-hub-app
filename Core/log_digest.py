@@ -87,7 +87,7 @@ _SANITIZE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r'"\1": "[REDACTED]"',
     ),
     (re.compile(r"(?i)\b((?:https?|socks5h?)://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]:[REDACTED]@"),
-    (re.compile(r"(?i)\b(cf_clearance|__cf_bm|cf_bm|sessionid|PHPSESSID)\s*=\s*[^;\s,\"']+"), r"\1=[REDACTED]"),
+    (re.compile(r"(?i)\b(cf_clearance|__cf_bm|cf_bm|sessionid|PHPSESSID)\s*=\s*(?!(?:true|false)(?:[\s,;)\"']|$))[^;\s,\"')]+"), r"\1=[REDACTED]"),
     (re.compile(r"(?i)((?:Set-)?Cookie\s*[:=]\s*)[^\r\n]+"), r"\1[REDACTED]"),
 )
 
@@ -104,11 +104,75 @@ _SET_CONTEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_MOJIBAKE_HINT_RE = re.compile(r"(?:ðŸ|âœ|âš|â„|â€|ï¸)")
+
+
+def _repair_utf8_mojibake(text: str) -> str:
+    """Repairs cp1252/latin1-garbled UTF-8 emoji/symbols (e.g. `ðŸ› ️` -> `🛠️`) without altering valid UTF-8."""
+    s = str(text or "")
+    if not s or not _MOJIBAKE_HINT_RE.search(s):
+        return s
+    for enc in ("cp1252", "latin-1"):
+        try:
+            return s.encode(enc).decode("utf-8")
+        except Exception:
+            pass
+    s = s.replace("ï¸\ufffd", "\ufe0f")
+    out_chars: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ord(ch) < 128:
+            out_chars.append(ch)
+            i += 1
+            continue
+        matched = False
+        for span in range(min(6, n - i), 1, -1):
+            chunk = s[i : i + span]
+            for enc in ("cp1252", "latin-1"):
+                try:
+                    dec = chunk.encode(enc).decode("utf-8")
+                    out_chars.append(dec)
+                    i += span
+                    matched = True
+                    break
+                except Exception:
+                    continue
+            if matched:
+                break
+        if not matched:
+            out_chars.append(ch)
+            i += 1
+    return "".join(out_chars)
+
+
+def _is_sandbox_mode_active() -> bool:
+    try:
+        import Core.config as _cfg
+
+        return bool(_cfg.is_sandbox_write_redirect_active() or _cfg.get_app_mode() == "sandbox")
+    except Exception:
+        return str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox"
+
+
+def resolve_effective_gdrive_sync_dir(gdrive_sync_dir: Optional[str | Path]) -> str:
+    """Routes Google Drive digest sync into `...\\Sandbox` when Sandbox mode is active."""
+    s = str(gdrive_sync_dir or "").strip()
+    if not s:
+        return ""
+    if _is_sandbox_mode_active():
+        p = Path(s)
+        if p.name.lower() != "sandbox":
+            return str(p / "Sandbox")
+    return s
+
+
 def get_default_gdrive_sync_dir() -> str:
-    """Returns `G:\\My Drive\\Tabulas Card Hub\\Log Digests` when `G:\\My Drive` is mounted."""
+    """Returns `G:\\My Drive\\Tabulas Card Hub\\Log Digests` (or `...\\Sandbox` in Sandbox mode) when mounted."""
     try:
         if DEFAULT_GDRIVE_MOUNT.is_dir():
-            return str(DEFAULT_GDRIVE_SYNC_DIR)
+            return resolve_effective_gdrive_sync_dir(DEFAULT_GDRIVE_SYNC_DIR)
     except Exception:
         pass
     return ""
@@ -305,7 +369,7 @@ def distill_log_file(
     with input_path.open("r", encoding="utf-8", errors="replace") as f:
         for raw in f:
             total_lines += 1
-            line = raw.rstrip("\r\n")
+            line = _repair_utf8_mojibake(raw.rstrip("\r\n"))
             if not line.strip():
                 continue
 
@@ -515,7 +579,7 @@ def _save_digest_state(digests_dir: Path, state: dict[str, Any]) -> None:
     state_p = digests_dir / DIGEST_STATE_FILENAME
     digests_dir.mkdir(parents=True, exist_ok=True)
     with interprocess_file_lock(state_p.with_suffix(".json.lock")):
-        atomic_write_text(state_p, json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+        atomic_write_text(state_p, json.dumps(state, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8")
 
 
 def _is_gdrive_sync_dir_accessible(sync_dir: Path) -> tuple[bool, str]:
@@ -552,7 +616,7 @@ def sync_digests_to_gdrive(
             except Exception:
                 pass
 
-    sync_str = str(gdrive_sync_dir or "").strip()
+    sync_str = resolve_effective_gdrive_sync_dir(gdrive_sync_dir)
     if not sync_str:
         return {"synced": False, "offline": False, "copied_files": [], "message": "Google Drive sync disabled/unconfigured"}
 

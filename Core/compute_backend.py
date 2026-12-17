@@ -1018,6 +1018,25 @@ def trigger_background_hardware_probe(force: bool = False) -> bool:
     return True
 
 
+def wait_for_hardware_probe(timeout: float = 15.0) -> bool:
+    """
+    Waits up to `timeout` seconds for the initial background hardware probe to
+    populate `_CACHED_HW_PROBE` / `_CACHED_PRIMARY_VRAM_GB`. Triggers one if needed.
+    """
+    with _HW_PROBE_LOCK:
+        if _CACHED_HW_PROBE is not None:
+            return True
+    trigger_background_hardware_probe(force=False)
+    with _HW_PROBE_LOCK:
+        if _CACHED_HW_PROBE is not None:
+            return True
+        ev = _HW_PROBE_DONE_EVENT
+    if ev is not None:
+        ev.wait(timeout=max(0.1, float(timeout)))
+    with _HW_PROBE_LOCK:
+        return _CACHED_HW_PROBE is not None
+
+
 def probe_system_hardware(
     force_refresh: bool = False,
     *,

@@ -71,8 +71,9 @@ def load_proxy_rotation_settings(settings_file: Optional[Path] = None) -> dict[s
 
 
 def save_proxy_rotation_settings(payload: dict, settings_file: Optional[Path] = None) -> dict[str, Any]:
-    """Atomically persists `scraper_proxy_pool` and `include_direct_in_rotation`."""
-    target = Path(settings_file) if settings_file is not None else cfg.SCRAPER_SETTINGS_FILE
+    """Atomically persists `scraper_proxy_pool` and `include_direct_in_rotation` (routed to Sandbox_Data in sandbox mode)."""
+    raw_target = Path(settings_file) if settings_file is not None else Path(cfg.SCRAPER_SETTINGS_FILE)
+    target = cfg.resolve_sandbox_write_path(raw_target)
     current = load_proxy_rotation_settings(settings_file=target)
     if isinstance(payload, dict):
         if "scraper_proxy_pool" in payload:

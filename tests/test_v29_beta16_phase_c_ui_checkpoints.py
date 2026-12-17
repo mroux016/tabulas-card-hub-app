@@ -307,29 +307,42 @@ def test_phase_c_ui_dev_visibility_display_dropdown_and_phase_b_controls(
             # Dev button is visible in dev/sandbox mode
             assert page.locator("[data-testid='header-dev-btn']").is_visible()
 
-            # Unified Display dropdown
-            disp_btn = page.locator("[data-testid='header-display-dropdown-btn']")
-            assert disp_btn.is_visible()
-            btn_box_before = disp_btn.bounding_box()
-            assert btn_box_before is not None
+            # Restored standalone top-bar C | S | L Spacing pill (Display dropdown removed)
+            assert page.locator("[data-testid='header-display-dropdown-btn']").count() == 0
+            density_toggle = page.locator("[data-testid='header-density-toggle']")
+            assert density_toggle.is_visible()
+            toggle_box_before = density_toggle.bounding_box()
+            assert toggle_box_before is not None
+            for d_id, d_lbl in (("compact", "C"), ("standard", "S"), ("comfortable", "L")):
+                btn_d = density_toggle.locator(f"[data-header-density-option='{d_id}']")
+                assert btn_d.is_visible()
+                assert btn_d.inner_text().strip() == d_lbl
 
-            disp_btn.click()
+            density_toggle.locator("[data-header-density-option='comfortable']").click()
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "comfortable"
+            toggle_box_after = density_toggle.bounding_box()
+            assert toggle_box_after is not None and abs(toggle_box_after["height"] - toggle_box_before["height"]) <= 1.0
+
+            # Bottom-left Nav-Rail Paint Palette popover (Theme Skins + WYSIWYG Auto|XS|S|M|L|XL)
+            palette_btn = page.locator("[data-testid='nav-appearance-palette-btn']")
+            assert palette_btn.is_visible()
+            palette_btn.click()
             page.wait_for_timeout(150)
-            pop = page.locator("[data-testid='header-display-popover']")
+            pop = page.locator("[data-testid='nav-appearance-popover']")
             assert pop.is_visible()
             pop_box = pop.bounding_box()
             assert pop_box is not None
             assert pop_box["x"] >= 0 and pop_box["x"] + pop_box["width"] <= 1440
             assert pop_box["y"] >= 0 and pop_box["y"] + pop_box["height"] <= 900
 
-            # Verify Spacing labels and WYSIWYG Font Size stepped sizes
-            for d_id in ("compact", "standard", "comfortable"):
-                assert page.locator(f"[data-header-density-option='{d_id}']").is_visible()
+            assert page.locator("[data-testid='nav-appearance-skins-group'] [data-appearance-skin-option]").count() >= 9
 
             fs_values = []
             heights = []
             for f_id in ("xs", "s", "m", "l", "xl"):
-                loc = page.locator(f"[data-header-text-size-option='{f_id}']")
+                loc = page.locator(f"[data-appearance-text-size-option='{f_id}']")
                 assert loc.is_visible()
                 metrics = loc.evaluate(
                     """(el) => ({
@@ -344,21 +357,24 @@ def test_phase_c_ui_dev_visibility_display_dropdown_and_phase_b_controls(
             assert fs_values == [12.0, 13.5, 15.0, 16.5, 18.0], f"Unexpected WYSIWYG sizes: {fs_values}"
             assert max(heights) - min(heights) <= 2.0, f"Inconsistent button heights: {heights}"
 
-            # Select XL + Comfortable, verify trigger height stays fixed & synced with localStorage
-            page.locator("[data-header-text-size-option='xl']").click()
-            page.locator("[data-header-density-option='comfortable']").click()
+            # Select Sapphire skin + XL text size, verify DOM & localStorage sync
+            page.locator("[data-appearance-skin-option='sapphire_edition']").click()
+            page.locator("[data-appearance-text-size-option='xl']").click()
             page.wait_for_timeout(150)
-            btn_box_after = disp_btn.bounding_box()
-            assert btn_box_after is not None and abs(btn_box_after["height"] - btn_box_before["height"]) <= 1.0
             assert page.evaluate("() => document.documentElement.dataset.textSize") == "xl"
-            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
             assert page.evaluate("() => window.localStorage.getItem('tabulas_text_size_v1')") == "xl"
-            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "comfortable"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_skin')") == "sapphire_edition"
 
-            # Close with Escape
+            # Close with Escape, re-open, and verify outside click closes cleanly
             page.keyboard.press("Escape")
             page.wait_for_timeout(120)
-            assert page.locator("[data-testid='header-display-popover']").count() == 0
+            assert page.locator("[data-testid='nav-appearance-popover']").count() == 0
+            palette_btn.click()
+            page.wait_for_timeout(120)
+            assert page.locator("[data-testid='nav-appearance-popover']").is_visible()
+            page.locator("header").click(position={"x": 400, "y": 15})
+            page.wait_for_timeout(120)
+            assert page.locator("[data-testid='nav-appearance-popover']").count() == 0
 
             # Reload and verify persistence + Settings -> Appearance 1:1 sync
             page.reload(wait_until="domcontentloaded", timeout=30000)
@@ -369,20 +385,23 @@ def test_phase_c_ui_dev_visibility_display_dropdown_and_phase_b_controls(
             page.wait_for_timeout(300)
             assert page.evaluate("() => document.documentElement.dataset.textSize") == "xl"
             assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_skin')") == "sapphire_edition"
 
             page.locator("[data-testid='top-right-settings-gear']").click()
             page.wait_for_timeout(200)
             assert page.locator("[data-testid='ui-text-size-selector'] [data-text-size-option='xl']").get_attribute("aria-pressed") == "true"
             assert page.locator("[data-testid='ui-density-selector'] [data-density-option='comfortable']").get_attribute("aria-pressed") == "true"
 
-            # Reset via Display popover
-            disp_btn.click()
+            # Reset via Paint Palette popover + restore standard spacing
+            palette_btn.click()
             page.wait_for_timeout(120)
-            page.locator("[data-testid='header-display-reset-btn']").click()
+            page.locator("[data-testid='nav-appearance-reset-btn']").click()
             page.wait_for_timeout(120)
             assert page.evaluate("() => document.documentElement.dataset.textSize") == "auto"
-            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "standard"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_skin')") == "screenshot_signature_3d"
             page.keyboard.press("Escape")
+            density_toggle.locator("[data-header-density-option='standard']").click()
+            page.wait_for_timeout(100)
 
             # Phase B controls in Settings -> Integrations
             page.locator("[data-settings-category='integrations']").click()
