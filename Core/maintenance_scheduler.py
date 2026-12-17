@@ -89,6 +89,14 @@ TASK_DEFINITIONS: dict[str, dict[str, Any]] = {
         "default_cron_or_interval": "daily",
         "default_time_of_day": "00:15",
     },
+    "comc_rss_sync": {
+        "task_id": "comc_rss_sync",
+        "label": "COMC RSS Level-1 Floor Sync",
+        "description": "Politely syncs enabled COMC SearchFeed.rss feeds (>= 60 min TTL, >= 2.5s delay) into SQLite Level-1 checklist floors.",
+        "default_enabled": False,
+        "default_cron_or_interval": "daily",
+        "default_time_of_day": "05:00",
+    },
 }
 
 _VALID_INTERVALS = {"daily", "weekly", "hourly", "every_6h", "every_12h"}
@@ -103,6 +111,7 @@ _TASK_ICONS: dict[str, str] = {
     "housekeeping_hygiene": "🧹",
     "refresh_pack_odds": "🎲",
     "daily_log_digest": "📜",
+    "comc_rss_sync": "🏷️",
 }
 
 # ==============================================================================
@@ -859,6 +868,23 @@ def _default_task_runner(
             log_cb=_emit,
         )
         return bool(res.get("ok", True)), str(res.get("message") or "Daily log digest complete.")
+
+    if task_id == "comc_rss_sync":
+        from Core.comc_rss_engine import list_comc_rss_feeds, sync_all_comc_rss_feeds
+
+        feeds = [f for f in list_comc_rss_feeds() if f.get("enabled", True)]
+        if not feeds:
+            msg = "Skipped COMC RSS sync: no enabled feeds registered."
+            _emit(msg)
+            return True, msg
+        _emit(f"Syncing {len(feeds)} enabled COMC RSS feed(s)...")
+        res = sync_all_comc_rss_feeds(force=bool(manual))
+        msg = (
+            f"COMC RSS sync complete: synced {res.get('feeds_synced', 0)}/{res.get('feeds_total', 0)} feed(s), "
+            f"upserted {res.get('total_upserted', 0)} floor(s)."
+        )
+        _emit(msg)
+        return True, msg
 
     raise ValueError(f"Unknown maintenance task_id: {task_id}")
 

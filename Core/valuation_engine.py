@@ -32,6 +32,7 @@ from Core.pricing_policy import (
     calculate_shipping_tier,
     classify_card_intrinsic_floor,
     compute_active_vs_sold_blend,
+    compute_calibrated_ival,
     compute_dual_pricing,
     compute_valuation_math,
     extract_print_run_int,
@@ -2311,6 +2312,9 @@ def _adapt_cached_payload_for_card(
         extra["v2_valuation"] = dict(cached_payload["v2_valuation"])
     if isinstance(cached_payload.get("active_listings"), list):
         extra["active_listings"] = list(cached_payload["active_listings"])
+    for c_key in ("comc_floor", "comc_calibration", "audit_flags", "audit_notes", "comc_fast_path_used"):
+        if c_key in cached_payload and cached_payload.get(c_key) is not None:
+            extra[c_key] = cached_payload[c_key]
     out = build_full_valuation_payload(
         norm_card,
         accepted_comps=cached_payload.get("accepted_comps") or [],
@@ -2420,6 +2424,7 @@ def price_single_card(
     ai_model_id: str = "gemini-4-hydrogen",
     checklist_subsets: Optional[Sequence[str]] = None,
     overrides_path: Optional[Path | str] = None,
+    comc_fast_path: bool = False,
 ) -> dict[str, Any]:
     """
     Unified v2 Valuation Pass:
@@ -2464,7 +2469,81 @@ def price_single_card(
     source_label = "≈ Est. (Model)"
     confidence = "model_estimate"
 
-    if not offline_only:
+    # Level-1 COMC RSS Instant Lookup & Empirical Set Calibration (<1ms SQLite, 0 API quota)
+    comc_cfg = pol.get("comc_rss") if isinstance(pol.get("comc_rss"), Mapping) else {}
+    comc_enabled = bool(comc_cfg.get("enabled", True))
+    comc_floor: Optional[dict[str, Any]] = None
+    comc_cal: dict[str, Any] = {"active": False, "sample_count": 0}
+    comc_base_tier_usd: Optional[float] = None
+    player_index_val = 1.0
+    comc_calibrated_flag = False
+    comc_fast_path_used = False
+    audit_flags: list[str] = []
+    audit_notes: list[str] = []
+
+    if comc_enabled:
+        try:
+            from Core.comc_rss_engine import (
+                _norm_card_num,
+                _norm_player,
+                compute_comc_set_calibration,
+                lookup_comc_card_floor,
+            )
+
+            comc_floor = lookup_comc_card_floor(
+                norm_card,
+                db_path=db_path,
+                policy=pol,
+                now=reference_now,
+            )
+            if norm_card["Set"]:
+                comc_cal = compute_comc_set_calibration(
+                    norm_card["Set"],
+                    subset="Base",
+                    db_path=db_path,
+                    max_age_days=int(_to_float(comc_cfg.get("max_cache_age_days"), 30) or 30),
+                    now=reference_now,
+                )
+                if comc_cal.get("active") and _to_float(comc_cal.get("set_median_net_usd"), 0.0) > 0:
+                    comc_base_tier_usd = float(comc_cal["set_median_net_usd"])
+                    cn_key = _norm_card_num(norm_card.get("Card_Number", ""))
+                    pn_key = _norm_player(norm_card.get("Player", ""))
+                    by_num = comc_cal.get("player_index_by_card_num") or {}
+                    by_pl = comc_cal.get("player_index_by_player_norm") or {}
+                    if cn_key and cn_key in by_num:
+                        player_index_val = float(by_num[cn_key])
+                        comc_calibrated_flag = True
+                    elif pn_key and pn_key in by_pl:
+                        player_index_val = float(by_pl[pn_key])
+                        comc_calibrated_flag = True
+        except Exception:
+            comc_floor = None
+
+    pre_ival_info = compute_calibrated_ival(
+        norm_card,
+        pack_odds_info=pack_odds_info,
+        player_index=player_index_val,
+        base_tier_override_usd=comc_base_tier_usd,
+        comc_calibrated=comc_calibrated_flag,
+        policy=pol,
+    )
+    pre_ival_usd = float(pre_ival_info.get("ival_usd") or 0.0)
+
+    if comc_floor is not None and comc_fast_path and not offline_only:
+        verify_ebay_min = _to_float(comc_cfg.get("verify_ebay_min_usd"), 4.00)
+        thin_qty_max = int(_to_float(comc_cfg.get("verify_ebay_thin_qty_max"), 2))
+        thin_min_usd = _to_float(comc_cfg.get("verify_ebay_thin_min_usd"), 3.00)
+        c_net = float(comc_floor.get("net_floor_usd") or 0.0)
+        c_qty = int(comc_floor.get("qty") or 1)
+        needs_l2_verify = (
+            c_net >= verify_ebay_min
+            or (c_qty <= thin_qty_max and c_net >= thin_min_usd)
+            or pre_ival_usd >= 5.00
+        )
+        if not needs_l2_verify and c_qty >= 3:
+            comc_fast_path_used = True
+
+    if not offline_only and not comc_fast_path_used:
         # Tier 1: 130point / eBay Sold (+ optional Auction Houses) + Strict Bidirectional Comp Gate
         raw_candidates = fetch_tier1_sold_listings(norm_card, transport=transport)
         if enable_auction_houses:
@@ -2593,6 +2672,29 @@ def price_single_card(
                     source_label = "CardSightAI Verified"
                     confidence = "catalog_index"
 
+    # Inject COMC Level-1 Active Floor into Range 2 alongside (or in place of empty) eBay Browse listings
+    if comc_floor is not None:
+        comc_active_entry = {
+            "title": f"{comc_floor.get('set_name', '')} {comc_floor.get('subset_name', '')} #{comc_floor.get('card_number', '')} {comc_floor.get('player', '')} (COMC Floor Qty {comc_floor.get('qty', 1)})".strip(),
+            "item_price": float(comc_floor["net_floor_usd"]),
+            "shipping_price": 0.0,
+            "total_price": float(comc_floor["net_floor_usd"]),
+            "rss_price_usd": float(comc_floor["rss_price_usd"]),
+            "shipping_deduction_usd": float(comc_floor["shipping_deduction_usd"]),
+            "qty": int(comc_floor.get("qty") or 1),
+            "url": str(comc_floor.get("comc_url") or ""),
+            "source": "comc_rss",
+        }
+        active_listings.append(comc_active_entry)
+        all_act_totals = [
+            _to_float(it.get("total_price"), 0.0)
+            for it in active_listings
+            if _to_float(it.get("total_price"), 0.0) > 0.0
+        ]
+        if all_act_totals:
+            active_bin_floor = round(min(all_act_totals), 2)
+            active_bin_count = len(all_act_totals)
+
     # Tier 3c: Position-Locked 3-Tier Player Thesaurus fallback when exact sold comps == 0
     if not accepted_comps and fallback_val is None and enable_thesaurus:
         try:
@@ -2614,7 +2716,14 @@ def price_single_card(
         except Exception:
             pass
 
-    # Tier 4: Calibrated 5-factor IVal v2 when exact comps == 0 and no CardSightAI/Thesaurus anchor
+    # Level-1 COMC Floor fallback when sold comps, CardSightAI & Thesaurus have no anchor
+    if not accepted_comps and fallback_val is None and comc_floor is not None:
+        fallback_val = float(comc_floor["net_floor_usd"])
+        fallback_anchor_info = {"anchor_usd": fallback_val, "fallback_tier": "COMC_RSS_Floor"}
+        source_label = f"🏷️ COMC Floor (Qty {int(comc_floor.get('qty') or 1)})"
+        confidence = "comc_level1_floor"
+
+    # Tier 4: Calibrated 5-factor IVal v2 when exact comps == 0 and no CardSightAI/Thesaurus/COMC anchor
     # (Do NOT overwrite calibrated IVal with legacy static intrinsic floor $0.75)
     if not accepted_comps and fallback_val is None:
         source_label = "≈ Est. (IVal v2)"
@@ -2629,13 +2738,44 @@ def price_single_card(
         pop_stats={"psa10_pop": psa10_pop, "total_pop": total_pop, "gem_rate": gem_rate},
         psa9_comps=psa9_comps,
         psa10_comps=psa10_comps,
+        player_index=player_index_val,
+        base_tier_override_usd=comc_base_tier_usd,
+        comc_calibrated=comc_calibrated_flag,
         policy=pol,
         reference_now=reference_now,
     )
 
+    # Flag COMC Ask Premium when COMC net floor exceeds realized sold median by >50%
+    sold_med_val = _to_float((v2_math.get("completed_sales_range") or {}).get("median_usd"), 0.0)
+    comc_floor_out = dict(comc_floor) if isinstance(comc_floor, Mapping) else None
+    if comc_floor_out is not None and sold_med_val > 0.0:
+        ratio_thresh = max(1.0, _to_float(comc_cfg.get("comc_ask_premium_flag_ratio"), 1.50))
+        net_f = float(comc_floor_out.get("net_floor_usd") or 0.0)
+        if net_f > sold_med_val * ratio_thresh:
+            ratio_actual = round(net_f / sold_med_val, 2)
+            comc_floor_out["ask_premium_flagged"] = True
+            comc_floor_out["ask_premium_ratio"] = ratio_actual
+            audit_flags.append("comc_ask_premium")
+            audit_notes.append(
+                f"COMC Ask Premium: COMC net floor ${net_f:.2f} exceeds eBay Sold median ${sold_med_val:.2f} by {ratio_actual:.2f}x; sold comps govern FMV."
+            )
+        else:
+            comc_floor_out["ask_premium_flagged"] = False
+
     extra_v2: dict[str, Any] = {
         "v2_valuation": v2_math,
         "active_listings": active_listings,
+        "comc_floor": comc_floor_out,
+        "comc_calibration": {
+            "active": bool(comc_cal.get("active")),
+            "set_median_net_usd": comc_cal.get("set_median_net_usd"),
+            "sample_count": int(comc_cal.get("sample_count") or 0),
+            "player_index": round(player_index_val, 4),
+            "calibrated": comc_calibrated_flag,
+        },
+        "comc_fast_path_used": comc_fast_path_used,
+        "audit_flags": audit_flags,
+        "audit_notes": audit_notes,
     }
     if fallback_anchor_info is not None:
         extra_v2["fallback_anchor"] = fallback_anchor_info
@@ -2715,6 +2855,7 @@ def price_card_batch(
     ai_model_id: str = "gemini-4-hydrogen",
     checklist_subsets: Optional[Sequence[str]] = None,
     overrides_path: Optional[Path | str] = None,
+    comc_fast_path: bool = True,
 ) -> dict[str, Any]:
     """
     Stack-deduplicated batch valuation:
@@ -2773,6 +2914,7 @@ def price_card_batch(
             ai_model_id=ai_model_id,
             checklist_subsets=checklist_subsets,
             overrides_path=overrides_path,
+            comc_fast_path=comc_fast_path,
         )
         if rep_result.get("cache_hit"):
             cache_hits += len(members)

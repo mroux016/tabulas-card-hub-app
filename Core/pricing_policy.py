@@ -184,7 +184,21 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "ai_daily_budget_usd": 5.00,
         "ai_monthly_budget_usd": 50.00,
         "default_ai_model": "gemini-4-hydrogen",
-        "default_thinking_level": "high",
+        "default_thinking_level": "medium",
+    },
+    "comc_rss": {
+        "enabled": True,
+        "embedded_shipping_fees": {
+            "standard_raw": 0.50,
+            "thick_relic_jumbo": 1.00,
+            "graded_slab": 2.00,
+        },
+        "low_qty_ask_haircut_pct": 0.0,
+        "max_cache_age_days": 30,
+        "verify_ebay_min_usd": 4.00,
+        "verify_ebay_thin_qty_max": 2,
+        "verify_ebay_thin_min_usd": 3.00,
+        "comc_ask_premium_flag_ratio": 1.50,
     },
     "slabsquatch_automation": {
         "watched_gdrive_dir": r"G:\My Drive\Tabulas Card Hub\SlabSquatch_Imports",
@@ -331,8 +345,8 @@ def validate_pricing_policy_updates(updates: Mapping[str, Any]) -> tuple[bool, O
     think_val = v2.get("default_thinking_level") if "default_thinking_level" in v2 else updates.get("default_thinking_level")
     if think_val is not None:
         t_str = str(think_val).strip().lower()
-        if t_str not in ("medium", "high", "xhigh"):
-            return False, f"Invalid default_thinking_level {t_str!r}; expected 'medium', 'high', or 'xhigh'."
+        if t_str not in ("low", "medium", "high", "xhigh"):
+            return False, f"Invalid default_thinking_level {t_str!r}; expected 'low', 'medium', 'high', or 'xhigh'."
 
     def _chk_nonneg(val: Any, label: str) -> Optional[str]:
         if val is None or isinstance(val, bool):
@@ -380,6 +394,39 @@ def validate_pricing_policy_updates(updates: Mapping[str, Any]) -> tuple[bool, O
                 return False, "dynamic_portfolio_floor.min_grade_ev_guard must be between 1.0 and 10.0."
         except (TypeError, ValueError):
             return False, f"Invalid dynamic_portfolio_floor.min_grade_ev_guard: {dp['min_grade_ev_guard']!r}"
+
+    comc = updates.get("comc_rss") if isinstance(updates.get("comc_rss"), Mapping) else {}
+    if comc:
+        ship_fees = comc.get("embedded_shipping_fees") if isinstance(comc.get("embedded_shipping_fees"), Mapping) else {}
+        for f_key in ("standard_raw", "thick_relic_jumbo", "graded_slab"):
+            if f_key in ship_fees:
+                err_f = _chk_nonneg(ship_fees.get(f_key), f"comc_rss.embedded_shipping_fees.{f_key}")
+                if err_f:
+                    return False, err_f
+        for n_key in ("verify_ebay_min_usd", "verify_ebay_thin_qty_max", "verify_ebay_thin_min_usd"):
+            if n_key in comc:
+                err_n = _chk_nonneg(comc.get(n_key), f"comc_rss.{n_key}")
+                if err_n:
+                    return False, err_n
+        if "max_cache_age_days" in comc and comc["max_cache_age_days"] is not None:
+            try:
+                if int(float(comc["max_cache_age_days"])) < 1:
+                    return False, "comc_rss.max_cache_age_days must be >= 1."
+            except (TypeError, ValueError):
+                return False, f"Invalid comc_rss.max_cache_age_days: {comc['max_cache_age_days']!r}"
+        if "comc_ask_premium_flag_ratio" in comc and comc["comc_ask_premium_flag_ratio"] is not None:
+            try:
+                if float(comc["comc_ask_premium_flag_ratio"]) < 1.0:
+                    return False, "comc_rss.comc_ask_premium_flag_ratio must be >= 1.0."
+            except (TypeError, ValueError):
+                return False, f"Invalid comc_rss.comc_ask_premium_flag_ratio: {comc['comc_ask_premium_flag_ratio']!r}"
+        if "low_qty_ask_haircut_pct" in comc and comc["low_qty_ask_haircut_pct"] is not None:
+            try:
+                hc = float(comc["low_qty_ask_haircut_pct"])
+                if not (0.0 <= hc <= 0.50):
+                    return False, "comc_rss.low_qty_ask_haircut_pct must be between 0.0 and 0.50."
+            except (TypeError, ValueError):
+                return False, f"Invalid comc_rss.low_qty_ask_haircut_pct: {comc['low_qty_ask_haircut_pct']!r}"
 
     return True, None
 
@@ -1679,6 +1726,8 @@ def compute_calibrated_ival(
     *,
     pack_odds_info: Optional[Mapping[str, Any]] = None,
     player_index: float = 1.0,
+    base_tier_override_usd: Optional[float] = None,
+    comc_calibrated: bool = False,
     gem_rate: Optional[float] = None,
     psa10_pop: Optional[int] = None,
     policy: Optional[Mapping[str, Any]] = None,
@@ -1695,7 +1744,13 @@ def compute_calibrated_ival(
     subset = _get_card_field(card, "Subset", "Subset_Parallel", "subset") or "Base"
     brand_tier = _classify_ival_brand_tier(set_name, subset)
     brand_medians = iv_cfg.get("brand_base_medians_usd", DEFAULT_PRICING_POLICY["ival_model"]["brand_base_medians_usd"])
-    base_tier_usd = round(max(_to_float(brand_medians.get(brand_tier), 0.25), 0.05), 2)
+    ovr_base = _to_float(base_tier_override_usd, 0.0) if base_tier_override_usd is not None else 0.0
+    if ovr_base > 0.0:
+        base_tier_usd = round(max(ovr_base, 0.05), 2)
+        base_tier_source = "comc_rss_median"
+    else:
+        base_tier_usd = round(max(_to_float(brand_medians.get(brand_tier), 0.25), 0.05), 2)
+        base_tier_source = "brand_tier_default"
 
     auto_type, relic_tier, card_role = _resolve_auto_relic_role(card)
 
@@ -1781,6 +1836,9 @@ def compute_calibrated_ival(
     return {
         "ival_usd": ival_usd,
         "base_tier_usd": base_tier_usd,
+        "base_tier_source": base_tier_source,
+        "comc_calibrated": bool(comc_calibrated),
+        "player_index_source": "comc_rss_empirical" if comc_calibrated else "default",
         "rarity_multiplier": rarity_multiplier,
         "attribute_multiplier": attribute_multiplier,
         "player_index": round(p_idx, 4),
@@ -1838,6 +1896,8 @@ def compute_valuation_math(
     bgs95_comps: Sequence[float] = (),
     marketplace: str = "ebay",
     player_index: float = 1.0,
+    base_tier_override_usd: Optional[float] = None,
+    comc_calibrated: bool = False,
     grading_tiers_cache: Optional[Mapping[str, Any]] = None,
     reference_now: Optional[datetime] = None,
     policy: Optional[Mapping[str, Any]] = None,
@@ -1871,6 +1931,8 @@ def compute_valuation_math(
         card,
         pack_odds_info=print_run_info,
         player_index=player_index,
+        base_tier_override_usd=base_tier_override_usd,
+        comc_calibrated=comc_calibrated,
         gem_rate=gem_rate_in,
         psa10_pop=psa10_pop_in,
         policy=pol,

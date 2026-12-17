@@ -473,6 +473,25 @@ def collect_current_settings(*, backup_dir: Optional[Path | str] = None) -> dict
     except Exception:
         sections["player_thesaurus_overrides"] = {"players": {}}
 
+    # 15. COMC RSS Feeds Registry (v0.30.0-beta.4, non-secret public feed URLs only)
+    try:
+        from Core.comc_rss_engine import list_comc_rss_feeds
+        raw_feeds = list_comc_rss_feeds() or []
+        sections["comc_rss_feeds"] = [
+            {
+                "feed_id": str(f.get("feed_id") or ""),
+                "set_name": str(f.get("set_name") or ""),
+                "subset_hint": str(f.get("subset_hint") or ""),
+                "feed_url": str(f.get("feed_url") or ""),
+                "source_url": str(f.get("source_url") or ""),
+                "ttl_minutes": int(f.get("ttl_minutes") or 60),
+                "enabled": bool(f.get("enabled", True)),
+            }
+            for f in sorted(raw_feeds, key=lambda x: str(x.get("feed_id") or ""))
+        ]
+    except Exception:
+        sections["comc_rss_feeds"] = []
+
     return sanitize_settings_payload(sections)
 
 
@@ -1003,6 +1022,12 @@ def restore_snapshot(
             from Core.player_thesaurus import save_player_thesaurus_overrides
             save_player_thesaurus_overrides(target_sections["player_thesaurus_overrides"])
             restored.append("player_thesaurus_overrides")
+
+        # 15. COMC RSS Feeds Registry
+        if _want("comc_rss_feeds") and isinstance(target_sections.get("comc_rss_feeds"), list):
+            from Core.comc_rss_engine import replace_comc_rss_feeds_registry
+            replace_comc_rss_feeds_registry(target_sections["comc_rss_feeds"])
+            restored.append("comc_rss_feeds")
 
         post_snap = create_snapshot(reason="post_restore", backup_dir=backup_dir)
         return {

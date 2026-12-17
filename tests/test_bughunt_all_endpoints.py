@@ -805,8 +805,19 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             ]
         }
 
+    _mock_comc_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        "<rss version=\"2.0\"><channel>"
+        "<title>COMC Sweep Feed</title><ttl>60</ttl>"
+        "<item><title>2026 Topps Baseball - [Base] #1 Aaron Judge</title>"
+        "<link>https://www.comc.com/Cards/Baseball/2026/Topps_-_Base/1/Aaron_Judge/1001</link>"
+        "<description>Sale Price: $1.25&lt;br/&gt;Qty: 4</description></item>"
+        "</channel></rss>"
+    )
+
     monkeypatch.setattr(hub, "_DEFAULT_VALUATION_TRANSPORT", _mock_val_transport)
     monkeypatch.setattr(hub, "_DEFAULT_AI_COMP_TRANSPORT", _mock_ai_transport)
+    monkeypatch.setattr(hub, "_DEFAULT_COMC_RSS_TRANSPORT", lambda _req: {"status_code": 200, "text": _mock_comc_xml})
 
     # Strictly mock 100% of external HTTP & OS process spawns/exits
     import requests
@@ -1408,6 +1419,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/valuation/active-market/1000001",
         "/api/valuation/thesaurus/status?player=Aaron%20Judge",
         "/api/valuation/thesaurus/overrides",
+        "/api/valuation/comc-feeds",
+        "/api/valuation/comc-floors/summary",
         "/api/pack-odds/slabsquatch-log?limit=10",
         "/api/inventory/committed-batches",
         "/api/dev/orphan-collection-images",
@@ -1555,6 +1568,19 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/valuation/v2/apply-tier", {"sku": "1000001", "tier": "market_clearing_bin_obo_usd", "price": 4.99})
     hit("POST", "/api/valuation/thesaurus/overrides", {"players": {"Aaron Judge": {"sport": "MLB", "position_group": "HITTER", "career_stage": "VETERAN", "liquid_anchor_usd": 10.0}}})
     hit("POST", "/api/valuation/thesaurus/refresh", {})
+    _mock_comc_xml_post = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<rss version="2.0"><channel>'
+        '<title>COMC Sweep Feed</title><ttl>60</ttl>'
+        '<item><title>2026 Topps Baseball - [Base] #1 Aaron Judge</title>'
+        '<link>https://www.comc.com/Cards/Baseball/2026/Topps_-_Base/1/Aaron_Judge/1001</link>'
+        '<description>Sale Price: $1.25&lt;br/&gt;Qty: 4</description></item>'
+        '</channel></rss>'
+    )
+    _, comc_add = hit("POST", "/api/valuation/comc-feeds", {"url": "https://www.comc.com/Cards/Baseball/2026/Topps_-_Base", "set_name": "2026 Topps Baseball"})
+    comc_fid = (comc_add.get("feed") or {}).get("feed_id") or ""
+    hit("POST", "/api/valuation/comc-feeds/sync", {"force": True})
+    hit("POST", "/api/valuation/comc-feeds/upload", {"filename": "sweep_feed.rss", "xml": _mock_comc_xml_post})
     hit("POST", "/api/pack-odds/slabsquatch-ingest", {"raw_text": "Base Foil Filagree- ~820 ea", "set_name": "2026 Topps Baseball"})
     hit("POST", "/api/pack-odds/slabsquatch-scan", {"include_gdrive": False})
     hit("POST", "/api/pack-odds/slabsquatch-rss", {})
@@ -1717,6 +1743,10 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("DELETE", "/api/security/secrets/CARDHEDGE_API_KEY")
     hit("DELETE", f"/api/security/mobile-devices/{pair_d['device_id']}")
     hit("DELETE", "/api/security/mobile-session")
+    if comc_fid:
+        hit("DELETE", f"/api/valuation/comc-feeds/{comc_fid}")
+    else:
+        hit("DELETE", "/api/valuation/comc-feeds?feed_id=missing_comc")
 
     assert not unexpected_500s, f"Encountered unexpected HTTP 500s: {unexpected_500s}"
 

@@ -1803,6 +1803,7 @@ _INV_META_MTIME_CACHE = {"mtime": -1.0, "map": {}}
 _DEFAULT_VALUATION_TRANSPORT = None
 _DEFAULT_AI_COMP_TRANSPORT = None
 _DEFAULT_SLABSQUATCH_RSS_TRANSPORT = None
+_DEFAULT_COMC_RSS_TRANSPORT = None
 _DEFAULT_VALUATION_DB_PATH: Path | None = None
 
 
@@ -7876,6 +7877,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 dyn_floor_entry = {}
 
             thesaurus_trace = audit_d.get("fallback_anchor") if isinstance(audit_d.get("fallback_anchor"), dict) else {}
+            comc_floor_out = audit_d.get("comc_floor")
+            comc_cal_out = audit_d.get("comc_calibration")
+            if comc_floor_out is None or comc_cal_out is None:
+                try:
+                    from Core.comc_rss_engine import compute_comc_set_calibration, lookup_comc_card_floor
+
+                    if comc_floor_out is None:
+                        comc_floor_out = lookup_comc_card_floor(eff_card, db_path=_DEFAULT_VALUATION_DB_PATH, policy=pol)
+                    if comc_cal_out is None and eff_card.get("Set"):
+                        c_cal = compute_comc_set_calibration(str(eff_card.get("Set") or ""), subset="Base", db_path=_DEFAULT_VALUATION_DB_PATH)
+                        comc_cal_out = {
+                            "active": bool(c_cal.get("active")),
+                            "set_median_net_usd": c_cal.get("set_median_net_usd"),
+                            "sample_count": int(c_cal.get("sample_count") or 0),
+                        }
+                except Exception:
+                    pass
             disambig_conf = str(
                 audit_d.get("disambiguation_confidence")
                 or (audit_d.get("ai_deep_comp") or {}).get("disambiguation_confidence")
@@ -7917,6 +7935,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "pop_dilution_risk": v2_math.get("pop_dilution_risk") or "",
                     "fallback_tier": audit_d.get("fallback_tier") or v2_math.get("fallback_tier") or "",
                     "thesaurus_trace": thesaurus_trace,
+                    "comc_floor": comc_floor_out,
+                    "comc_calibration": comc_cal_out or {},
+                    "audit_flags": audit_d.get("audit_flags") or [],
+                    "audit_notes": audit_d.get("audit_notes") or [],
                     "disambiguation_confidence": disambig_conf,
                     "dynamic_floor": dyn_floor_entry,
                     "fees": v2_math.get("fees") or {},
@@ -8116,6 +8138,37 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "success": True,
                     "overrides": load_player_thesaurus_overrides(),
                     "path": str(get_player_thesaurus_overrides_path()),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/comc-feeds":
+            from Core.comc_rss_engine import get_comc_set_floors_summary, list_comc_rss_feeds
+
+            feeds = list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH)
+            summary = get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH)
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "feeds": feeds,
+                    "summary": summary,
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/comc-floors/summary":
+            from Core.comc_rss_engine import get_comc_set_floors_summary
+
+            set_q = str((query.get("set_name") or query.get("set") or [""])[0]).strip()
+            summary = get_comc_set_floors_summary(set_q, db_path=_DEFAULT_VALUATION_DB_PATH)
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    **summary,
                 },
                 no_cache=True,
             )
@@ -14316,7 +14369,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             sku_s = str(payload.get("sku") or payload.get("SKU") or "").strip()
             b_name = str(payload.get("batch_name") or payload.get("batchName") or "").strip()
             model_id = str(payload.get("model_id") or v2_cfg.get("default_ai_model") or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
-            thinking_level = str(payload.get("thinking_level") or v2_cfg.get("default_thinking_level") or "high").strip().lower()
+            raw_think = str(payload.get("thinking_level") or "").strip().lower()
+            if raw_think:
+                thinking_level = raw_think
+            elif model_id == "gemini-4-neon":
+                from Core.pricing_policy import extract_print_run_int
+
+                tmp_card = dict(payload.get("card") or {})
+                pr_i = extract_print_run_int(tmp_card) if tmp_card else None
+                thinking_level = "xhigh" if (pr_i is not None and 0 < pr_i <= 5) else "high"
+            else:
+                thinking_level = str(v2_cfg.get("default_thinking_level") or "medium").strip().lower() or "medium"
             persist_flag = bool(payload.get("persist", payload.get("persist_csv", True)))
 
             if model_id not in SUPPORTED_AI_COMP_MODELS:
@@ -14749,6 +14812,134 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/api/valuation/comc-feeds" and isinstance(payload, dict):
+            from Core.comc_rss_engine import add_or_update_comc_rss_feed, get_comc_set_floors_summary, list_comc_rss_feeds
+
+            raw_url = str(payload.get("url") or payload.get("feed_url") or payload.get("source_url") or "").strip()
+            if not raw_url:
+                self._send_json({"ok": False, "success": False, "error": "Missing COMC feed URL."}, status=400)
+                return
+            try:
+                feed = add_or_update_comc_rss_feed(
+                    raw_url,
+                    set_name=str(payload.get("set_name") or "").strip(),
+                    subset_hint=str(payload.get("subset_hint") or "").strip(),
+                    ttl_minutes=int(float(payload.get("ttl_minutes") or 60)),
+                    enabled=bool(payload.get("enabled", True)),
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                )
+            except ValueError as ve:
+                self._send_json({"ok": False, "success": False, "error": str(ve)}, status=400)
+                return
+            _safe_trigger_settings_snapshot("comc_rss_feeds_updated")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "feed": feed,
+                    "feeds": list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH),
+                    "summary": get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/comc-feeds/sync":
+            import cli as _cli_mod
+            from Core.comc_rss_engine import get_comc_set_floors_summary, list_comc_rss_feeds, sync_all_comc_rss_feeds
+
+            p_in = payload if isinstance(payload, dict) else {}
+            feed_ids = p_in.get("feed_ids") if isinstance(p_in.get("feed_ids"), list) else (
+                [str(p_in["feed_id"]).strip()] if p_in.get("feed_id") else None
+            )
+            force_sync = bool(p_in.get("force", False))
+            if bool(p_in.get("background", False)):
+                res_job = _cli_mod.start_or_queue_background_job(
+                    job_type="comc_rss_sync",
+                    title="Sync COMC RSS Level-1 Floors",
+                    payload={"feed_ids": feed_ids, "force": force_sync},
+                    lane=None,
+                    execution_mode="queue",
+                )
+                self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
+                return
+
+            sync_res = sync_all_comc_rss_feeds(
+                feed_ids=feed_ids,
+                force=force_sync,
+                transport=_DEFAULT_COMC_RSS_TRANSPORT,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+            )
+            self._send_json(
+                {
+                    **sync_res,
+                    "success": True,
+                    "mode": "instant",
+                    "feeds": list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH),
+                    "summary": get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/comc-feeds/upload" and isinstance(payload, dict):
+            import base64 as _b64
+            from Core.comc_rss_engine import get_comc_set_floors_summary, ingest_comc_rss_file
+
+            mp_files = payload.get("_multipart_files") if isinstance(payload.get("_multipart_files"), dict) else {}
+            mp_entry = None
+            for cand_k in ("file", "rss", "xml", "document", "upload"):
+                if isinstance(mp_files.get(cand_k), dict):
+                    mp_entry = mp_files[cand_k]
+                    break
+            if mp_entry is None and mp_files:
+                first_v = next(iter(mp_files.values()), None)
+                if isinstance(first_v, dict):
+                    mp_entry = first_v
+
+            raw_bytes: Optional[bytes] = None
+            filename = str(payload.get("filename") or payload.get("fileName") or "").strip()
+            if isinstance(mp_entry, dict) and mp_entry.get("bytes"):
+                raw_bytes = bytes(mp_entry["bytes"])
+                if not filename:
+                    filename = str(mp_entry.get("filename") or "").strip()
+            elif payload.get("content_base64") or payload.get("contentBase64"):
+                b64_raw = str(payload.get("content_base64") or payload.get("contentBase64") or "").strip()
+                if "," in b64_raw and b64_raw.lower().startswith("data:"):
+                    b64_raw = b64_raw.split(",", 1)[1]
+                try:
+                    raw_bytes = _b64.b64decode(b64_raw)
+                except Exception as exc:
+                    self._send_json({"ok": False, "success": False, "error": f"Invalid base64 payload: {exc}"}, status=400)
+                    return
+            elif payload.get("xml") or payload.get("raw_xml") or payload.get("raw_text"):
+                raw_bytes = str(payload.get("xml") or payload.get("raw_xml") or payload.get("raw_text") or "").encode("utf-8")
+
+            if not raw_bytes:
+                self._send_json({"ok": False, "success": False, "error": "Missing .rss/.xml file, content_base64, or xml payload."}, status=400)
+                return
+
+            try:
+                ing_res = ingest_comc_rss_file(
+                    raw_bytes,
+                    filename=filename or "uploaded_feed.rss",
+                    set_name_hint=str(payload.get("set_name") or "").strip(),
+                    subset_hint=str(payload.get("subset_hint") or "").strip(),
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                )
+            except ValueError as ve:
+                self._send_json({"ok": False, "success": False, "error": str(ve)}, status=400)
+                return
+            self._send_json(
+                {
+                    **ing_res,
+                    "success": True,
+                    "summary": get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH),
+                },
+                no_cache=True,
+            )
+            return
+
         if route == "/api/settings/ui-prefs" and isinstance(payload, dict):
             from Core.settings_backup import save_ui_preferences
             saved_ui = save_ui_preferences(payload)
@@ -15046,6 +15237,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "device_id": dev_id,
                     "revoked": True,
                     "mobile_devices": _safe_public_mobile_devices(),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/comc-feeds" or route.startswith("/api/valuation/comc-feeds/"):
+            from Core.comc_rss_engine import delete_comc_rss_feed, get_comc_set_floors_summary, list_comc_rss_feeds
+
+            fid = ""
+            if route.startswith("/api/valuation/comc-feeds/"):
+                fid = route[len("/api/valuation/comc-feeds/"):].strip().strip("/")
+            if not fid:
+                fid = str((query.get("feed_id") or [""])[0] or (payload.get("feed_id") if isinstance(payload, dict) else "") or "").strip()
+            if not fid:
+                self._send_json({"ok": False, "success": False, "error": "Missing feed_id"}, status=400)
+                return
+            deleted = delete_comc_rss_feed(fid, db_path=_DEFAULT_VALUATION_DB_PATH)
+            _safe_trigger_settings_snapshot("comc_rss_feeds_deleted")
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "feed_id": fid,
+                    "deleted": bool(deleted),
+                    "feeds": list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH),
+                    "summary": get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH),
                 },
                 no_cache=True,
             )

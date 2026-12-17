@@ -1186,6 +1186,45 @@ def ensure_v2_valuation_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_slabsquatch_set
             ON slab_squatch_ingest_log(set_name, ingested_at);
+
+        CREATE TABLE IF NOT EXISTS comc_rss_feeds (
+            feed_id         TEXT PRIMARY KEY,
+            set_name        TEXT NOT NULL,
+            subset_hint     TEXT NOT NULL DEFAULT '',
+            feed_url        TEXT NOT NULL,
+            source_url      TEXT NOT NULL DEFAULT '',
+            ttl_minutes     INTEGER NOT NULL DEFAULT 60,
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            last_fetched_at TEXT NOT NULL DEFAULT '',
+            last_item_count INTEGER NOT NULL DEFAULT 0,
+            last_error      TEXT NOT NULL DEFAULT '',
+            updated_at      TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS comc_checklist_floors (
+            floor_key              TEXT PRIMARY KEY,
+            set_norm               TEXT NOT NULL,
+            set_name               TEXT NOT NULL,
+            subset_norm            TEXT NOT NULL,
+            subset_name            TEXT NOT NULL,
+            card_number_norm       TEXT NOT NULL,
+            card_number            TEXT NOT NULL,
+            player_norm            TEXT NOT NULL,
+            player                 TEXT NOT NULL,
+            condition_bucket       TEXT NOT NULL,
+            rss_price_usd          REAL NOT NULL,
+            shipping_deduction_usd REAL NOT NULL,
+            net_floor_usd          REAL NOT NULL,
+            qty                    INTEGER NOT NULL DEFAULT 1,
+            comc_url               TEXT NOT NULL DEFAULT '',
+            item_class             TEXT NOT NULL DEFAULT 'standard_raw',
+            first_seen_at          TEXT NOT NULL,
+            last_seen_at           TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_comc_floors_lookup
+            ON comc_checklist_floors(set_norm, subset_norm, card_number_norm);
+        CREATE INDEX IF NOT EXISTS idx_comc_floors_set_cal
+            ON comc_checklist_floors(set_norm, subset_norm, condition_bucket);
         """
     )
 

@@ -235,6 +235,7 @@ JOB_TYPE_ICON_MAP = {
     "crawl_tcdb_directory": "🌐",
     "refresh_market_valuations": "💰",
     "price_cards": "💵",
+    "comc_rss_sync": "🏷️",
     "slab_squatch_etl": "📊",
     "thesaurus_refresh": "🧬",
     "ai_disambiguate_batch": "🧠",
@@ -6290,6 +6291,30 @@ def run_background_job_from_file(payload_path: Path):
                 f"✅ Valuation complete ({job_type}): priced {wf_res.get('total_cards', 0):,} card(s) "
                 f"via {wf_res.get('deduped_queries', 0):,} stack-deduplicated comp query/queries | "
                 f"Updated SKUs: {len(wf_res.get('updated_skus') or []):,}"
+            )
+        elif job_type == "comc_rss_sync":
+            from Core.comc_rss_engine import sync_all_comc_rss_feeds
+
+            _worker_log_cb("🏷️ Syncing tracked COMC RSS Level-1 checklist floor feeds...")
+            raw_fids = payload.get("feed_ids") if isinstance(payload.get("feed_ids"), list) else None
+            force_sync = bool(payload.get("force", False))
+
+            def _on_comc_progress(c_i: int, t_i: int, msg: str = ""):
+                cp_tracker["done"] = int(c_i)
+                cp_tracker["total"] = max(1, int(t_i))
+                if msg:
+                    cp_tracker["current_item"] = str(msg)
+                    _worker_log_cb(f"[{c_i}/{t_i}] COMC RSS: {msg}")
+                _wait_if_paused_or_raise_stop()
+
+            sync_res = sync_all_comc_rss_feeds(
+                feed_ids=raw_fids,
+                force=force_sync,
+                progress_cb=_on_comc_progress,
+            )
+            _worker_log_cb(
+                f"✅ COMC RSS sync complete: synced {sync_res.get('feeds_synced', 0)}/{sync_res.get('feeds_total', 0)} feed(s), "
+                f"skipped {sync_res.get('feeds_skipped', 0)} (TTL), upserted {sync_res.get('total_upserted', 0)} floor(s)."
             )
         elif job_type == "slab_squatch_etl":
             from Core.pack_odds_engine import DEFAULT_PENDING_REMINDER_HOURS, scan_and_ingest_slabsquatch_folder

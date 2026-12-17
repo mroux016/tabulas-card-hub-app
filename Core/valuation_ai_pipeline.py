@@ -40,7 +40,7 @@ import cv2
 import requests
 
 import Core.config as _cfg
-from Core.pricing_policy import compute_valuation_math, load_pricing_policy
+from Core.pricing_policy import compute_valuation_math, extract_print_run_int, load_pricing_policy
 from Core.safe_image_io import imread_safe
 import Core.secret_vault as _vault
 import Core.valuation_store as _valuation_store
@@ -51,12 +51,12 @@ from Core.vision_grader import (
     trip_billing_circuit,
 )
 
-__version__ = "0.30.0-beta.3"
+__version__ = "0.30.0-beta.4"
 
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1/interactions"
 DEFAULT_GEMINI_TIMEOUT_S = 900.0
 SUPPORTED_V2_AI_MODELS: tuple[str, ...] = ("gemini-4-hydrogen", "gemini-4-neon")
-VALID_THINKING_LEVELS: tuple[str, ...] = ("medium", "high", "xhigh")
+VALID_THINKING_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 
 FORBIDDEN_GEMINI4_KEYS: frozenset[str] = frozenset(
     {
@@ -474,6 +474,7 @@ def should_escalate_to_ai(
     disambiguation_confidence: str = "HIGH",
     manual_trigger: bool = False,
     min_effective_value_usd: float = 5.00,
+    print_run: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Post-Fee `$5.00` Grade-Balanced Escalation Gate:
@@ -500,13 +501,17 @@ def should_escalate_to_ai(
     )
     conf_up = _clean_str(disambiguation_confidence).upper() or "HIGH"
     comps_n = max(_safe_int(sold_comps_90d, 0), 0)
+    is_ultra_scarce = print_run is not None and int(print_run) > 0 and int(print_run) <= 5
+    neon_think = "xhigh" if is_ultra_scarce else "high"
 
     if manual_trigger:
+        rec_model = "gemini-4-neon" if conf_up == "LOW" else "gemini-4-hydrogen"
         return {
             "escalate": True,
             "reason": "manual_trigger",
             "effective_value_usd": effective_value,
-            "recommended_model": "gemini-4-neon" if conf_up == "LOW" else "gemini-4-hydrogen",
+            "recommended_model": rec_model,
+            "recommended_thinking_level": neon_think if rec_model == "gemini-4-neon" else "medium",
         }
     if conf_up == "LOW":
         return {
@@ -514,6 +519,7 @@ def should_escalate_to_ai(
             "reason": "low_disambiguation_confidence",
             "effective_value_usd": effective_value,
             "recommended_model": "gemini-4-neon",
+            "recommended_thinking_level": neon_think,
         }
     if comps_n < 3 and effective_value >= float(min_effective_value_usd):
         return {
@@ -521,12 +527,14 @@ def should_escalate_to_ai(
             "reason": "sparse_comps_above_post_fee_threshold",
             "effective_value_usd": effective_value,
             "recommended_model": "gemini-4-hydrogen",
+            "recommended_thinking_level": "medium",
         }
     return {
         "escalate": False,
         "reason": "below_post_fee_threshold" if comps_n < 3 else "sufficient_90d_comps",
         "effective_value_usd": effective_value,
         "recommended_model": "gemini-4-hydrogen",
+        "recommended_thinking_level": "medium",
     }
 
 
@@ -559,7 +567,7 @@ def _estimate_usage_cost_usd(
 def record_ai_token_usage(
     *,
     model_id: str,
-    thinking_level: str = "high",
+    thinking_level: str = "medium",
     task_kind: str = "valuation_disambiguation",
     escalated_from: str = "",
     sku: str = "",
@@ -1093,7 +1101,7 @@ def run_valuation_ai_pipeline(
     card: Mapping[str, Any],
     *,
     model_id: str = "gemini-4-hydrogen",
-    thinking_level: str = "high",
+    thinking_level: Optional[str] = None,
     sold_comps: Sequence[Mapping[str, Any]] = (),
     active_listings: Sequence[Mapping[str, Any]] = (),
     pop_stats: Optional[Mapping[str, Any]] = None,
@@ -1123,12 +1131,20 @@ def run_valuation_ai_pipeline(
     chosen_model = _clean_str(model_id) or "gemini-4-hydrogen"
     if chosen_model not in SUPPORTED_V2_AI_MODELS:
         raise ValueError(f"Unsupported Gemini 4 model {chosen_model!r}; expected {SUPPORTED_V2_AI_MODELS}")
-    t_level = _clean_str(thinking_level).lower() or "high"
+    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
+    v2_cfg = pol.get("valuation_v2") if isinstance(pol.get("valuation_v2"), Mapping) else {}
+    raw_t = _clean_str(thinking_level).lower()
+    if raw_t:
+        t_level = raw_t
+    elif chosen_model == "gemini-4-neon":
+        pr_int = extract_print_run_int(card)
+        t_level = "xhigh" if (pr_int is not None and 0 < pr_int <= 5) else "high"
+    else:
+        t_level = _clean_str(v2_cfg.get("default_thinking_level")).lower() or "medium"
     if t_level == "minimal" or t_level not in VALID_THINKING_LEVELS:
         raise ValueError(f"Invalid Gemini 4 thinking_level {t_level!r}; expected {VALID_THINKING_LEVELS}")
 
     eff_timeout = max(float(timeout_s or DEFAULT_GEMINI_TIMEOUT_S), DEFAULT_GEMINI_TIMEOUT_S)
-    pol = policy if isinstance(policy, Mapping) else load_pricing_policy()
     local_math = compute_valuation_math(
         card,
         sold_comps=sold_comps,

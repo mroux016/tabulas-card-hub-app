@@ -3,6 +3,24 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.4",
+      "date": "2026-12-16",
+      "title": "COMC RSS Level-1 Checklist Pricing Engine, 2026 Shipping Back-Out, Empirical IVal Calibration & Gemini 4 Hydrogen Medium Default",
+      "summary": "Adds a polite, SQLite-cached COMC RSS Level-1 Checklist Pricing Engine (with 2026 Simplified Shipping Mode back-out, RAW_NM_MT/RAW_EX_NM/GRADED condition buckets, empirical Base_tier/Play_idx IVal calibration, and Level-2 eBay verification triggers) and unlocks low thinking while switching gemini-4-hydrogen to medium default.",
+      "sections": {
+        "Features & Improvements": [
+          "SQLite COMC RSS Schema (Core/valuation_store.py): Extended `ensure_v2_valuation_schema(conn)` idempotently with `comc_rss_feeds` and `comc_checklist_floors` (plus composite lookup/calibration indexes in WAL mode) so volatile COMC prices are never written into `Master_Checklist.csv`.",
+          "COMC RSS Level-1 Engine (Core/comc_rss_engine.py): Added URL normalizer (`SearchFeed.rss`, `Search.aspx`, `/Cards/...` -> `PageSize=100`), XML parser stripping COMC sub-category prefixes (`F1 Drivers - Max Verstappen` -> `Max Verstappen`), condition-bucket split (`RAW_NM_MT` vs `RAW_EX_NM` vs `GRADED`), 2026 embedded shipping fee back-out (`$0.50` raw / `$1.00` thick-relic-jumbo / `$2.00` graded slab), incremental upsert preserving rolling `Sort=r` history, polite `>=60m` `<ttl>` cooldown + `>=2.5s` inter-feed delay, `<1ms` `lookup_comc_card_floor()`, and `compute_comc_set_calibration()` (`Base_tier` + `Play_idx` when `sample_count >= 10`).",
+          "Level-1 -> Level-2 Valuation Integration (Core/pricing_policy.py, Core/valuation_engine.py): Wired `comc_rss` policy config, empirical `Base_tier`/`Play_idx` into `compute_calibrated_ival()`, COMC Level-1 active floor into Range 2, batch `comc_fast_path` skipping eBay calls on sub-$4 high-qty (`>=3`) commons while always verifying `>= $4.00` or thin-supply (`qty <= 2 && >= $3.00`) asks, and `comc_ask_premium` flagging when COMC asks exceed eBay Sold by >50%.",
+          "Gemini 4 Hydrogen Medium Default & Low Thinking (Core/valuation_ai_pipeline.py, Core/pricing_policy.py, launch_tabulas_hub.py, App.jsx): Unlocked `low` in `VALID_THINKING_LEVELS` (still rejecting `minimal` with ValueError / HTTP 400), switched `gemini-4-hydrogen` default to `medium`, and kept `high`/`xhigh` defaults for `gemini-4-neon`.",
+          "Worker Pool, Scheduler, Backup, REST API & UI (cli.py, Core/maintenance_scheduler.py, Core/settings_backup.py, launch_tabulas_hub.py, App.jsx): Added `comc_rss_sync` parallel worker & optional daily scheduler task, snapshot/restore of `comc_rss_feeds` & `comc_rss` policy, REST endpoints (`/api/valuation/comc-feeds`, `/sync`, `/upload`, `/api/valuation/comc-floors/summary`), COMC Level-1 Floor pill in `CompAuditDrawer`, and COMC RSS Feeds panel in `StorefrontPricingPolicyStudioCard`."
+        ],
+        "Tests": [
+          "COMC RSS & Thinking-Level Suite (tests/test_v030_beta4_comc_rss_and_thinking.py) + 100% Endpoint Coverage (tests/test_bughunt_all_endpoints.py): Verified 2026 shipping back-out, condition bucket isolation, rolling `Sort=r` incremental upsert, empirical `Play_idx` scaling, Level-2 eBay verification + `comc_ask_premium` flagging, `low`/`medium` thinking levels, backup/restore, and all new REST routes."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.3",
       "date": "2026-12-16",
       "title": "Gemini 4 AI Deep-Comp List-Safe Parsing, Calibrated IVal v2 Fallback & 130point Query Hygiene, and Startup Cache Pre-Warm Completion",
