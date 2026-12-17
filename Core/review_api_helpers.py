@@ -1044,10 +1044,16 @@ def _fast_deferred_batch_update_inner(
                 m_entry["raw_front_path"] = str(b_dir / old_f)
             if not m_entry.get("raw_back_path") and old_b and old_b != new_b and (b_dir / old_b).is_file():
                 m_entry["raw_back_path"] = str(b_dir / old_b)
+            if not m_entry.get("raw_corners_path") and old_c and (b_dir / old_c).is_file():
+                m_entry["raw_corners_path"] = str(b_dir / old_c)
+            has_existing_corners = bool(
+                (old_c and (b_dir / old_c).is_file())
+                or (m_entry.get("raw_corners_path") and Path(str(m_entry["raw_corners_path"])).is_file())
+            )
             row["Front_File"] = new_f
             row["Back_File"] = new_b
-            row["Corners_File"] = new_c
-            if (old_f, old_b, old_c) != (new_f, new_b, new_c):
+            row["Corners_File"] = new_c if has_existing_corners else ""
+            if (old_f, old_b, old_c) != (new_f, new_b, str(row["Corners_File"])):
                 renamed_count += 1
 
         if user_edited_card or prev_manual_bool:
@@ -8636,16 +8642,30 @@ def enrich_batch_cards_for_guided_review(
         f_mt, scan_f_url = _resolve_side_mtime_and_url("F", f_file)
         b_mt, scan_b_url = _resolve_side_mtime_and_url("B", b_file)
         c_mt = (batch_mtimes.get(c_file, 0) or (batch_mtimes_low.get(c_file.lower(), 0) if os.name == "nt" else 0)) if c_file else 0
+        eff_c_file = c_file if c_mt > 0 else ""
+        if not eff_c_file and m_e and m_e.get("raw_corners_path"):
+            rc_name = Path(str(m_e["raw_corners_path"])).name
+            rc_mt = batch_mtimes.get(rc_name, 0) or (batch_mtimes_low.get(rc_name.lower(), 0) if os.name == "nt" else 0)
+            if rc_mt > 0:
+                eff_c_file = rc_name
+                c_mt = rc_mt
+        if not eff_c_file and sku_s:
+            sku_c_tag = f"_[{sku_s}]_c.jpg"
+            for cand_fn, cand_mt in batch_mtimes.items():
+                if cand_mt > 0 and cand_fn.lower().endswith(sku_c_tag.lower()):
+                    eff_c_file = cand_fn
+                    c_mt = cand_mt
+                    break
         c_v_qs = f"?v={c_mt}" if c_mt > 0 else ""
-        corners_url = f"/static/batches/{b_enc}/{_url_quote(c_file, safe='')}{c_v_qs}" if (c_file and c_mt > 0) else ""
+        corners_url = f"/static/batches/{b_enc}/{_url_quote(eff_c_file, safe='')}{c_v_qs}" if (eff_c_file and c_mt > 0) else ""
 
         card["front_mtime_ns"] = f_mt
         card["back_mtime_ns"] = b_mt
         card["corners_mtime_ns"] = c_mt
         card["scan_front_url"] = scan_f_url
         card["scan_back_url"] = scan_b_url
-        if corners_url:
-            card["corners_url"] = corners_url
+        card["corners_url"] = corners_url
+        card["has_corners_file"] = bool(corners_url)
 
         # Pre-resolve TCDB Front / Back URLs using strict `TCDB<CID>`-first resolution
         tcdb_f_url = ""

@@ -797,6 +797,84 @@ def normalize_print_label_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+_FORBIDDEN_INVENTORY_CSV_COLUMNS: frozenset[str] = frozenset({
+    "ai_deep_comp",
+    "v2_valuation",
+    "accepted_comps",
+    "vetoed_comps",
+    "active_listings",
+    "bundle_profit_breakdown",
+    "grading_breakdown",
+    "card_summary",
+    "comc_floor",
+    "comc_calibration",
+    "comc_ask_ladder",
+    "comc_cross_ratio",
+    "ai_output",
+    "local_math",
+    "analysis",
+})
+
+_V2_LOWERCASE_TO_CANONICAL_CSV_COLUMNS: dict[str, str] = {
+    "schema_version": "Schema_Version",
+    "ival_usd": "IVal_USD",
+    "sold_low_usd": "Sold_Low_USD",
+    "sold_median_usd": "Sold_Median_USD",
+    "sold_high_usd": "Sold_High_USD",
+    "sold_stale_warning": "Sold_Stale_Warning",
+    "active_floor_usd": "Active_Floor_USD",
+    "active_median_usd": "Active_Median_USD",
+    "active_high_usd": "Active_High_USD",
+    "tier_a_usd": "Tier_A_USD",
+    "tier_b_usd": "Tier_B_USD",
+    "tier_c_usd": "Tier_C_USD",
+    "liquidity_tier": "Liquidity_Tier",
+    "str_pct": "STR_Pct",
+    "pop_dilution_risk": "Pop_Dilution_Risk",
+    "gyr_ratio": "GYR_Ratio",
+    "fallback_tier": "Fallback_Tier",
+}
+
+
+def sanitize_inventory_csv_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Consolidates duplicate lowercase v2 columns into canonical Title_Case columns,
+    drops forbidden nested/sidecar columns (`ai_deep_comp`, `v2_valuation`, etc.),
+    and prevents raw Python dicts/lists from being serialized into `Inventory.csv`.
+    """
+    if df is None or not isinstance(df, pd.DataFrame):
+        return df
+    out = df.copy()
+    for low_col, canon_col in _V2_LOWERCASE_TO_CANONICAL_CSV_COLUMNS.items():
+        if low_col not in out.columns:
+            continue
+        if canon_col in out.columns:
+            canon_vals = out[canon_col].fillna("").astype(str)
+            low_vals = out[low_col].fillna("").astype(str)
+            out[canon_col] = [c if c.strip() else l for c, l in zip(canon_vals, low_vals)]
+            out.drop(columns=[low_col], inplace=True)
+        else:
+            has_vals = out[low_col].fillna("").astype(str).str.strip().ne("").any()
+            if has_vals:
+                out.rename(columns={low_col: canon_col}, inplace=True)
+            else:
+                out.drop(columns=[low_col], inplace=True)
+
+    drop_cols = [c for c in out.columns if c in _FORBIDDEN_INVENTORY_CSV_COLUMNS]
+    if drop_cols:
+        out.drop(columns=drop_cols, inplace=True)
+
+    eff_set = set(EFFECTIVE_INVENTORY_COLUMNS)
+    nested_extra = [
+        c
+        for c in out.columns
+        if c not in eff_set and out[c].map(lambda v: isinstance(v, (dict, list))).any()
+    ]
+    if nested_extra:
+        out.drop(columns=nested_extra, inplace=True)
+    return out
+
+
 def load_inventory_df(copy_on_write_prod: bool = True) -> pd.DataFrame:
     """Loads Inventory/Inventory.csv ensuring all EFFECTIVE_INVENTORY_COLUMNS exist and SKUs are assigned."""
     ensure_directories()
@@ -821,6 +899,7 @@ def load_inventory_df(copy_on_write_prod: bool = True) -> pd.DataFrame:
     except Exception:
         return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
     df = df.fillna("")
+    df = sanitize_inventory_csv_columns(df)
 
     if "Subset_Parallel" in df.columns and "Subset" not in df.columns:
         df.rename(columns={"Subset_Parallel": "Subset"}, inplace=True)
@@ -880,7 +959,7 @@ def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     ensure_directories()
     from Core.config import assert_sandbox_write_allowed
     inv_file = assert_sandbox_write_allowed(get_live_inventory_csv_path())
-    out = df.fillna("").copy()
+    out = sanitize_inventory_csv_columns(df.fillna("").copy())
     for col in out.columns:
         out[col] = out[col].map(
             lambda v: "" if (v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip() in ("nan", "NaN", "<NA>")) else v

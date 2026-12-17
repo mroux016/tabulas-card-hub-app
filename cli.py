@@ -3585,6 +3585,15 @@ def load_inventory_valuation_meta(meta_path: Optional[Path] = None) -> dict[str,
     return {}
 
 
+_PRESERVED_NON_EMPTY_META_KEYS: frozenset[str] = frozenset({
+    "Shipping_Tier",
+    "Cache_TTL_Tier",
+    "applied_tier",
+    "applied_tier_price",
+    "manual_tier_override",
+})
+
+
 def upsert_inventory_valuation_meta(updates_by_sku: dict[str, dict], meta_path: Optional[Path] = None) -> None:
     if not updates_by_sku:
         return
@@ -3599,8 +3608,11 @@ def upsert_inventory_valuation_meta(updates_by_sku: dict[str, dict], meta_path: 
                 continue
             merged = dict(cur.get(sk) or {})
             for k, v in meta_v.items():
-                if v is not None:
-                    merged[k] = v
+                if v is None:
+                    continue
+                if k in _PRESERVED_NON_EMPTY_META_KEYS and str(v).strip() == "" and str(merged.get(k) or "").strip():
+                    continue
+                merged[k] = v
             cur[sk] = merged
         atomic_write_text(target, json.dumps(cur, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -3842,19 +3854,51 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
         or card_row.get("Is_Rip_Card")
         or rip_status.lower() in ("ripped", "unripped")
     )
+    v2_sub = pr.get("v2_valuation") if isinstance(pr.get("v2_valuation"), dict) else {}
+    v2_cs = v2_sub.get("completed_sales_range") if isinstance(v2_sub.get("completed_sales_range"), dict) else {}
+    v2_cl = v2_sub.get("current_listings_range") if isinstance(v2_sub.get("current_listings_range"), dict) else {}
+    v2_rec = v2_sub.get("recommended_list_prices") if isinstance(v2_sub.get("recommended_list_prices"), dict) else {}
+    fees_sub = pr.get("fees") if isinstance(pr.get("fees"), dict) else (
+        v2_sub.get("fees") if isinstance(v2_sub.get("fees"), dict) else {}
+    )
+
     shipping_tier = str(
         _pick_first_present(pr, ("Shipping_Tier", "shipping_tier"))
         or _pick_first_present(shipping_sub, ("Shipping_Tier", "shipping_tier", "tier", "method", "label"))
+        or _pick_first_present(fees_sub, ("Shipping_Tier", "shipping_tier"))
+        or _pick_first_present(card_row, ("Shipping_Tier", "shipping_tier"))
         or ""
     ).strip()
+    if not shipping_tier and (ask_val is not None or mkt_val is not None):
+        try:
+            from Core.pricing_policy import calculate_shipping_tier
+
+            shipping_tier = str(
+                calculate_shipping_tier(float(ask_val or mkt_val or 0.0), card=card_row).get("shipping_tier") or ""
+            ).strip()
+        except Exception:
+            pass
+
     net_profit = _safe_signed_float(
         _pick_first_present(pr, ("Net_Pocket_Profit", "net_pocket_profit"))
         or _pick_first_present(profit_sub, ("Net_Pocket_Profit", "net_pocket_profit", "net_profit", "pocket_profit"))
+        or _pick_first_present(fees_sub, ("net_pocket_profit_tier_b", "net_pocket_profit"))
     )
     cache_ttl_tier = str(
         _pick_first_present(pr, ("Cache_TTL_Tier", "cache_ttl_tier", "ttl_tier"))
+        or _pick_first_present(card_row, ("Cache_TTL_Tier", "cache_ttl_tier"))
         or ""
     ).strip()
+    if not cache_ttl_tier:
+        try:
+            from Core.valuation_engine import classify_cache_ttl_tier
+
+            cache_ttl_tier = str(
+                classify_cache_ttl_tier(card_row, market_value=float(mkt_val or 0.0))[0] or ""
+            ).strip()
+        except Exception:
+            pass
+
     comp_count_raw = _pick_first_present(pr, ("Comp_Count", "comp_count"))
     if comp_count_raw is None:
         acc_list = pr.get("accepted_comps") or pr.get("comps_used") or pr.get("sold_comps") or []
@@ -3867,12 +3911,22 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
         _pick_first_present(pr, ("Comp_Confidence", "comp_confidence", "confidence"))
         or ("High" if comp_count >= 5 else ("Medium" if comp_count >= 2 else "Low"))
     ).strip()
-    now_iso = datetime.now().isoformat(timespec="seconds")
+    from datetime import timezone as _tz
 
-    v2_sub = pr.get("v2_valuation") if isinstance(pr.get("v2_valuation"), dict) else {}
-    v2_cs = v2_sub.get("completed_sales_range") if isinstance(v2_sub.get("completed_sales_range"), dict) else {}
-    v2_cl = v2_sub.get("current_listings_range") if isinstance(v2_sub.get("current_listings_range"), dict) else {}
-    v2_rec = v2_sub.get("recommended_list_prices") if isinstance(v2_sub.get("recommended_list_prices"), dict) else {}
+    now_iso = datetime.now(_tz.utc).isoformat(timespec="seconds")
+    raw_priced_at = str(_pick_first_present(pr, ("Last_Priced_At", "priced_at", "cached_at", "updated_at")) or "").strip()
+    if raw_priced_at:
+        try:
+            dt_pa = datetime.fromisoformat(raw_priced_at.replace("Z", "+00:00"))
+            if dt_pa.tzinfo is None:
+                dt_pa = dt_pa.replace(tzinfo=_tz.utc)
+            else:
+                dt_pa = dt_pa.astimezone(_tz.utc)
+            last_priced_iso = dt_pa.isoformat(timespec="seconds")
+        except Exception:
+            last_priced_iso = now_iso
+    else:
+        last_priced_iso = now_iso
 
     ext_meta: dict[str, object] = {
         "Rip_Status": rip_status,
@@ -3888,7 +3942,7 @@ def normalize_priced_card_fields(card_row: dict, priced_res: dict) -> tuple[dict
         "Suggested_List_Price": ask_val,
         "Projected_PSA9": psa9_val,
         "Projected_PSA10": psa10_val,
-        "Last_Priced_At": str(_pick_first_present(pr, ("Last_Priced_At", "priced_at", "cached_at", "updated_at")) or now_iso),
+        "Last_Priced_At": last_priced_iso,
         "Schema_Version": int(pr.get("schema_version") or v2_sub.get("schema_version") or 2),
         "IVal_USD": _safe_pos_float(_pick_first_present(pr, ("ival_usd", "IVal_USD")) or v2_sub.get("ival_usd")),
         "Sold_Low_USD": _safe_pos_float(_pick_first_present(pr, ("sold_low_usd", "Sold_Low_USD")) or v2_cs.get("low_usd")),

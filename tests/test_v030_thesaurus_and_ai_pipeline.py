@@ -106,10 +106,10 @@ def test_negative_search_filters_and_proxy_rotation(isolated_env, monkeypatch: p
 
     valuation_engine.fetch_tier1_sold_listings(prizm_card, transport=mock_transport)
     valuation_engine.fetch_tier2_ebay_browse_floor(prizm_card, transport=mock_transport)
-    assert len(captured_queries) == 2
-    q_map = dict(captured_queries)
-    assert '-"draft picks"' not in q_map["130point"] and '-"collegiate"' not in q_map["130point"]
-    assert '-"draft picks"' in q_map["ebay_browse"] and '-"collegiate"' in q_map["ebay_browse"]
+    q_130 = next(q for s, q in captured_queries if s == "130point")
+    q_browse = next(q for s, q in captured_queries if s == "ebay_browse")
+    assert '-"draft picks"' not in q_130 and '-"collegiate"' not in q_130
+    assert '-"draft picks"' in q_browse and '-"collegiate"' in q_browse
 
     # Proxy rotation honoring health & include_direct_in_rotation
     monkeypatch.setattr(
@@ -120,7 +120,12 @@ def test_negative_search_filters_and_proxy_rotation(isolated_env, monkeypatch: p
     monkeypatch.setattr(
         proxy_manager,
         "select_best_available_proxy",
-        lambda pool, preferred_index=0, **kw: pool[preferred_index % len(pool)],
+        lambda pool, preferred_index=0, **kw: {
+            "has_selection": True,
+            "selected_proxy": pool[preferred_index % len(pool)],
+            "selected_is_direct": False,
+            "available_proxies": list(pool),
+        },
     )
     p1 = valuation_engine._select_proxy_dict()
     p2 = valuation_engine._select_proxy_dict()

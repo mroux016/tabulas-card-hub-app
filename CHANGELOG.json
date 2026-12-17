@@ -3,6 +3,25 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.6",
+      "date": "2026-12-17",
+      "title": "Tier-1 Proxy Unwrap, COMC Sandbox Read-Through, #/150 Print-Run Parsing, Progressive Query Relaxation, AI Grounding & CSV Hygiene",
+      "summary": "Fixes six live sandbox issues discovered in v0.30.0-beta.5: unwraps proxy selection dicts in Tier-1 comp fetchers, adds Prod read-through for COMC discovery & checklists in Sandbox mode, fixes #/150 Print Run parsing and unnumbered parallel print_run_type classification, adds progressive query relaxation + Gemini 4 grounding/token hygiene, cleans Inventory.csv duplicate/nested columns while preserving Shipping_Tier/Cache_TTL_Tier/manual tier overrides, and eliminates startup /api/jobs/live contention, post-rename _C.jpg 404s, and grading fee policy drift.",
+      "sections": {
+        "Bug Fixes": [
+          "Tier-1 Comp Proxy Dict Unwrap (Core/valuation_engine.py): Updated `_select_proxy_dict()` to unwrap `selected_proxy` when `select_best_available_proxy()` returns a selection dict (and return `None` when `selected_is_direct` is `True` or `has_selection` is `False`), eliminating `InvalidURL` errors on 100% of 130point POST and eBay Sold GET requests.",
+          "COMC Sandbox Read-Through & Diagnostic Counts (Core/config.py, Core/scraper_engine.py, Core/comc_rss_engine.py, launch_tabulas_hub.py): Enabled read-only Prod fallback in `get_set_checklists_read_dirs()`, `load_tracked_sets_meta()`, and `get_local_checklist_row_count()` (including `Master_Checklist.csv`) while keeping all SQLite writes strictly in `Sandbox_Data/`, and returned `tracked_sets_scanned`, `active`, `awaiting_checklist`, `awaiting_comc`, `manual_review`, and `errors` from `/api/valuation/comc-feeds/discover`.",
+          "#/150 Print Run Parsing & Unnumbered Parallel Classification (Core/config.py, Core/pricing_policy.py, Core/valuation_engine.py, Core/valuation_ai_pipeline.py): Fixed `format_print_run()` and `extract_print_run_int()` to extract denominators from `#/150`, `/150`, `12/150`, and `1/1`, separated `print_run_type=\"parallel_default\"` for unnumbered `2500` parallels from `\"serial_numbered\"`, included print run in `build_stack_cache_key()`, and prevented `_reconcile_ai_json_with_local_math()` from writing synthetic `2500` defaults onto `Print_Run`.",
+          "Progressive Query Relaxation & AI Deep-Comp Grounding/Token Hygiene (Core/valuation_engine.py, Core/valuation_ai_pipeline.py): Added 3-stage progressive query relaxation (`build_relaxed_comp_search_queries()`) when strict Tier-1/Tier-2 queries return `raw=0` (stripping trailing TCDB sport suffixes, `#` prefixes, `&` punctuation, `Formula 1` <-> `F1`, and long subset tokens while keeping `filter_and_trim_comps()` strict); added explicit `google_search` step counting, `VALUATION_AI` `master.log` diagnostics, `1024px` image cap without random set templates, and compact card identity tool payloads.",
+          "Inventory.csv Column Hygiene & AI Persist Preservation (Core/database.py, cli.py, launch_tabulas_hub.py): Added `sanitize_inventory_csv_columns()` to consolidate duplicate lowercase v2 columns into Title_Case and strip `ai_deep_comp`/nested dicts from `Inventory.csv`; enforced UTC `+00:00` `Last_Priced_At` and preserved `Shipping_Tier`, `Cache_TTL_Tier`, and manual `/api/valuation/v2/apply-tier` overrides across `/api/valuation/ai-deep-comp`.",
+          "Startup Polling Contention, Post-Rename _C.jpg 404 & Grading Fee Transparency (launch_tabulas_hub.py, Core/review_api_helpers.py, Core/pricing_policy.py, App.jsx): Added lock-free `_build_fast_initial_live_jobs_snapshot()` and dedicated `_SET_CHECKLIST_LOAD_LOCK` so `GET /api/jobs/live` and per-set checklist lookups never block on startup `Master_Checklist.csv` pre-warm; guarded `Corners_File`/`corners_url` when `_C.jpg` does not exist on disk; and honored `pricing_policy.json` (`$24.99`/`$34.95`) by default with transparent fee-source metadata in `CompAuditDrawer`."
+        ],
+        "Tests": [
+          "Beta.6 Live Bugfix Regression Suite (tests/test_v030_beta6_live_fixes.py): Added offline/mocked `%TEMP%`-isolated tests covering all six fixes plus updated `tests/test_v030_thesaurus_and_ai_pipeline.py` for real proxy dict shape and Stage-0 query assertions."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.5",
       "date": "2026-12-17",
       "title": "COMC curl_cffi /SearchFeed Transport, Auto-Discovery with Pre-Release Guard, 2D Cross-Ratio Matrix & On-Demand Card-Page Parser",

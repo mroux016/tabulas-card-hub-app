@@ -506,8 +506,9 @@ def build_condition_bucket(card: Mapping[str, Any]) -> str:
 
 def build_stack_cache_key(card: Mapping[str, Any]) -> str:
     """
-    Normalized stack key `(Set, Subset_Parallel, Card_Number, Condition_Bucket, Rip_Status)`
-    so 10 copies of the same card in a batch share 1 valuation lookup.
+    Normalized stack key `(Set, Subset_Parallel, Card_Number, Condition_Bucket, Rip_Status[, PR])`
+    so 10 copies of the same card in a batch share 1 valuation lookup while numbered vs unnumbered
+    copies never collide.
     """
     set_norm = _cfg.norm(_get_field(card, "Set", "set"))
     sub_raw = _get_field(card, "Subset", "Subset_Parallel", "subset").strip("[] ") or "Base"
@@ -516,7 +517,9 @@ def build_stack_cache_key(card: Mapping[str, Any]) -> str:
     cond_bucket = build_condition_bucket(card)
     is_rip, rip_status = detect_rip_card_info(card)
     rip_norm = rip_status.upper() if is_rip else "NA"
-    return f"{set_norm}|{sub_norm}|{num_norm}|{cond_bucket}|{rip_norm}"
+    pr_int = extract_print_run_int(card)
+    base_key = f"{set_norm}|{sub_norm}|{num_norm}|{cond_bucket}|{rip_norm}"
+    return f"{base_key}|PR{pr_int}" if (pr_int is not None and pr_int > 0) else base_key
 
 
 # ==============================================================================
@@ -1135,6 +1138,103 @@ def build_comp_search_query(
     return " ".join(parts).strip()
 
 
+def _relax_set_and_subset_tokens(norm_card: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalizes TCDB set/subset/card# strings for progressive query relaxation."""
+    raw_set = _clean_str(norm_card.get("Set"))
+    cleaned_set = re.sub(
+        r"\s+(?:Racing|Baseball|Basketball|Football|Hockey|Soccer)\b\.?$",
+        "",
+        raw_set,
+        flags=re.IGNORECASE,
+    ).strip()
+    cleaned_set = re.sub(r"\s*&\s*", " ", cleaned_set)
+    cleaned_set = re.sub(r"\s+", " ", cleaned_set).strip()
+
+    f1_set = cleaned_set
+    if re.search(r"\bFormula\s+1\b", cleaned_set, re.IGNORECASE):
+        f1_set = re.sub(r"\bFormula\s+1\b", "F1", cleaned_set, flags=re.IGNORECASE)
+    elif re.search(r"\bF1\b", cleaned_set, re.IGNORECASE):
+        f1_set = re.sub(r"\bF1\b", "Formula 1", cleaned_set, flags=re.IGNORECASE)
+
+    raw_num = _clean_str(norm_card.get("Card_Number") or norm_card.get("Card Number")).lstrip("#").strip()
+    raw_sub = _clean_str(norm_card.get("Subset") or norm_card.get("Subset_Parallel")).strip("[] ")
+    is_base = not raw_sub or raw_sub.lower() in ("base", "base set")
+    clean_sub = "" if is_base else re.sub(r"\s+", " ", re.sub(r"\s*&\s*", " ", raw_sub)).strip()
+
+    compact_sub = ""
+    if clean_sub:
+        sub_words = clean_sub.split()
+        if len(sub_words) >= 3:
+            kept = [
+                w
+                for w in sub_words
+                if w.lower() not in ("refractor", "parallel", "foil", "prizm", "prism", "flag", "edition", "insert")
+            ]
+            compact_sub = " ".join(kept[:2]) if kept else " ".join(sub_words[:2])
+        else:
+            compact_sub = clean_sub
+
+    return {
+        "cleaned_set": cleaned_set or raw_set,
+        "f1_set": f1_set or cleaned_set or raw_set,
+        "bare_num": raw_num,
+        "clean_sub": clean_sub,
+        "compact_sub": compact_sub,
+    }
+
+
+def build_relaxed_comp_search_queries(
+    card: Mapping[str, Any],
+    *,
+    include_negatives: bool = True,
+    checklist_subsets: Optional[Sequence[str]] = None,
+) -> list[str]:
+    """
+    Generates up to 3 progressively relaxed search queries when the strict Stage-0 query
+    returns `raw=0` (e.g., TCDB trailing sport suffixes, `#` prefixes, `&` punctuation,
+    `Formula 1` <-> `F1`, or long multi-word subset titles).
+    Downstream `filter_and_trim_comps()` still strictly vets every returned candidate.
+    """
+    norm_card = normalize_card_input(card)
+    strict_q = build_comp_search_query(
+        norm_card,
+        include_negatives=include_negatives,
+        checklist_subsets=checklist_subsets,
+    )
+    toks = _relax_set_and_subset_tokens(norm_card)
+    player = _clean_str(norm_card.get("Player"))
+    pr = extract_print_run_int(norm_card)
+    pr_tok = ("1/1" if pr == 1 else f"/{pr}") if pr else ""
+
+    grade_tok = ""
+    if is_card_graded(norm_card):
+        comp = canonicalize_grading_company(_get_field(norm_card, "Grading_Company"))
+        grade = clean_grade_string(_get_field(norm_card, "Graded_Grade"), company=comp)
+        if comp and grade:
+            grade_tok = f"{comp} {grade}"
+
+    neg_all = build_negative_keywords(norm_card, checklist_subsets=checklist_subsets) if include_negatives else []
+    core_negs = [n for n in neg_all if n in ("-lot", "-reprint", "-digital", "-break", "-box", "-pack")]
+
+    def _join(parts_in: list[str]) -> str:
+        return " ".join(p for p in parts_in if p).strip()
+
+    stage1 = _join([toks["cleaned_set"], player, toks["bare_num"], toks["clean_sub"], pr_tok, grade_tok, *neg_all])
+    stage2_set = toks["f1_set"] if toks["f1_set"] != toks["cleaned_set"] else toks["cleaned_set"]
+    stage2 = _join([stage2_set, player, toks["bare_num"], toks["compact_sub"], pr_tok, grade_tok, *core_negs])
+    stage3 = _join([toks["f1_set"], player, toks["bare_num"], pr_tok, grade_tok, *core_negs])
+
+    out: list[str] = []
+    seen = {strict_q}
+    for cand in (stage1, stage2, stage3):
+        if cand and cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+        if len(out) >= 3:
+            break
+    return out
+
+
 def _parse_sold_html_snippets(raw_html: str) -> list[dict[str, Any]]:
     """Extracts listing title, pure item price, shipping price, sale date, and URL from 130point / eBay sold HTML."""
     if not raw_html:
@@ -1208,19 +1308,33 @@ def _select_proxy_dict() -> Optional[dict[str, str]]:
             require_images=False,
             include_direct=include_direct,
         )
-        if not chosen or is_direct_proxy(chosen):
+        if isinstance(chosen, Mapping):
+            if not chosen.get("has_selection") or bool(chosen.get("selected_is_direct")):
+                return None
+            chosen_url = str(chosen.get("selected_proxy") or "").strip()
+        elif isinstance(chosen, str):
+            chosen_url = chosen.strip()
+        else:
             return None
-        norm_url = normalize_proxy_url(chosen)
+        if not chosen_url or is_direct_proxy(chosen_url):
+            return None
+        norm_url = normalize_proxy_url(chosen_url)
         if norm_url:
             return {"http": norm_url, "https": norm_url}
     except Exception:
         try:
+            from Core.proxy_manager import is_direct_proxy, normalize_proxy_url
+
             settings = _cfg.load_scraper_settings()
             pool = settings.get("scraper_proxy_pool") or []
             if pool:
                 first = str(pool[0]).strip()
-                if first:
-                    return {"http": first, "https": first}
+                if first and not is_direct_proxy(first):
+                    norm_first = normalize_proxy_url(first)
+                    if norm_first:
+                        return {"http": norm_first, "https": norm_first}
+                    if first.startswith(("http://", "https://", "socks")):
+                        return {"http": first, "https": first}
         except Exception:
             pass
     return None
@@ -1262,24 +1376,19 @@ def fetch_tier1_sold_listings(
     card: Mapping[str, Any],
     *,
     transport: Optional[Callable[..., Any]] = None,
+    allow_relaxation: bool = True,
 ) -> list[dict[str, Any]]:
-    """Tier 1: 130point / eBay Sold completed listings fetcher with injectable `transport`."""
+    """Tier 1: 130point / eBay Sold completed listings fetcher with injectable `transport` and progressive query relaxation."""
     if _is_isolated_no_network_mode(transport):
         return []
 
     norm_card = normalize_card_input(card)
     query_130 = build_comp_search_query(norm_card, include_negatives=False)
     query_ebay = build_comp_search_query(norm_card, include_negatives=True)
-    req = {
-        "source": "130point",
-        "method": "POST",
-        "url": "https://back.130point.com/sales/",
-        "query": query_130,
-        "card": norm_card,
-        "data": {"query": query_130, "type": "2", "subcat": "-1"},
-    }
-    if transport is not None:
-        resp = transport(req)
+    relaxed_130 = build_relaxed_comp_search_queries(norm_card, include_negatives=False) if allow_relaxation else []
+    relaxed_ebay = build_relaxed_comp_search_queries(norm_card, include_negatives=True) if allow_relaxation else []
+
+    def _parse_transport_resp(resp: Any) -> list[dict[str, Any]]:
         if isinstance(resp, list):
             return [dict(x) for x in resp if isinstance(x, Mapping)]
         if isinstance(resp, Mapping):
@@ -1290,40 +1399,71 @@ def fetch_tier1_sold_listings(
                 return _parse_sold_html_snippets(resp["html"])
         return []
 
+    if transport is not None:
+        for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
+            req = {
+                "source": "130point",
+                "method": "POST",
+                "url": "https://back.130point.com/sales/",
+                "query": q_try,
+                "relax_stage": stage_idx,
+                "card": norm_card,
+                "data": {"query": q_try, "type": "2", "subcat": "-1"},
+            }
+            parsed = _parse_transport_resp(transport(req))
+            if parsed:
+                return parsed
+        return []
+
     proxies = _select_proxy_dict()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "text/html,application/json,*/*;q=0.8",
     }
-    try:
-        r = requests.post(req["url"], data=req["data"], headers=headers, proxies=proxies, timeout=10.0)
-        parsed = _parse_sold_html_snippets(r.text) if (r.status_code == 200 and r.text) else []
-        _log_valuation_event(
-            f"Tier1 130point POST status={r.status_code} raw_candidates={len(parsed)} query={query_130!r}",
-            level="INFO" if r.status_code == 200 else "WARN",
-        )
-        if parsed:
-            return parsed
-    except Exception as exc:
-        _log_valuation_event(
-            f"Tier1 130point POST error={type(exc).__name__}: {exc} query={query_130!r}",
-            level="WARN",
-        )
+    for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
+        try:
+            r = requests.post(
+                "https://back.130point.com/sales/",
+                data={"query": q_try, "type": "2", "subcat": "-1"},
+                headers=headers,
+                proxies=proxies,
+                timeout=10.0,
+            )
+            parsed = _parse_sold_html_snippets(r.text) if (r.status_code == 200 and r.text) else []
+            _log_valuation_event(
+                f"Tier1 130point POST status={r.status_code} raw_candidates={len(parsed)} relax_stage={stage_idx} query={q_try!r}",
+                level="INFO" if r.status_code == 200 else "WARN",
+            )
+            if parsed:
+                return parsed
+            if r.status_code != 200:
+                break
+        except Exception as exc:
+            _log_valuation_event(
+                f"Tier1 130point POST error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
+                level="WARN",
+            )
+            break
 
-    try:
-        ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query_ebay)}&LH_Sold=1&LH_Complete=1&_ipg=60"
-        r2 = requests.get(ebay_url, headers=headers, proxies=proxies, timeout=10.0)
-        parsed_ebay = _parse_sold_html_snippets(r2.text) if (r2.status_code == 200 and r2.text) else []
-        _log_valuation_event(
-            f"Tier1 eBay Sold GET status={r2.status_code} raw_candidates={len(parsed_ebay)} query={query_ebay!r}",
-            level="INFO" if r2.status_code == 200 else "WARN",
-        )
-        return parsed_ebay
-    except Exception as exc:
-        _log_valuation_event(
-            f"Tier1 eBay Sold GET error={type(exc).__name__}: {exc} query={query_ebay!r}",
-            level="WARN",
-        )
+    for stage_idx, q_try in enumerate([query_ebay, *relaxed_ebay]):
+        try:
+            ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(q_try)}&LH_Sold=1&LH_Complete=1&_ipg=60"
+            r2 = requests.get(ebay_url, headers=headers, proxies=proxies, timeout=10.0)
+            parsed_ebay = _parse_sold_html_snippets(r2.text) if (r2.status_code == 200 and r2.text) else []
+            _log_valuation_event(
+                f"Tier1 eBay Sold GET status={r2.status_code} raw_candidates={len(parsed_ebay)} relax_stage={stage_idx} query={q_try!r}",
+                level="INFO" if r2.status_code == 200 else "WARN",
+            )
+            if parsed_ebay:
+                return parsed_ebay
+            if r2.status_code != 200:
+                break
+        except Exception as exc:
+            _log_valuation_event(
+                f"Tier1 eBay Sold GET error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
+                level="WARN",
+            )
+            break
     return []
 
 
@@ -1332,10 +1472,12 @@ def fetch_tier2_ebay_browse_floor(
     *,
     transport: Optional[Callable[..., Any]] = None,
     checklist_subsets: Optional[Sequence[str]] = None,
+    allow_relaxation: bool = True,
 ) -> dict[str, Any]:
     """
     Tier 2: Official eBay Browse API (`OAuth2 client_credentials`) active BIN floor,
-    supply count, and accepted active listings (`active_listings`).
+    supply count, and accepted active listings (`active_listings`) with progressive
+    query relaxation when strict Stage-0 returns `raw=0`.
     Activates automatically when `EBAY_CLIENT_ID` and `EBAY_CLIENT_SECRET` exist in `secret_vault`.
     """
     cid = _vault.get_secret("EBAY_CLIENT_ID")
@@ -1345,65 +1487,85 @@ def fetch_tier2_ebay_browse_floor(
     if _is_isolated_no_network_mode(transport):
         return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
 
-    query = build_comp_search_query(card, include_negatives=True, checklist_subsets=checklist_subsets)
-    http_status: Any = 200
-    if transport is not None:
-        resp = transport(
-            {
-                "source": "ebay_browse",
-                "method": "GET",
-                "url": _market_engine.EBAY_BROWSE_SEARCH_URL,
-                "query": query,
-                "card": normalize_card_input(card),
-            }
+    strict_query = build_comp_search_query(card, include_negatives=True, checklist_subsets=checklist_subsets)
+    queries_to_try = [strict_query]
+    if allow_relaxation:
+        queries_to_try.extend(
+            build_relaxed_comp_search_queries(card, include_negatives=True, checklist_subsets=checklist_subsets)
         )
-        items = []
-        if isinstance(resp, Mapping):
-            if resp.get("status_code") is not None:
-                http_status = resp.get("status_code")
-            items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
-        elif isinstance(resp, list):
-            items = resp
-        candidates: list[dict[str, Any]] = []
-        for it in items:
-            if not isinstance(it, Mapping):
-                continue
-            p_val = it.get("item_price")
-            if p_val is None and isinstance(it.get("price"), Mapping):
-                p_val = it["price"].get("value")
-            elif p_val is None:
-                p_val = it.get("price")
-            ship_val = _market_engine.extract_ebay_item_shipping_cost(it)
-            candidates.append(
+
+    norm_card = normalize_card_input(card)
+    http_status: Any = 200
+    candidates: list[dict[str, Any]] = []
+    used_query = strict_query
+    used_stage = 0
+
+    for stage_idx, q_try in enumerate(queries_to_try):
+        used_query = q_try
+        used_stage = stage_idx
+        if transport is not None:
+            resp = transport(
                 {
-                    "title": it.get("title", ""),
-                    "item_price": p_val,
-                    "shipping_price": ship_val,
-                    "url": it.get("itemWebUrl") or it.get("url") or "",
+                    "source": "ebay_browse",
+                    "method": "GET",
+                    "url": _market_engine.EBAY_BROWSE_SEARCH_URL,
+                    "query": q_try,
+                    "relax_stage": stage_idx,
+                    "card": norm_card,
                 }
             )
-    else:
-        br = _market_engine.search_ebay_browse_active(query, limit=25)
-        http_status = br.get("status_code") or (200 if br.get("ok") else "err")
-        if not br.get("ok"):
-            _log_valuation_event(
-                f"Tier2 eBay Browse status={http_status} raw=0 accepted=0 vetoed=0 error={br.get('error') or 'failed'}",
-                level="WARN",
-            )
-            return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
-        candidates = [
-            {
-                "title": it.get("title", ""),
-                "item_price": it.get("item_price"),
-                "shipping_price": it.get("shipping_price", 0.0),
-                "url": it.get("url", ""),
-            }
-            for it in (br.get("items") or [])
-        ]
+            items = []
+            if isinstance(resp, Mapping):
+                if resp.get("status_code") is not None:
+                    http_status = resp.get("status_code")
+                items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
+            elif isinstance(resp, list):
+                items = resp
+            stage_cands: list[dict[str, Any]] = []
+            for it in items:
+                if not isinstance(it, Mapping):
+                    continue
+                p_val = it.get("item_price")
+                if p_val is None and isinstance(it.get("price"), Mapping):
+                    p_val = it["price"].get("value")
+                elif p_val is None:
+                    p_val = it.get("price")
+                ship_val = _market_engine.extract_ebay_item_shipping_cost(it)
+                stage_cands.append(
+                    {
+                        "title": it.get("title", ""),
+                        "item_price": p_val,
+                        "shipping_price": ship_val,
+                        "url": it.get("itemWebUrl") or it.get("url") or "",
+                    }
+                )
+            candidates = stage_cands
+            if candidates:
+                break
+        else:
+            br = _market_engine.search_ebay_browse_active(q_try, limit=25)
+            http_status = br.get("status_code") or (200 if br.get("ok") else "err")
+            if not br.get("ok"):
+                _log_valuation_event(
+                    f"Tier2 eBay Browse status={http_status} raw=0 accepted=0 vetoed=0 relax_stage={stage_idx} error={br.get('error') or 'failed'}",
+                    level="WARN",
+                )
+                return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
+            candidates = [
+                {
+                    "title": it.get("title", ""),
+                    "item_price": it.get("item_price"),
+                    "shipping_price": it.get("shipping_price", 0.0),
+                    "url": it.get("url", ""),
+                }
+                for it in (br.get("items") or [])
+            ]
+            if candidates:
+                break
 
     accepted, vetoed = filter_and_trim_comps(card, candidates)
     _log_valuation_event(
-        f"Tier2 eBay Browse status={http_status} raw={len(candidates)} accepted={len(accepted)} vetoed={len(vetoed)}",
+        f"Tier2 eBay Browse status={http_status} raw={len(candidates)} accepted={len(accepted)} vetoed={len(vetoed)} relax_stage={used_stage} query={used_query!r}",
         level="INFO" if (accepted or not candidates) else "WARN",
     )
     if not accepted:

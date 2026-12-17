@@ -2188,6 +2188,7 @@ def _get_cached_inventory_records() -> list[dict]:
         )
 
 
+_SET_CHECKLIST_LOAD_LOCK = threading.RLock()
 _INV_DF_MEM_CACHE: dict[str, Any] = {"path": "", "mtime": -1.0, "df": None}
 _COMPLETION_RESP_CACHE: dict[tuple, dict] = {}
 _PURCHASE_PLANNER_CACHE: dict[tuple, dict] = {}
@@ -2988,7 +2989,7 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
                 if cached is not None and cached[0] == mt_ns:
                     _CHK_SET_CACHE.move_to_end(key)
                     return cached[1], mt_ns
-            with _db._CHECKLIST_LOAD_LOCK:
+            with _SET_CHECKLIST_LOAD_LOCK:
                 with _MEM_CACHE_LOCK:
                     cached = _CHK_SET_CACHE.get(key)
                     if cached is not None and cached[0] == mt_ns:
@@ -4659,15 +4660,101 @@ def _build_empty_lanes_snapshot() -> dict:
 _LIVE_JOBS_SNAPSHOT_PAIR: Optional[dict] = None
 
 
+def _build_fast_initial_live_jobs_snapshot() -> dict:
+    """
+    Lock-free, non-blocking initial `/api/jobs/live` snapshot (<1ms) used while
+    the background refresher thread is warming `_LIVE_JOBS_SNAPSHOT_PAIR`.
+    Never imports `cli`, never reads disk state files, and never contends on
+    `_CACHE_PREWARM_LOCK`, `_MEM_CACHE_LOCK`, or `_CHECKLIST_LOAD_LOCK`.
+    """
+    import sys as _sys
+
+    jobs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    try:
+        ms_mod = _sys.modules.get("Core.maintenance_scheduler")
+        if ms_mod is not None and hasattr(ms_mod, "get_active_background_tasks"):
+            for bg in ms_mod.get_active_background_tasks(include_recent_seconds=60.0) or []:
+                if not isinstance(bg, dict):
+                    continue
+                rid = str(bg.get("run_id") or bg.get("task_id") or "")
+                if not rid or rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                st_raw = str(bg.get("status") or "RUNNING").strip().upper()
+                st_norm = {
+                    "RUNNING": "running",
+                    "COMPLETED": "completed",
+                    "FAILED": "failed",
+                    "DEFERRED": "completed",
+                }.get(st_raw, st_raw.lower())
+                cur_v = int(bg.get("current") or 0)
+                tot_v = max(1, int(bg.get("total") or 1))
+                pct_v = float(bg.get("percent") or (100.0 if st_norm == "completed" else 0.0))
+                jobs.append({
+                    "job_id": rid,
+                    "lane": rid,
+                    "job_type": str(bg.get("job_type") or bg.get("task_id") or "background"),
+                    "title": str(bg.get("title") or bg.get("process_name") or rid),
+                    "icon": str(bg.get("job_icon") or "🛠️"),
+                    "status": st_norm,
+                    "stage": str(bg.get("detail") or ""),
+                    "completed": cur_v,
+                    "total": tot_v,
+                    "percent": round(pct_v, 1),
+                    "elapsed_seconds": int(bg.get("elapsed_seconds") or 0),
+                    "updated_at": str(bg.get("updated_at") or ""),
+                    "is_background": True,
+                    "source": "background",
+                    "recent_logs": [str(x) for x in (bg.get("logs") or [])[-50:]],
+                })
+    except Exception:
+        pass
+    try:
+        for it in _get_active_inline_tasks() or []:
+            if not isinstance(it, dict):
+                continue
+            tid = str(it.get("task_id") or "")
+            if not tid or tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            st_raw = str(it.get("status") or "RUNNING").strip().upper()
+            st_norm = "running" if st_raw == "RUNNING" else ("failed" if st_raw == "FAILED" else "completed")
+            jobs.append({
+                "job_id": tid,
+                "lane": tid,
+                "job_type": str(it.get("job_type") or "inline_task"),
+                "title": str(it.get("title") or tid),
+                "icon": str(it.get("icon") or "⚙️"),
+                "status": st_norm,
+                "stage": str(it.get("current_item") or it.get("detail") or ""),
+                "completed": int(it.get("current") or 0),
+                "total": max(1, int(it.get("total") or 1)),
+                "percent": round(float(it.get("percent") or 0.0), 1),
+                "elapsed_seconds": int(it.get("elapsed_seconds") or 0),
+                "updated_at": str(it.get("updated_at") or ""),
+                "is_background": True,
+                "source": "inline",
+                "recent_logs": [str(x) for x in (it.get("logs") or [])[-50:]],
+            })
+    except Exception:
+        pass
+    active_id = next((j["job_id"] for j in jobs if j.get("status") == "running"), None)
+    return {
+        "ok": True,
+        "revision": f"fast-{len(jobs)}-{active_id or 'idle'}",
+        "active_job_id": active_id,
+        "jobs": jobs,
+    }
+
+
 def get_cached_live_jobs_snapshot() -> dict:
     """Returns the latest non-blocking RAM snapshot of `/api/jobs/live`."""
     snap = _LIVE_JOBS_SNAPSHOT_PAIR
     if isinstance(snap, dict):
         return snap
-    from Core.health_checks import build_live_jobs
-
-    built = build_live_jobs()
-    return built
+    _LANES_REFRESH_WAKE.set()
+    return _build_fast_initial_live_jobs_snapshot()
 
 
 def _collect_live_lanes_snapshot_once() -> tuple[str, dict]:
@@ -8902,8 +8989,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         if keep_rec is not None:
                             in_df.at[idx_r, "Rec_Sale_Price"] = keep_rec
 
+                from Core.database import sanitize_inventory_csv_columns
+
                 synced_df, renamed_cnt = sync_inventory_copy_numbers_and_files(in_df, previous_inv_df=prev_df)
-                saved_df = save_inventory_df(synced_df)
+                saved_df = save_inventory_df(sanitize_inventory_csv_columns(synced_df))
                 with _MEM_CACHE_LOCK:
                     _INV_MEM_CACHE["mtime"] = -1.0
             self._send_json({"success": True, "count": len(saved_df), "renamedFiles": renamed_cnt, "rows": saved_df.to_dict(orient="records")})
@@ -14471,6 +14560,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 local_math = dict(pipe_res.get("local_math") or {})
                 ai_out = dict(pipe_res.get("ai_output") or {})
                 usage_d = dict(pipe_res.get("usage") or {})
+                from Core.valuation_engine import classify_cache_ttl_tier as _classify_ttl
+
+                _ttl_tier_ai, _ = _classify_ttl(
+                    card_in,
+                    market_value=float(local_math.get("fmv_usd") or 0.0),
+                    policy=pol,
+                )
+                _fees_ai = local_math.get("fees") if isinstance(local_math.get("fees"), dict) else {}
+                _ship_tier_ai = str(
+                    _fees_ai.get("shipping_tier") or card_in.get("Shipping_Tier") or ""
+                ).strip()
                 ai_d = {
                     "ok": bool(pipe_res.get("ok", True)),
                     "status": str(pipe_res.get("status") or "completed"),
@@ -14479,6 +14579,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "thinking_level": thinking_level,
                     "interaction_id": str(pipe_res.get("interaction_id") or ""),
                     "usage": usage_d,
+                    "grounding_queries": _safe_int(usage_d.get("grounding_queries"), 0),
                     "cached_tokens": _safe_int(usage_d.get("cached_tokens"), 0),
                     "input_tokens": _safe_int(usage_d.get("input_tokens"), 0),
                     "cached_hit_rate_pct": float(pipe_res.get("cached_hit_rate_pct") or 0.0),
@@ -14488,6 +14589,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "rationale": str(ai_out.get("comp_audit_notes") or ""),
                     "Comp_Source": f"🧠 AI ({model_id})",
                     "Valuation_Source": f"🧠 AI ({model_id})",
+                    "Shipping_Tier": _ship_tier_ai,
+                    "Cache_TTL_Tier": str(card_in.get("Cache_TTL_Tier") or _ttl_tier_ai).strip(),
                     "v2_valuation": local_math,
                     **local_math,
                     "Market_Value": local_math.get("fmv_usd"),
@@ -14536,6 +14639,33 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 csv_u, ext_u = _cli_mod.normalize_priced_card_fields(card_in, ai_d)
                 updated_skus: list[str] = []
 
+                existing_tier_ovr = str(
+                    (existing_audit.get("applied_tier") if model_id in SUPPORTED_V2_AI_MODELS else "")
+                    or card_in.get("applied_tier")
+                    or ""
+                ).strip()
+                has_manual_tier_ovr = bool(existing_tier_ovr or card_in.get("manual_tier_override"))
+                preserved_tier_override = False
+                if has_manual_tier_ovr and not bool(payload.get("overwrite_tier_override", False)):
+                    prev_rec_s = str(
+                        card_in.get("applied_tier_price")
+                        or card_in.get("Rec_Sale_Price")
+                        or card_in.get("Suggested_List_Price")
+                        or ""
+                    ).strip()
+                    try:
+                        prev_rec_f = round(float(prev_rec_s.replace("$", "").replace(",", "")), 2)
+                    except Exception:
+                        prev_rec_f = 0.0
+                    if prev_rec_f > 0.0:
+                        csv_u["Rec_Sale_Price"] = f"{prev_rec_f:.2f}"
+                        ext_u["Suggested_List_Price"] = prev_rec_f
+                        if existing_tier_ovr:
+                            ext_u["applied_tier"] = existing_tier_ovr
+                        ext_u["applied_tier_price"] = prev_rec_f
+                        ext_u["manual_tier_override"] = True
+                        preserved_tier_override = True
+
                 if persist_flag and sku_s and ai_d.get("ok", True) is not False and csv_u.get("Raw_Price"):
                     if source_kind == "batch" and resolved_batch:
                         b_dir = BATCHES_DIR / resolved_batch
@@ -14571,13 +14701,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             _bump_revision("batches")
                     elif source_kind == "inventory" and INVENTORY_FILE.exists():
                         import pandas as pd
+                        from Core.database import sanitize_inventory_csv_columns
 
                         inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
                         with interprocess_file_lock(inv_lock):
                             df_i = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
+                            df_i = sanitize_inventory_csv_columns(df_i)
                             for i_r, r_i in df_i.iterrows():
                                 if str(r_i.get("SKU") or "").strip() == sku_s:
                                     for ck, cv in csv_u.items():
+                                        if ck == "ai_deep_comp":
+                                            continue
                                         if ck in df_i.columns:
                                             df_i.at[i_r, ck] = str(cv)
                                     updated_skus.append(sku_s)
@@ -14605,6 +14739,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "batch_name": resolved_batch or b_name,
                         "model_id": model_id,
                         "thinking_level": thinking_level,
+                        "preserved_tier_override": preserved_tier_override,
                         "analysis": ai_d,
                         **ai_d,
                         **csv_u,
@@ -14685,8 +14820,28 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 updated_csv = True
                         if updated_csv:
                             atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
+                        meta_p = b_dir / "batch_items_metadata.json"
+                        try:
+                            fm_t: dict[str, dict] = {}
+                            if meta_p.is_file():
+                                rm_t = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                                if isinstance(rm_t, dict):
+                                    fm_t = {str(k).strip(): dict(v) for k, v in rm_t.items() if isinstance(v, dict)}
+                            cur_mt = dict(fm_t.get(sku_s) or {})
+                            cur_mt.update({
+                                "applied_tier": canon_tier,
+                                "applied_tier_price": applied_price,
+                                "manual_tier_override": True,
+                                "Suggested_List_Price": applied_price,
+                            })
+                            fm_t[sku_s] = cur_mt
+                            atomic_write_text(meta_p, json.dumps(fm_t, indent=2, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
                     _bump_revision("batches")
             elif source_kind == "inventory" and INVENTORY_FILE.exists():
+                import cli as _cli_mod
+
                 with interprocess_file_lock(INVENTORY_FILE.with_suffix(".csv.lock")):
                     df_i = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
                     if "Rec_Sale_Price" not in df_i.columns:
@@ -14697,6 +14852,17 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             updated_csv = True
                     if updated_csv:
                         atomic_write_text(INVENTORY_FILE, df_i.to_csv(index=False), encoding="utf-8-sig")
+                _cli_mod.upsert_inventory_valuation_meta(
+                    {
+                        sku_s: {
+                            "applied_tier": canon_tier,
+                            "applied_tier_price": applied_price,
+                            "manual_tier_override": True,
+                            "Suggested_List_Price": applied_price,
+                        }
+                    },
+                    _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                )
                 with _MEM_CACHE_LOCK:
                     _INV_MEM_CACHE["mtime"] = -1.0
                 _bump_revision("inventory")
@@ -15425,6 +15591,8 @@ def launch_zero_node_python_react_server(
         },
     )
 
+    # Start live-lanes/jobs snapshot refresher before pre-warm so /api/jobs/live is non-blocking from t=0
+    _ensure_lanes_snapshot_refresher_started()
     # Pre-warm Master Checklist, Set Directory, Inventory & Vendor JS caches asynchronously while window opens
     _start_background_cache_prewarm()
     _start_background_vendor_js_prewarm()

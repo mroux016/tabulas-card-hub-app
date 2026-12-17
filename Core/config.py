@@ -1400,15 +1400,27 @@ def norm(val) -> str:
 
 
 def format_print_run(val) -> str:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return ""
     s = strip_accents(str(val)).strip().replace(",", "")
-    if not s or s.lower() in ("0", "-", "n/a", "none", "nan"):
+    if not s or s.lower() in ("0", "-", "n/a", "none", "nan", "null", "unnumbered", "#/", "/"):
         return ""
     if s == "1/1" or s == "1":
         return "1"
-    m = re.search(r"(\d+)", s)
-    return str(int(m.group(1))) if m else ""
+    m_slash = re.search(r"(?:\d+\s*)?/\s*(\d+)", s)
+    if m_slash:
+        denom = int(m_slash.group(1))
+        return str(denom) if denom > 0 else ""
+    m_plain = re.fullmatch(r"#?\s*(\d+)", s)
+    if m_plain:
+        num = int(m_plain.group(1))
+        return str(num) if num > 0 else ""
+    if "/" not in s:
+        m = re.search(r"(\d+)", s)
+        if m:
+            num = int(m.group(1))
+            return str(num) if num > 0 else ""
+    return ""
 
 
 def sanitize_filename_part(val) -> str:
@@ -2888,13 +2900,16 @@ def get_set_checklists_read_dirs(sandbox_root: Optional[Path] = None) -> list[Pa
     Returns ordered directories to search for per-set checklist CSVs.
     In sandbox mode: `[Sandbox Set_Checklists, Prod Set_Checklists]` (deduplicated).
     """
-    prod_d = Path(globals().get("SET_CHECKLISTS_DIR") or SET_CHECKLISTS_DIR)
+    cur_d = Path(globals().get("SET_CHECKLISTS_DIR") or SET_CHECKLISTS_DIR)
     if not is_sandbox_write_redirect_active():
-        return [prod_d]
-    sb_d = resolve_sandbox_write_path(prod_d, sandbox_root=sandbox_root)
-    if sb_d != prod_d:
-        return [sb_d, prod_d]
-    return [prod_d]
+        return [cur_d]
+    sb_d = resolve_sandbox_write_path(cur_d, sandbox_root=sandbox_root)
+    prod_d = get_prod_fallback_path(sb_d, const_name="SET_CHECKLISTS_DIR")
+    out: list[Path] = []
+    for cand in (sb_d, cur_d, prod_d):
+        if cand is not None and cand not in out:
+            out.append(cand)
+    return out
 
 
 def get_reference_templates_read_dirs(sandbox_root: Optional[Path] = None) -> list[Path]:

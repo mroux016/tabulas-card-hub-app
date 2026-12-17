@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.5";
+const APP_VERSION = "0.30.0-beta.6";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -6346,7 +6346,7 @@ function GuidedReviewCardItem({
         scanFrontUrl={displayFrontUrl}
         scanBackUrl={displayBackUrl}
         cornersUrl={
-          !isCardGradedRow(card) && (card.corners_url || card.Corners_File)
+          !isCardGradedRow(card) && card.has_corners_file !== false && (card.corners_url || (card.corners_url === undefined && card.Corners_File && (card.corners_mtime_ns === undefined || card.corners_mtime_ns > 0)))
             ? appendVersionQueryParam(
                 card.corners_url
                   ? toAbsoluteHubUrl(card.corners_url)
@@ -23677,9 +23677,15 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                   <div className="text-[10px] text-slate-400 font-sans">Proj. PSA 10</div>
                   <div className="text-emerald-300 font-bold">${safeNum(grading.projected_psa10 ?? grading.PSA_10_Price, 0).toFixed(2)}</div>
                 </div>
-                <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
+                <div
+                  className="bg-slate-900/90 rounded-lg p-2 border border-slate-800"
+                  title={`PSA: $${safeNum(grading.grading_fee_psa, 24.99).toFixed(2)} (${grading.grading_tier_psa || 'Policy'}) | BGS: $${safeNum(grading.grading_fee_bgs, 34.95).toFixed(2)} (${grading.grading_tier_bgs || 'Policy'}) | Policy defaults: PSA $${safeNum(grading.policy_fee_psa, 24.99).toFixed(2)} / BGS $${safeNum(grading.policy_fee_bgs, 34.95).toFixed(2)}`}
+                >
                   <div className="text-[10px] text-slate-400 font-sans">PSA Fee</div>
                   <div className="text-rose-300 font-bold">${safeNum(grading.grading_fee_psa, 24.99).toFixed(2)}</div>
+                  <div className="text-[9px] text-slate-500 font-sans truncate">
+                    {grading.grading_fee_source === 'dugout_vault_tier' ? `Tier: ${grading.grading_tier_psa || 'Live'}` : 'Policy'}
+                  </div>
                 </div>
                 <div className="bg-slate-900/90 rounded-lg p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400 font-sans">Gem Rate</div>

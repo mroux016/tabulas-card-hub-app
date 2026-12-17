@@ -2,6 +2,18 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.6] — 2026-12-17 — Tier-1 Proxy Unwrap, COMC Sandbox Read-Through, #/150 Print-Run Parsing, Progressive Query Relaxation, AI Grounding & CSV Hygiene
+
+### Bug Fixes
+- **Tier-1 Comp Proxy Dict Unwrap (`Core/valuation_engine.py`)**: Updated `_select_proxy_dict()` to unwrap `selected_proxy` from the dict returned by `select_best_available_proxy()` (returning `None` for Direct or unselected results), fixing `InvalidURL` on 130point & eBay Sold requests.
+- **COMC Sandbox Read-Through (`Core/config.py`, `Core/scraper_engine.py`, `Core/comc_rss_engine.py`)**: Enabled read-only Prod fallback for `tracked_sets.json`, `Set_Checklists/`, and `Master_Checklist.csv` in Sandbox mode while keeping all SQLite writes in `Sandbox_Data/`, and added diagnostic counts (`tracked_sets_scanned`, `active`, `awaiting_checklist`, `awaiting_comc`, `manual_review`, `errors`) to `/api/valuation/comc-feeds/discover`.
+- **`#/150` Print Run Parsing & Unnumbered Parallel Classification (`Core/config.py`, `Core/pricing_policy.py`, `Core/valuation_engine.py`, `Core/valuation_ai_pipeline.py`)**: Parsed `#/150`, `/150`, `12/150`, and `1/1` denominators accurately, classified unnumbered `2500` parallels as `parallel_default` instead of `serial_numbered`, added print run to `build_stack_cache_key()`, and prevented AI reconciliation from persisting synthetic `2500` defaults onto `Print_Run`.
+- **Progressive Query Relaxation & AI Grounding/Token Hygiene (`Core/valuation_engine.py`, `Core/valuation_ai_pipeline.py`)**: Retries up to 3 progressively relaxed queries when Tier-1/Tier-2 strict queries return `raw=0` (with strict `filter_and_trim_comps()` gating), counts `google_search_call` steps, logs `VALUATION_AI` diagnostics, and trims image/tool context bloat.
+- **`Inventory.csv` Column Hygiene & Field Preservation (`Core/database.py`, `cli.py`, `launch_tabulas_hub.py`)**: Consolidated duplicate lowercase v2 columns to Title_Case, stripped `ai_deep_comp`/nested dicts from `Inventory.csv`, enforced UTC `+00:00` `Last_Priced_At`, and preserved `Shipping_Tier`, `Cache_TTL_Tier`, and manual tier overrides across AI Deep-Comp runs.
+- **Startup Polling, `_C.jpg` 404 Guard & Grading Fee Transparency (`launch_tabulas_hub.py`, `Core/review_api_helpers.py`, `Core/pricing_policy.py`, `App.jsx`)**: Made `/api/jobs/live` and per-set checklist reads non-blocking during startup pre-warm, prevented broken `_C.jpg` requests after deferred renames when no corner sheet exists, and honored `pricing_policy.json` grading fees by default with transparent fee-source labels in `CompAuditDrawer`.
+
+---
+
 ## [v0.30.0-beta.1] — 2026-12-16 — Valuation Engine v2 (Phases 1–4): Multi-Source Comps, SlabSquatch ETL & Watcher, Position-Locked Player Thesaurus, Gemini 4 Hydrogen/Neon Pipeline, REST API, Settings Backup, Classic-Runtime React UI & Edge-Case Benchmark Suite
 
 ### Features & Improvements

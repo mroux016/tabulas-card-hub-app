@@ -90,6 +90,7 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "psa_fee": 24.99,
         "bgs_fee": 34.95,
         "sgc_fee": 15.00,
+        "use_live_grading_tiers_cache": False,
         "selling_fee_pct": 0.0,
         "min_grade_roi_pct": 25.0,
         "min_grade_net_gain": 12.00,
@@ -231,7 +232,7 @@ _THICK_RELIC_RE = re.compile(
     r"\b(?:relic|patch|memorabilia|mem|jersey|bat\s+relic|swatch|booklet|framed|rip\s+card|double\s+rip)\b",
     re.IGNORECASE,
 )
-_SERIAL_SLASH_RE = re.compile(r"(?:^|\s|/)(\d+)\s*/\s*(\d+)(?:\b|$)|(?:^|\s)/(\d{1,5})(?:\b|$)")
+_SERIAL_SLASH_RE = re.compile(r"(?:^|\s|#|/)(\d+)\s*/\s*(\d+)(?:\b|$)|(?:^|\s|#)/(\d{1,5})(?:\b|$)")
 
 
 def _clean_str(val: Any) -> str:
@@ -484,14 +485,19 @@ def save_pricing_policy(updates: Mapping[str, Any], path: Optional[Path] = None)
 # Intrinsic Card-Type Floors & Weighted Percentile Math
 # ==============================================================================
 def extract_print_run_int(card: Optional[Mapping[str, Any]]) -> Optional[int]:
-    """Extracts integer print run (`Print_Run` / `Print Run` / `/NNNN` in Subset or Attributes)."""
+    """Extracts integer print run (`Print_Run` / `Print Run` / `/NNNN` or `#/NNNN` in Subset or Attributes)."""
     if not isinstance(card, Mapping):
         return None
     pr_raw = _get_card_field(card, "Print_Run", "Print Run", "print_run")
     if pr_raw:
-        fmt = _cfg.format_print_run(pr_raw)
-        if fmt.isdigit() and int(fmt) > 0:
-            return int(fmt)
+        clean_pr = pr_raw.strip().replace(",", "")
+        if clean_pr.lower() not in ("0", "-", "n/a", "none", "nan", "null", "unnumbered", "#/", "/"):
+            m_slash = re.search(r"(?:\d+\s*)?/\s*(\d+)", clean_pr)
+            if m_slash and int(m_slash.group(1)) > 0:
+                return int(m_slash.group(1))
+            fmt = _cfg.format_print_run(clean_pr)
+            if fmt.isdigit() and int(fmt) > 0:
+                return int(fmt)
     combined = " ".join(
         filter(
             None,
@@ -1024,19 +1030,26 @@ def _resolve_dynamic_grading_fees(
     policy: Mapping[str, Any],
     *,
     grading_tiers_cache: Optional[Mapping[str, Any]] = None,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """
-    Resolves PSA/BGS/SGC grading fees from DugoutVault cache (`grading_tiers_cache`
-    or `Core.market_engine.load_grading_tiers_cache()` when present on disk outside
-    isolated test vaults), falling back to `policy["grading"]`.
+    Resolves PSA/BGS/SGC grading fees.
+    By default honors `policy["grading"]` (`psa_fee: 24.99`, `bgs_fee: 34.95`, `sgc_fee: 15.00`)
+    unless `grading_tiers_cache` is explicitly passed or `use_live_grading_tiers_cache` is True.
     """
     g_cfg = policy.get("grading", DEFAULT_PRICING_POLICY["grading"])
-    psa_fee = _to_float(g_cfg.get("psa_fee"), 24.99)
-    bgs_fee = _to_float(g_cfg.get("bgs_fee"), 34.95)
-    sgc_fee = _to_float(g_cfg.get("sgc_fee"), 15.00)
+    policy_psa_fee = round(_to_float(g_cfg.get("psa_fee"), 24.99), 2)
+    policy_bgs_fee = round(_to_float(g_cfg.get("bgs_fee"), 34.95), 2)
+    policy_sgc_fee = round(_to_float(g_cfg.get("sgc_fee"), 15.00), 2)
+    psa_fee = policy_psa_fee
+    bgs_fee = policy_bgs_fee
+    sgc_fee = policy_sgc_fee
+    fee_source = "pricing_policy"
+    psa_tier_label = "Policy"
+    bgs_tier_label = "Policy"
 
     tiers_data: Optional[Mapping[str, Any]] = grading_tiers_cache
-    if tiers_data is None and not str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+    use_live_cache = bool(g_cfg.get("use_live_grading_tiers_cache", False))
+    if tiers_data is None and use_live_cache and not str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
         try:
             if getattr(_cfg, "GRADING_TIERS_CACHE_FILE", None) and Path(_cfg.GRADING_TIERS_CACHE_FILE).is_file():
                 from Core.market_engine import load_grading_tiers_cache
@@ -1051,14 +1064,27 @@ def _resolve_dynamic_grading_fees(
                 psa_res = resolve_grading_tier_fee("PSA", max(declared_value, 1.0), dict(tiers_data))
                 if _to_float(psa_res.get("price"), 0.0) > 0:
                     psa_fee = round(float(psa_res["price"]), 2)
+                    psa_tier_label = str(psa_res.get("tier") or "Tier")
+                    fee_source = "dugout_vault_tier"
             if isinstance(tiers_data.get("BGS"), list) and tiers_data["BGS"]:
                 bgs_res = resolve_grading_tier_fee("BGS", max(declared_value, 1.0), dict(tiers_data))
                 if _to_float(bgs_res.get("price"), 0.0) > 0:
                     bgs_fee = round(float(bgs_res["price"]), 2)
+                    bgs_tier_label = str(bgs_res.get("tier") or "Tier")
+                    fee_source = "dugout_vault_tier"
         except Exception:
             pass
 
-    return {"psa_fee": psa_fee, "bgs_fee": bgs_fee, "sgc_fee": sgc_fee}
+    return {
+        "psa_fee": psa_fee,
+        "bgs_fee": bgs_fee,
+        "sgc_fee": sgc_fee,
+        "fee_source": fee_source,
+        "psa_tier_label": psa_tier_label,
+        "bgs_tier_label": bgs_tier_label,
+        "policy_psa_fee": policy_psa_fee,
+        "policy_bgs_fee": policy_bgs_fee,
+    }
 
 
 def compute_gyr_and_pop_dilution(
@@ -1341,6 +1367,11 @@ def calculate_grading_ev_and_roi(
         "grading_fee_psa": psa_fee,
         "grading_fee_bgs": bgs_fee,
         "grading_fee_sgc": sgc_fee,
+        "grading_fee_source": dyn_fees["fee_source"],
+        "grading_tier_psa": dyn_fees["psa_tier_label"],
+        "grading_tier_bgs": dyn_fees["bgs_tier_label"],
+        "policy_fee_psa": dyn_fees["policy_psa_fee"],
+        "policy_fee_bgs": dyn_fees["policy_bgs_fee"],
         "gem_rate": round(resolved_gem_rate, 4) if resolved_gem_rate is not None else None,
         "psa10_pop": p10_pop_clean,
         "total_pop": tot_pop_clean,
@@ -1797,20 +1828,25 @@ def compute_calibrated_ival(
         effective_print_run = int(odds_pr)
         print_run_type = "pack_odds_derived"
     else:
-        print_run_type = "tier_default"
         intrinsic_tier, _ = classify_card_intrinsic_floor(card, policy=pol)
         if re.search(r"\b(?:superfractor|printing\s+plate|1\s*/\s*1)\b", subset, re.I):
             effective_print_run = 1
+            print_run_type = "serial_numbered"
         elif card_role == "Insert_CaseHit":
             effective_print_run = 250
+            print_run_type = "tier_default"
         elif auto_type != "None" or relic_tier != "None":
             effective_print_run = 200
+            print_run_type = "tier_default"
         elif intrinsic_tier == "parallel":
             effective_print_run = 2500
+            print_run_type = "parallel_default"
         elif intrinsic_tier == "rc_star_insert":
             effective_print_run = 5000
+            print_run_type = "tier_default"
         else:
             effective_print_run = _to_int(iv_cfg.get("base_print_run_reference"), 100000)
+            print_run_type = "tier_default"
 
     base_ref = max(_to_float(iv_cfg.get("base_print_run_reference"), 100000.0), 1.0)
     alpha = max(_to_float(iv_cfg.get("scarcity_alpha"), 0.50), 0.10)

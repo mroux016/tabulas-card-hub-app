@@ -389,10 +389,14 @@ def build_static_valuation_prefix() -> str:
             "Peer sales are scaled by liquid benchmark anchor ratio (Target_Anchor / Comp_Anchor)^beta clamped to [0.20, 5.00]."
         ),
         "",
-        "SECTION 5: TOOL CONTRACTS & ESCALATION DISCIPLINE",
+        "SECTION 5: TOOL CONTRACTS, GOOGLE SEARCH GROUNDING & ESCALATION DISCIPLINE",
         (
             "Use the 6 declared tools cleanly: `identify_card_and_checklist`, `fetch_sold_comps`, `fetch_active_listings`, "
             "`lookup_pop_and_gem_rate`, `get_player_comp_thesaurus`, and `compute_valuation_math`. "
+            "CRITICAL: When `fetch_sold_comps` or `fetch_active_listings` return 0 comps (or <3 comps), you MUST "
+            "actively invoke the built-in `google_search` tool to search eBay sold/active listings, 130point, "
+            "Fanatics Collect, Goldin, PWCC, and COMC for the exact card and include verified URLs in `accepted_comp_urls`. "
+            "If `Print_Run` is blank and the card is unnumbered, set `disambiguated_print_run` to 0 (do NOT output 2500). "
             "Set `needs_neon_review = true` ONLY when visual disambiguation between high-value SSPs remains ambiguous "
             "or a scarce /5 or 1/1 card lacks reliable local anchors and requires frontier Neon synthesis."
         ),
@@ -783,7 +787,7 @@ def get_ai_budget_summary(
     }
 
 
-def _encode_image_via_safe_io(img_path: Path | str, *, max_dim: int = 1280) -> Optional[str]:
+def _encode_image_via_safe_io(img_path: Path | str, *, max_dim: int = 1024) -> Optional[str]:
     """Reads and JPEG-encodes an image strictly via `Core.safe_image_io.imread_safe`."""
     p = Path(img_path)
     if not p.is_file():
@@ -829,12 +833,18 @@ def load_multimodal_card_images(
             blocks.append({"type": "image", "mime_type": "image/jpeg", "data": b64})
 
     ref_list = list(reference_paths)
-    if not ref_list and card.get("Set"):
-        ref_root = getattr(_cfg, "REFERENCE_TEMPLATES_DIR", None)
-        if ref_root and Path(ref_root).is_dir():
-            set_dir = Path(ref_root) / str(card.get("Set")).strip()
-            if set_dir.is_dir():
-                ref_list = sorted(set_dir.rglob("*.jpg"))[:max_refs]
+    if not ref_list:
+        for tmpl_key in ("Matched_Template_Front", "Matched_Template_Back"):
+            tmpl_rel = _clean_str(card.get(tmpl_key))
+            if not tmpl_rel:
+                continue
+            cand_p = Path(tmpl_rel)
+            if not cand_p.is_file():
+                ref_root = getattr(_cfg, "REFERENCE_TEMPLATES_DIR", None)
+                if ref_root:
+                    cand_p = Path(ref_root) / tmpl_rel
+            if cand_p.is_file():
+                ref_list.append(cand_p)
 
     for r_p in ref_list[:max_refs]:
         b64 = _encode_image_via_safe_io(r_p)
@@ -845,6 +855,30 @@ def load_multimodal_card_images(
     return blocks
 
 
+def _compact_card_identity(card: Mapping[str, Any]) -> dict[str, Any]:
+    """Extracts only compact identity fields so giant sidecar dicts (`ai_deep_comp`, `v2_valuation`) are never echoed to Gemini."""
+    keep_keys = (
+        "SKU",
+        "Set",
+        "Subset",
+        "Subset_Parallel",
+        "Card_Number",
+        "Card Number",
+        "Player",
+        "Team",
+        "Print_Run",
+        "Print Run",
+        "Attributes",
+        "Est_PSA",
+        "Est_Grade",
+        "Is_Graded",
+        "Grading_Company",
+        "Graded_Grade",
+        "Rip_Status",
+    )
+    return {k: card[k] for k in keep_keys if k in card and card[k] not in (None, "")}
+
+
 def execute_valuation_tool_call(
     tool_name: str,
     arguments: Mapping[str, Any],
@@ -852,8 +886,8 @@ def execute_valuation_tool_call(
     context: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Dispatches Interactions API function calls to local valuation/thesaurus/pack-odds modules."""
-    ctx = dict(context or {})
-    card = dict(ctx.get("card") or {})
+    ctx = context if isinstance(context, dict) else dict(context or {})
+    card = _compact_card_identity(ctx.get("card") or {})
     transport = ctx.get("transport")
     db_path = ctx.get("db_path")
     policy = ctx.get("policy") or load_pricing_policy()
@@ -887,12 +921,33 @@ def execute_valuation_tool_call(
         if bool(args.get("include_auction_houses", False)):
             raw.extend(fetch_auction_house_comps(card, transport=transport))
         acc, vet = filter_and_trim_comps(card, raw)
-        return {"accepted_comps": acc, "vetoed_count": len(vet)}
+        if isinstance(ctx.get("sold_comps"), list) and acc:
+            seen_u = {(str(c.get("url") or ""), str(c.get("title") or ""), c.get("item_price")) for c in ctx["sold_comps"]}
+            for c in acc:
+                sig = (str(c.get("url") or ""), str(c.get("title") or ""), c.get("item_price"))
+                if sig not in seen_u:
+                    ctx["sold_comps"].append(c)
+                    seen_u.add(sig)
+        return {"accepted_comps": acc[:15], "accepted_count": len(acc), "vetoed_count": len(vet)}
 
     if tool_name == "fetch_active_listings":
         from Core.valuation_engine import fetch_tier2_ebay_browse_floor
 
-        return fetch_tier2_ebay_browse_floor(card, transport=transport)
+        br = fetch_tier2_ebay_browse_floor(card, transport=transport)
+        act_list = list(br.get("active_listings") or [])
+        if isinstance(ctx.get("active_listings"), list) and act_list:
+            seen_a = {(str(a.get("url") or ""), str(a.get("title") or ""), a.get("total_price")) for a in ctx["active_listings"]}
+            for a in act_list:
+                sig = (str(a.get("url") or ""), str(a.get("title") or ""), a.get("total_price"))
+                if sig not in seen_a:
+                    ctx["active_listings"].append(a)
+                    seen_a.add(sig)
+        return {
+            "configured": bool(br.get("configured", True)),
+            "active_bin_floor": br.get("active_bin_floor"),
+            "active_bin_count": int(br.get("active_bin_count") or len(act_list)),
+            "active_listings": act_list[:15],
+        }
 
     if tool_name == "lookup_pop_and_gem_rate":
         from Core.valuation_engine import fetch_cardsight_population, fetch_compsapi_pop_fallback, fetch_psa_public_pop
@@ -1026,14 +1081,46 @@ def _extract_interaction_steps(resp: Mapping[str, Any]) -> tuple[list[dict[str, 
     return tool_calls, "\n".join(text_parts).strip()
 
 
+def _extract_step_telemetry(resp: Mapping[str, Any]) -> dict[str, Any]:
+    """Counts built-in `google_search_call` queries and custom `function_call` names from Interactions steps."""
+    gs_queries = 0
+    fn_names: list[str] = []
+
+    def _scan(entries: Any) -> None:
+        nonlocal gs_queries
+        if not isinstance(entries, list):
+            return
+        for st in entries:
+            if not isinstance(st, Mapping):
+                continue
+            st_type = str(st.get("type") or "").strip().lower()
+            if st_type == "google_search_call":
+                args = st.get("arguments")
+                if isinstance(args, Mapping) and isinstance(args.get("queries"), list) and args["queries"]:
+                    gs_queries += len(args["queries"])
+                else:
+                    gs_queries += 1
+            elif st_type in ("function_call", "tool_call"):
+                nm = str(st.get("name") or "").strip()
+                if nm:
+                    fn_names.append(nm)
+
+    _scan(resp.get("steps"))
+    if gs_queries == 0 and not fn_names:
+        _scan(resp.get("outputs"))
+    return {"google_search_queries": gs_queries, "function_names": fn_names}
+
+
 def _extract_usage_counts(resp: Mapping[str, Any]) -> dict[str, int]:
     u = resp.get("usage") if isinstance(resp.get("usage"), Mapping) else {}
+    step_tel = _extract_step_telemetry(resp)
+    usage_gq = max(_safe_int(u.get("grounding_tool_count") or u.get("grounding_queries") or u.get("web_search_queries"), 0, list_len_fallback=True), 0)
     return {
         "input_tokens": max(_safe_int(u.get("total_input_tokens") or u.get("input_tokens") or u.get("input_tokens_by_modality"), 0), 0),
         "cached_tokens": max(_safe_int(u.get("total_cached_tokens") or u.get("cached_tokens") or u.get("cached_tokens_by_modality"), 0), 0),
         "output_tokens": max(_safe_int(u.get("total_output_tokens") or u.get("output_tokens") or u.get("output_tokens_by_modality"), 0), 0),
         "thought_tokens": max(_safe_int(u.get("total_thought_tokens") or u.get("thought_tokens"), 0), 0),
-        "grounding_queries": max(_safe_int(u.get("grounding_tool_count") or u.get("grounding_queries") or u.get("web_search_queries"), 0, list_len_fallback=True), 0),
+        "grounding_queries": max(usage_gq, int(step_tel.get("google_search_queries") or 0)),
     }
 
 
@@ -1053,9 +1140,12 @@ def _reconcile_ai_json_with_local_math(
     merged_card = dict(card)
     if ai_json.get("disambiguated_subset"):
         merged_card["Subset"] = str(ai_json["disambiguated_subset"])
+    existing_pr = extract_print_run_int(merged_card)
     pr_n = _safe_int(ai_json.get("disambiguated_print_run"), 0)
-    if pr_n > 0:
-        merged_card["Print_Run"] = "1/1" if pr_n == 1 else f"/{pr_n}"
+    if pr_n > 0 and (existing_pr is not None or (pr_n <= 2050 and pr_n not in (2024, 2025, 2026))):
+        pr_str = "1/1" if pr_n == 1 else f"/{pr_n}"
+        merged_card["Print_Run"] = pr_str
+        merged_card["Print Run"] = pr_str
 
     fb_anchor = None
     if not sold_comps:
@@ -1218,17 +1308,20 @@ def run_valuation_ai_pipeline(
         "schema": FLAT_VALUATION_AI_SCHEMA,
     }
 
+    pr_display = card.get("Print_Run") or card.get("Print Run") or ""
     prompt_txt = (
         f"Analyze and valuate this trading card:\n"
         f"Set: {card.get('Set', '')}\n"
-        f"Subset: {card.get('Subset', 'Base')}\n"
-        f"Card_Number: #{card.get('Card_Number', '')}\n"
+        f"Subset: {card.get('Subset') or card.get('Subset_Parallel') or 'Base'}\n"
+        f"Card_Number: #{str(card.get('Card_Number') or card.get('Card Number') or '').lstrip('#')}\n"
         f"Player: {card.get('Player', '')}\n"
-        f"Print_Run: {card.get('Print_Run', '')}\n"
+        f"Print_Run: {pr_display}\n"
         f"Attributes: {card.get('Attributes', '')}\n"
         f"Local IVal Baseline: ${local_math['ival_usd']:.2f} | Sold 90d Count: "
         f"{local_math['completed_sales_range']['sold_90d_count']}\n"
-        "Use tools as needed, always call `compute_valuation_math` for final math, "
+        "If `Print_Run` is blank and the card is unnumbered, set `disambiguated_print_run` to 0 (do NOT invent 2500). "
+        "Use tools as needed, invoke `google_search` when local sold/active comps are empty (<3), "
+        "always call `compute_valuation_math` for final math, "
         "and output strict JSON matching FLAT_VALUATION_AI_SCHEMA."
     )
     image_blocks = load_multimodal_card_images(
@@ -1241,7 +1334,7 @@ def run_valuation_ai_pipeline(
 
     headers = _build_gemini_headers(gemini_secret)
     tool_ctx = {
-        "card": dict(card),
+        "card": _compact_card_identity(card),
         "sold_comps": list(sold_comps),
         "active_listings": list(active_listings),
         "pop_stats": dict(pop_stats or {}),
@@ -1254,6 +1347,7 @@ def run_valuation_ai_pipeline(
     next_input: Any = initial_input
     total_usage = {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thought_tokens": 0, "grounding_queries": 0}
     turns_executed = 0
+    tool_calls_executed: list[str] = []
     raw_text_out = ""
 
     for _turn in range(max(1, _safe_int(max_tool_turns, 6))):
@@ -1326,6 +1420,7 @@ def run_valuation_ai_pipeline(
 
         tool_results: list[dict[str, Any]] = []
         for fc in tool_calls:
+            tool_calls_executed.append(str(fc.get("name") or ""))
             res_obj = execute_valuation_tool_call(fc["name"], fc.get("arguments") or {}, context=tool_ctx)
             tool_results.append(
                 {
@@ -1347,8 +1442,8 @@ def run_valuation_ai_pipeline(
     reconciled_ai, final_math = _reconcile_ai_json_with_local_math(
         parsed_ai,
         card,
-        sold_comps=sold_comps,
-        active_listings=active_listings,
+        sold_comps=tool_ctx["sold_comps"],
+        active_listings=tool_ctx["active_listings"],
         pop_stats=pop_stats,
         policy=pol,
     )
@@ -1360,6 +1455,28 @@ def run_valuation_ai_pipeline(
         else 0.0
     )
 
+    try:
+        from Core.master_logger import log_master_event
+
+        logs_root_ai: Optional[Path] = None
+        tv_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
+        if tv_env and not _cfg._is_temp_override_path(_cfg.get_live_base_dir()):
+            logs_root_ai = Path(tv_env) / "logs"
+        log_master_event(
+            "VALUATION_AI",
+            (
+                f"AI Deep-Comp SKU={card.get('SKU') or '?'} model={chosen_model} thinking={t_level} "
+                f"turns={turns_executed} tools={tool_calls_executed} grounding_queries={total_usage['grounding_queries']} "
+                f"in={total_usage['input_tokens']} cached={total_usage['cached_tokens']} "
+                f"out={total_usage['output_tokens']} thought={total_usage['thought_tokens']} cost=${est_cost_usd:.4f}"
+            ),
+            level="INFO",
+            source="valuation_ai_pipeline",
+            logs_root=logs_root_ai,
+        )
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "status": "completed",
@@ -1368,6 +1485,8 @@ def run_valuation_ai_pipeline(
         "thinking_level": t_level,
         "interaction_id": prev_id or "",
         "turns_executed": turns_executed,
+        "tool_calls_executed": tool_calls_executed,
+        "grounding_queries": total_usage["grounding_queries"],
         "usage": total_usage,
         "est_cost_usd": est_cost_usd,
         "cached_hit_rate_pct": cached_hit_rate_pct,

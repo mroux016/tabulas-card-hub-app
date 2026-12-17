@@ -1642,10 +1642,20 @@ def get_local_checklist_row_count(set_name: str) -> int:
     except Exception:
         pass
 
-    # 2. Fallback to Master_Checklist.csv
+    # 2. Fallback to Master_Checklist.csv (plus Prod fallback in Sandbox mode)
     try:
-        master_p = Path(getattr(_cfg, "CHECKLIST_PATH", ""))
-        if master_p.is_file():
+        master_cands: list[Path] = []
+        raw_master = getattr(_cfg, "CHECKLIST_PATH", "")
+        if raw_master:
+            master_p = Path(raw_master)
+            master_cands.append(master_p)
+            if getattr(_cfg, "is_sandbox_write_redirect_active", lambda: False)():
+                prod_master = _cfg.get_prod_fallback_path(master_p, const_name="CHECKLIST_PATH")
+                if prod_master is not None and prod_master not in master_cands:
+                    master_cands.append(prod_master)
+        for master_p in master_cands:
+            if not master_p.is_file():
+                continue
             with open(master_p, "r", encoding="utf-8-sig", newline="") as fh:
                 reader = csv.DictReader(fh)
                 cnt = 0
@@ -2213,15 +2223,47 @@ def _load_tracked_set_candidates() -> list[dict[str, str]]:
 
     if not candidates:
         try:
-            tf = Path(getattr(_cfg, "TRACKING_FILE", ""))
-            if tf.is_file():
+            tf_cands: list[Path] = []
+            raw_tf = getattr(_cfg, "TRACKING_FILE", "")
+            if raw_tf:
+                tf = Path(raw_tf)
+                tf_cands.append(tf)
+                if getattr(_cfg, "is_sandbox_write_redirect_active", lambda: False)():
+                    prod_tf = _cfg.get_prod_fallback_path(tf, const_name="TRACKING_FILE")
+                    if prod_tf is not None and prod_tf not in tf_cands:
+                        tf_cands.append(prod_tf)
+            for tf in tf_cands:
+                if not tf.is_file():
+                    continue
                 raw = json.loads(tf.read_text(encoding="utf-8-sig"))
                 if isinstance(raw, list):
                     for item in raw:
-                        sn = _clean_str(item)
+                        if isinstance(item, Mapping):
+                            sn = _clean_str(item.get("checklist_set_name") or item.get("Folder_Name") or item.get("folder_name") or "").replace("_", " ")
+                            sp_v = _clean_str(item.get("Sport") or item.get("sport"))
+                            yr_v = _clean_str(item.get("Year") or item.get("year"))
+                        else:
+                            sn = _clean_str(item)
+                            sp_v = ""
+                            yr_v = ""
                         if sn and _norm_set(sn) not in seen_norm:
                             seen_norm.add(_norm_set(sn))
-                            candidates.append({"set_name": sn, "sport": "", "year": ""})
+                            candidates.append({"set_name": sn, "sport": sp_v, "year": yr_v})
+                elif isinstance(raw, Mapping):
+                    for _u, val in raw.items():
+                        if isinstance(val, Mapping):
+                            sn = _clean_str(val.get("checklist_set_name") or _clean_str(val.get("folder_name") or val.get("Folder_Name")).replace("_", " "))
+                            sp_v = _clean_str(val.get("sport") or val.get("Sport"))
+                            yr_v = _clean_str(val.get("year") or val.get("Year"))
+                        else:
+                            sn = _clean_str(val).replace("_", " ")
+                            sp_v = ""
+                            yr_v = ""
+                        if sn and _norm_set(sn) not in seen_norm:
+                            seen_norm.add(_norm_set(sn))
+                            candidates.append({"set_name": sn, "sport": sp_v, "year": yr_v})
+                if candidates:
+                    break
         except Exception:
             pass
     return candidates
@@ -2257,6 +2299,7 @@ def discover_comc_feeds_for_tracked_sets(
         "manual_review": 0,
         "skipped": 0,
     }
+    error_count = 0
     did_live_http = False
     total_n = len(targets)
 
@@ -2281,6 +2324,8 @@ def discover_comc_feeds_for_tracked_sets(
             now=now,
         )
         results.append(res)
+        if res.get("ok") is False or bool(res.get("error")):
+            error_count += 1
         st = str(res.get("status") or "skipped")
         if st in counts:
             counts[st] += 1
@@ -2291,11 +2336,15 @@ def discover_comc_feeds_for_tracked_sets(
 
     return {
         "ok": True,
+        "tracked_sets_scanned": total_n,
         "total_sets": total_n,
+        "active": counts["active"],
         "discovered_active": counts["active"],
         "awaiting_checklist": counts["awaiting_checklist"],
+        "awaiting_comc": counts["awaiting_comc_listing"],
         "awaiting_comc_listing": counts["awaiting_comc_listing"],
         "manual_review": counts["manual_review"],
+        "errors": error_count,
         "results": results,
     }
 

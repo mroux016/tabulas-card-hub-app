@@ -3169,6 +3169,17 @@ def load_tracked_sets_meta(prioritize: bool = True) -> dict[str, dict]:
     except Exception:
         raw_data = {}
 
+    if not raw_data:
+        try:
+            import Core.config as _c
+
+            if getattr(_c, "is_sandbox_write_redirect_active", lambda: False)():
+                prod_tf = _c.get_prod_fallback_path(track_file, const_name="TRACKING_FILE")
+                if prod_tf is not None and prod_tf != track_file and prod_tf.is_file():
+                    raw_data = _read_tracked_sets_raw(prod_tf)
+        except Exception:
+            pass
+
     normalized = _normalize_tracked_sets_dict(raw_data)
 
     if not prioritize:
