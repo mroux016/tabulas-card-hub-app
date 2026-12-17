@@ -107,8 +107,9 @@ def test_negative_search_filters_and_proxy_rotation(isolated_env, monkeypatch: p
     valuation_engine.fetch_tier1_sold_listings(prizm_card, transport=mock_transport)
     valuation_engine.fetch_tier2_ebay_browse_floor(prizm_card, transport=mock_transport)
     assert len(captured_queries) == 2
-    for _src, q in captured_queries:
-        assert '-"draft picks"' in q and '-"collegiate"' in q
+    q_map = dict(captured_queries)
+    assert '-"draft picks"' not in q_map["130point"] and '-"collegiate"' not in q_map["130point"]
+    assert '-"draft picks"' in q_map["ebay_browse"] and '-"collegiate"' in q_map["ebay_browse"]
 
     # Proxy rotation honoring health & include_direct_in_rotation
     monkeypatch.setattr(

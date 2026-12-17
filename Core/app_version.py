@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.30.0-beta.2"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.3"
 DEFAULT_FALLBACK_DATE = "2026-12-16"
 DEFAULT_FALLBACK_TITLE = (
-    "Sandbox Read-Only SlabSquatch Drive Scan, Canonical TCDB Set Name Normalization & Gemini 4 HTTP 402 Circuit-Breaker Reset"
+    "Gemini 4 AI Deep-Comp List-Safe Parsing, Calibrated IVal v2 Fallback & 130point Query Hygiene, and Startup Cache Pre-Warm Completion"
 )
 
 _PRE_STAGE_RANKS = {

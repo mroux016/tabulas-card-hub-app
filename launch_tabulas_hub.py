@@ -1177,7 +1177,11 @@ def _compute_status_revision() -> str:
     import Core.config as _cfg
 
     h = hashlib.sha1()
-    h.update(f"c={_get_revision_counter('status')}|v={__version__}".encode("utf-8"))
+    with _CACHE_PREWARM_LOCK:
+        pw_st = str(_CACHE_PREWARM_STATE.get("status") or "idle")
+        pw_done = int(bool(_CACHE_PREWARM_STATE.get("done") or pw_st == "ready"))
+        pw_pct = int(_CACHE_PREWARM_STATE.get("percent") or 0)
+    h.update(f"c={_get_revision_counter('status')}|v={__version__}|pw={pw_st}:{pw_done}:{pw_pct}".encode("utf-8"))
     for p in (
         getattr(_cfg, "RESUME_FILE", None),
         getattr(_cfg, "UPDATER_CONFIG_FILE", None),
@@ -2663,6 +2667,7 @@ def _get_cached_directory_records() -> list[dict]:
 _CACHE_PREWARM_LOCK = threading.RLock()
 _CACHE_PREWARM_STATE: dict[str, Any] = {
     "status": "idle",
+    "done": False,
     "percent": 0,
     "elapsed_s": 0.0,
     "summary": "",
@@ -2676,10 +2681,14 @@ _CACHE_PREWARM_STATE: dict[str, Any] = {
 
 def _get_cache_prewarm_status() -> dict[str, Any]:
     with _CACHE_PREWARM_LOCK:
+        st = str(_CACHE_PREWARM_STATE.get("status") or "idle")
+        pct = int(_CACHE_PREWARM_STATE.get("percent") or 0)
+        done_flag = bool(_CACHE_PREWARM_STATE.get("done") or st == "ready" or pct >= 100)
         return {
             "ok": True,
-            "status": str(_CACHE_PREWARM_STATE.get("status") or "idle"),
-            "percent": int(_CACHE_PREWARM_STATE.get("percent") or 0),
+            "status": st,
+            "done": done_flag,
+            "percent": 100 if done_flag else pct,
             "elapsed_s": float(_CACHE_PREWARM_STATE.get("elapsed_s") or 0.0),
             "summary": str(_CACHE_PREWARM_STATE.get("summary") or ""),
             "steps": {
@@ -2698,6 +2707,7 @@ def _start_background_cache_prewarm():
 
     with _CACHE_PREWARM_LOCK:
         _CACHE_PREWARM_STATE["status"] = "warming"
+        _CACHE_PREWARM_STATE["done"] = False
         _CACHE_PREWARM_STATE["percent"] = 10
         _CACHE_PREWARM_STATE["elapsed_s"] = 0.0
         _CACHE_PREWARM_STATE["summary"] = "Pre-warming Inventory, Set Directory & Master Checklist..."
@@ -2709,82 +2719,118 @@ def _start_background_cache_prewarm():
 
     def _prewarm_worker():
         t0 = time.time()
-        parts = []
+        parts: list[str] = []
         bg_rid = ""
+        finish_background_task = None
         try:
-            from Core.maintenance_scheduler import register_background_task, update_background_task, finish_background_task
-
-            bg_rid = register_background_task(
-                task_id="cache_prewarm",
-                job_type="cache_prewarm",
-                title="Startup Cache Pre-Warm",
-                icon="🧠",
-                trigger="background",
-                detail="Pre-warming Inventory, Set Directory & Master Checklist into RAM...",
-            )
-            update_background_task(bg_rid, current=0, total=3, percent=10)
-        except Exception:
-            bg_rid = ""
-        try:
-            inv_rows = _get_cached_inventory_records()
-            parts.append(f"Inventory ({len(inv_rows):,} SKUs)")
-            with _CACHE_PREWARM_LOCK:
-                _CACHE_PREWARM_STATE["percent"] = 35
-                _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "ready", "count": len(inv_rows)}
-                _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "running", "count": 0}
-            if bg_rid:
-                update_background_task(bg_rid, current=1, total=3, percent=35, detail=f"Loaded Inventory ({len(inv_rows):,} SKUs)")
-        except Exception:
-            with _CACHE_PREWARM_LOCK:
-                _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "error", "count": 0}
-        if not os.environ.get("TABULAS_TEST_VAULT_DIR"):
-            time.sleep(1.5)
-        try:
-            dir_rows = _get_cached_directory_records()
-            parts.append(f"Set Directory ({len(dir_rows):,} sets)")
-            with _CACHE_PREWARM_LOCK:
-                _CACHE_PREWARM_STATE["percent"] = 65
-                _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "ready", "count": len(dir_rows)}
-                _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "running", "count": 0}
-            if bg_rid:
-                update_background_task(bg_rid, current=2, total=3, percent=65, detail=f"Loaded Set Directory ({len(dir_rows):,} sets)")
-        except Exception:
-            with _CACHE_PREWARM_LOCK:
-                _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "error", "count": 0}
-        try:
-            chk_df = _get_cached_checklist_df("")
-            parts.append(f"Master Checklist ({len(chk_df):,} rows)")
-            with _CACHE_PREWARM_LOCK:
-                _CACHE_PREWARM_STATE["percent"] = 95
-                _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "ready", "count": len(chk_df)}
-        except Exception:
-            with _CACHE_PREWARM_LOCK:
-                _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "error", "count": 0}
-        try:
-            from Core.rate_learner import get_rate_learner
-            get_rate_learner().get_dashboard_summary()
-        except Exception:
-            pass
-        try:
-            from Core.compute_backend import trigger_background_hardware_probe
-            trigger_background_hardware_probe(force=False)
-        except Exception:
-            pass
-        elapsed = round(time.time() - t0, 2)
-        summary = f"Pre-warmed RAM caches in {elapsed:.2f}s: " + ", ".join(parts)
-        with _CACHE_PREWARM_LOCK:
-            _CACHE_PREWARM_STATE["status"] = "ready"
-            _CACHE_PREWARM_STATE["percent"] = 100
-            _CACHE_PREWARM_STATE["elapsed_s"] = elapsed
-            _CACHE_PREWARM_STATE["summary"] = summary
-        if bg_rid:
             try:
-                finish_background_task(bg_rid, status="COMPLETED", detail=summary)
+                from Core.maintenance_scheduler import register_background_task, update_background_task, finish_background_task as _fin_bg
+
+                finish_background_task = _fin_bg
+                bg_rid = register_background_task(
+                    task_id="cache_prewarm",
+                    job_type="cache_prewarm",
+                    title="Startup Cache Pre-Warm",
+                    icon="🧠",
+                    trigger="background",
+                    detail="Pre-warming Inventory, Set Directory & Master Checklist into RAM...",
+                )
+                update_background_task(bg_rid, current=0, total=3, percent=10)
+            except Exception:
+                bg_rid = ""
+
+            try:
+                inv_rows = _get_cached_inventory_records()
+                parts.append(f"Inventory ({len(inv_rows):,} SKUs)")
+                with _CACHE_PREWARM_LOCK:
+                    _CACHE_PREWARM_STATE["percent"] = 35
+                    _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "ready", "count": len(inv_rows)}
+                    _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "running", "count": 0}
+                if bg_rid:
+                    try:
+                        update_background_task(bg_rid, current=1, total=3, percent=35, detail=f"Loaded Inventory ({len(inv_rows):,} SKUs)")
+                    except Exception:
+                        pass
+            except Exception:
+                with _CACHE_PREWARM_LOCK:
+                    _CACHE_PREWARM_STATE["percent"] = 35
+                    _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "error", "count": 0}
+                    _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "running", "count": 0}
+
+            if not os.environ.get("TABULAS_TEST_VAULT_DIR"):
+                time.sleep(0.5)
+
+            try:
+                dir_rows = _get_cached_directory_records()
+                parts.append(f"Set Directory ({len(dir_rows):,} sets)")
+                with _CACHE_PREWARM_LOCK:
+                    _CACHE_PREWARM_STATE["percent"] = 65
+                    _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "ready", "count": len(dir_rows)}
+                    _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "running", "count": 0}
+                if bg_rid:
+                    try:
+                        update_background_task(bg_rid, current=2, total=3, percent=65, detail=f"Loaded Set Directory ({len(dir_rows):,} sets)")
+                    except Exception:
+                        pass
+            except Exception:
+                with _CACHE_PREWARM_LOCK:
+                    _CACHE_PREWARM_STATE["percent"] = 65
+                    _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "error", "count": 0}
+                    _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "running", "count": 0}
+
+            try:
+                chk_df = _get_cached_checklist_df("")
+                parts.append(f"Master Checklist ({len(chk_df):,} rows)")
+                with _CACHE_PREWARM_LOCK:
+                    _CACHE_PREWARM_STATE["percent"] = 95
+                    _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "ready", "count": len(chk_df)}
+            except Exception:
+                with _CACHE_PREWARM_LOCK:
+                    _CACHE_PREWARM_STATE["percent"] = 95
+                    _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "error", "count": 0}
+
+            try:
+                from Core.rate_learner import get_rate_learner
+                get_rate_learner().get_dashboard_summary()
             except Exception:
                 pass
-        print(f"  [PRELOAD] {summary}", flush=True)
-        _log_ui_action_to_file("System", "Startup Cache Pre-Warm", summary)
-        _log_master_safe("PREWARM", summary)
+            try:
+                from Core.compute_backend import trigger_background_hardware_probe
+                trigger_background_hardware_probe(force=False)
+            except Exception:
+                pass
+        finally:
+            elapsed = round(time.time() - t0, 2)
+            summary = f"Pre-warmed RAM caches in {elapsed:.2f}s: " + (", ".join(parts) if parts else "completed")
+            with _CACHE_PREWARM_LOCK:
+                steps_map = _CACHE_PREWARM_STATE.get("steps") or {}
+                for step_k in ("inventory", "directory", "checklist"):
+                    step_v = steps_map.get(step_k)
+                    if isinstance(step_v, dict) and step_v.get("status") in ("running", "pending"):
+                        step_v["status"] = "error"
+                _CACHE_PREWARM_STATE["status"] = "ready"
+                _CACHE_PREWARM_STATE["done"] = True
+                _CACHE_PREWARM_STATE["percent"] = 100
+                _CACHE_PREWARM_STATE["elapsed_s"] = elapsed
+                _CACHE_PREWARM_STATE["summary"] = summary
+            try:
+                _bump_revision("status")
+            except Exception:
+                pass
+            if bg_rid and finish_background_task is not None:
+                try:
+                    finish_background_task(bg_rid, status="COMPLETED", detail=summary)
+                except Exception:
+                    pass
+            try:
+                print(f"  [PRELOAD] {summary}", flush=True)
+            except Exception:
+                pass
+            try:
+                _log_ui_action_to_file("System", "Startup Cache Pre-Warm", summary)
+                _log_master_safe("PREWARM", summary)
+            except Exception:
+                pass
 
     threading.Thread(target=_prewarm_worker, name="tabulas-cache-prewarm", daemon=True).start()
 
@@ -6092,6 +6138,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 if _STATUS_RESPONSE_CACHE.get("rev") == rev_s and isinstance(_STATUS_RESPONSE_CACHE.get("data"), dict):
                     cached_st = dict(_STATUS_RESPONSE_CACHE["data"])
                     cached_st["revision"] = rev_s
+                    cached_st["cache_prewarm"] = _get_cache_prewarm_status()
                     self._send_json_with_etag(cached_st, no_cache=True, etag=rev_s)
                     return
             from Core.app_version import APP_RELEASE_DATE, APP_RELEASE_TITLE, APP_VERSION
@@ -14253,9 +14300,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             import cli as _cli_mod
             from Core.ai_comp_analyst import SUPPORTED_AI_COMP_MODELS, run_ai_deep_comp
             from Core.pricing_policy import load_pricing_policy
+            import traceback as _tb
+            from Core.secret_vault import scrub_secrets_from_text
             from Core.valuation_ai_pipeline import (
                 SUPPORTED_V2_AI_MODELS,
                 VALID_THINKING_LEVELS,
+                _safe_int,
                 run_valuation_ai_pipeline,
             )
             from Core.valuation_engine import get_card_valuation_audit, record_card_valuation_audit
@@ -14343,7 +14393,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     )
                     return
                 except Exception as exc:
-                    self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
+                    safe_err = scrub_secrets_from_text(str(exc))
+                    safe_tb = scrub_secrets_from_text(_tb.format_exc())
+                    _log_master_safe(
+                        "VALUATION_AI",
+                        f"POST /api/valuation/ai-deep-comp (v2 {model_id}) failed for SKU={sku_s or '?'}: {safe_err}\n{safe_tb}",
+                        level="ERROR",
+                    )
+                    self._send_json({"ok": False, "success": False, "error": safe_err, "quotas": _safe_quota_status()}, status=400, no_cache=True)
                     return
 
                 local_math = dict(pipe_res.get("local_math") or {})
@@ -14357,8 +14414,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "thinking_level": thinking_level,
                     "interaction_id": str(pipe_res.get("interaction_id") or ""),
                     "usage": usage_d,
-                    "cached_tokens": int(usage_d.get("cached_tokens") or 0),
-                    "input_tokens": int(usage_d.get("input_tokens") or 0),
+                    "cached_tokens": _safe_int(usage_d.get("cached_tokens"), 0),
+                    "input_tokens": _safe_int(usage_d.get("input_tokens"), 0),
                     "cached_hit_rate_pct": float(pipe_res.get("cached_hit_rate_pct") or 0.0),
                     "est_cost_usd": float(pipe_res.get("est_cost_usd") or 0.0),
                     "ai_output": ai_out,
@@ -14397,94 +14454,111 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     )
                     return
                 except Exception as exc:
-                    self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
+                    safe_err = scrub_secrets_from_text(str(exc))
+                    safe_tb = scrub_secrets_from_text(_tb.format_exc())
+                    _log_master_safe(
+                        "VALUATION_AI",
+                        f"POST /api/valuation/ai-deep-comp (legacy {model_id}) failed for SKU={sku_s or '?'}: {safe_err}\n{safe_tb}",
+                        level="ERROR",
+                    )
+                    self._send_json({"ok": False, "success": False, "error": safe_err, "quotas": _safe_quota_status()}, status=400, no_cache=True)
                     return
                 ai_d = dict(ai_res or {})
                 if not ai_d.get("Comp_Source") and not ai_d.get("Valuation_Source"):
                     ai_d["Comp_Source"] = "AI Grounded Comp"
 
-            csv_u, ext_u = _cli_mod.normalize_priced_card_fields(card_in, ai_d)
-            updated_skus: list[str] = []
+            try:
+                csv_u, ext_u = _cli_mod.normalize_priced_card_fields(card_in, ai_d)
+                updated_skus: list[str] = []
 
-            if persist_flag and sku_s and ai_d.get("ok", True) is not False and csv_u.get("Raw_Price"):
-                if source_kind == "batch" and resolved_batch:
-                    b_dir = BATCHES_DIR / resolved_batch
-                    man_p = b_dir / "Batch_Inventory_Manifest.csv"
-                    meta_p = b_dir / "batch_items_metadata.json"
-                    if man_p.is_file():
+                if persist_flag and sku_s and ai_d.get("ok", True) is not False and csv_u.get("Raw_Price"):
+                    if source_kind == "batch" and resolved_batch:
+                        b_dir = BATCHES_DIR / resolved_batch
+                        man_p = b_dir / "Batch_Inventory_Manifest.csv"
+                        meta_p = b_dir / "batch_items_metadata.json"
+                        if man_p.is_file():
+                            import pandas as pd
+
+                            with interprocess_file_lock(b_dir / ".manifest_flush.lock"):
+                                df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                                for i_r, r_m in df_m.iterrows():
+                                    if str(r_m.get("SKU") or "").strip() == sku_s:
+                                        for ck, cv in csv_u.items():
+                                            if ck not in df_m.columns:
+                                                df_m[ck] = ""
+                                            df_m.at[i_r, ck] = str(cv)
+                                        updated_skus.append(sku_s)
+                                if updated_skus:
+                                    atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
+                                fm = {}
+                                if meta_p.is_file():
+                                    try:
+                                        rm2 = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                                        if isinstance(rm2, dict):
+                                            fm = {str(k).strip(): dict(v) for k, v in rm2.items() if isinstance(v, dict)}
+                                    except Exception:
+                                        fm = {}
+                                cur_m = dict(fm.get(sku_s) or {})
+                                cur_m.update(ext_u)
+                                cur_m["ai_deep_comp"] = ai_d
+                                fm[sku_s] = cur_m
+                                atomic_write_text(meta_p, json.dumps(fm, indent=2, ensure_ascii=False), encoding="utf-8")
+                            _bump_revision("batches")
+                    elif source_kind == "inventory" and INVENTORY_FILE.exists():
                         import pandas as pd
 
-                        with interprocess_file_lock(b_dir / ".manifest_flush.lock"):
-                            df_m = pd.read_csv(man_p, dtype=str, keep_default_na=False)
-                            for i_r, r_m in df_m.iterrows():
-                                if str(r_m.get("SKU") or "").strip() == sku_s:
+                        inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+                        with interprocess_file_lock(inv_lock):
+                            df_i = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
+                            for i_r, r_i in df_i.iterrows():
+                                if str(r_i.get("SKU") or "").strip() == sku_s:
                                     for ck, cv in csv_u.items():
-                                        if ck not in df_m.columns:
-                                            df_m[ck] = ""
-                                        df_m.at[i_r, ck] = str(cv)
+                                        if ck in df_i.columns:
+                                            df_i.at[i_r, ck] = str(cv)
                                     updated_skus.append(sku_s)
                             if updated_skus:
-                                atomic_write_text(man_p, df_m.to_csv(index=False), encoding="utf-8-sig")
-                            fm = {}
-                            if meta_p.is_file():
-                                try:
-                                    rm2 = json.loads(meta_p.read_text(encoding="utf-8-sig"))
-                                    if isinstance(rm2, dict):
-                                        fm = {str(k).strip(): dict(v) for k, v in rm2.items() if isinstance(v, dict)}
-                                except Exception:
-                                    fm = {}
-                            cur_m = dict(fm.get(sku_s) or {})
-                            cur_m.update(ext_u)
-                            cur_m["ai_deep_comp"] = ai_d
-                            fm[sku_s] = cur_m
-                            atomic_write_text(meta_p, json.dumps(fm, indent=2, ensure_ascii=False), encoding="utf-8")
-                        _bump_revision("batches")
-                elif source_kind == "inventory" and INVENTORY_FILE.exists():
-                    import pandas as pd
+                                atomic_write_text(INVENTORY_FILE, df_i.to_csv(index=False), encoding="utf-8-sig")
+                        meta_u = {**ext_u, "ai_deep_comp": ai_d}
+                        _cli_mod.upsert_inventory_valuation_meta(
+                            {sku_s: meta_u},
+                            _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                        )
+                        with _MEM_CACHE_LOCK:
+                            _INV_MEM_CACHE["mtime"] = -1.0
+                        _bump_revision("inventory")
 
-                    inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
-                    with interprocess_file_lock(inv_lock):
-                        df_i = pd.read_csv(INVENTORY_FILE, dtype=str, keep_default_na=False)
-                        for i_r, r_i in df_i.iterrows():
-                            if str(r_i.get("SKU") or "").strip() == sku_s:
-                                for ck, cv in csv_u.items():
-                                    if ck in df_i.columns:
-                                        df_i.at[i_r, ck] = str(cv)
-                                updated_skus.append(sku_s)
-                        if updated_skus:
-                            atomic_write_text(INVENTORY_FILE, df_i.to_csv(index=False), encoding="utf-8-sig")
-                    meta_u = {**ext_u, "ai_deep_comp": ai_d}
-                    _cli_mod.upsert_inventory_valuation_meta(
-                        {sku_s: meta_u},
-                        _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
-                    )
-                    with _MEM_CACHE_LOCK:
-                        _INV_MEM_CACHE["mtime"] = -1.0
-                    _bump_revision("inventory")
+                    try:
+                        record_card_valuation_audit(sku_s, {**card_in, **ai_d, **csv_u, **ext_u}, db_path=_DEFAULT_VALUATION_DB_PATH)
+                    except Exception:
+                        pass
 
-                try:
-                    record_card_valuation_audit(sku_s, {**card_in, **ai_d, **csv_u, **ext_u}, db_path=_DEFAULT_VALUATION_DB_PATH)
-                except Exception:
-                    pass
-
-            self._send_json(
-                {
-                    "ok": bool(ai_d.get("ok", True)),
-                    "success": bool(ai_d.get("success", ai_d.get("ok", True))),
-                    "sku": sku_s,
-                    "batch_name": resolved_batch or b_name,
-                    "model_id": model_id,
-                    "thinking_level": thinking_level,
-                    "analysis": ai_d,
-                    **ai_d,
-                    **csv_u,
-                    **ext_u,
-                    "updated_skus": updated_skus,
-                    "ai_budget": _safe_ai_budget_summary(),
-                    "quotas": _safe_quota_status(),
-                },
-                no_cache=True,
-            )
+                self._send_json(
+                    {
+                        "ok": bool(ai_d.get("ok", True)),
+                        "success": bool(ai_d.get("success", ai_d.get("ok", True))),
+                        "sku": sku_s,
+                        "batch_name": resolved_batch or b_name,
+                        "model_id": model_id,
+                        "thinking_level": thinking_level,
+                        "analysis": ai_d,
+                        **ai_d,
+                        **csv_u,
+                        **ext_u,
+                        "updated_skus": updated_skus,
+                        "ai_budget": _safe_ai_budget_summary(),
+                        "quotas": _safe_quota_status(),
+                    },
+                    no_cache=True,
+                )
+            except Exception as exc:
+                safe_err = scrub_secrets_from_text(str(exc))
+                safe_tb = scrub_secrets_from_text(traceback.format_exc())
+                _log_master_safe(
+                    "VALUATION_AI",
+                    f"POST /api/valuation/ai-deep-comp post-process failed for SKU={sku_s or '?'}: {safe_err}\n{safe_tb}",
+                    level="ERROR",
+                )
+                self._send_json({"ok": False, "success": False, "error": safe_err, "quotas": _safe_quota_status()}, status=500, no_cache=True)
             return
 
         if route == "/api/valuation/v2/apply-tier" and isinstance(payload, dict):

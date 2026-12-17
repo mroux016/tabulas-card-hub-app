@@ -1992,7 +1992,11 @@ def compute_valuation_math(
     effective_floor = round(max(intrinsic_floor, port_floor) if port_floor > 0 else max(intrinsic_floor, mp_floor if not sold_prices else intrinsic_floor), 2)
 
     fb_usd = _to_float(fallback_anchor.get("anchor_usd"), 0.0) if isinstance(fallback_anchor, Mapping) else 0.0
-    fallback_tier = _clean_str(fallback_anchor.get("fallback_tier")) if isinstance(fallback_anchor, Mapping) else ("exact" if sold_prices else "internal_ival")
+    fallback_tier = (
+        _clean_str(fallback_anchor.get("fallback_tier"))
+        if (isinstance(fallback_anchor, Mapping) and fb_usd > 0)
+        else ("exact" if sold_prices else "internal_ival")
+    )
     if not fallback_tier:
         fallback_tier = "exact" if sold_prices else "internal_ival"
 

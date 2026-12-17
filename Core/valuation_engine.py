@@ -41,7 +41,7 @@ from Core.pricing_policy import (
 import Core.secret_vault as _vault
 import Core.valuation_store as _valuation_store
 
-__version__ = "0.30.0-beta.1"
+__version__ = "0.30.0-beta.3"
 
 # SportsCardsPro is permanently retired from automated batch/inventory pricing in v0.29+
 SPORTSCARDSPRO_RETIRED: bool = True
@@ -1230,6 +1230,33 @@ def _is_isolated_no_network_mode(transport: Optional[Callable[..., Any]]) -> boo
     return transport is None and bool(str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip())
 
 
+def _log_valuation_event(
+    message: str,
+    *,
+    level: str = "INFO",
+    extra: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Logs scrubbed Tier 1/2/3 valuation diagnostics to `master.log` without touching live logs during isolated tests."""
+    try:
+        from Core.master_logger import log_master_event
+
+        safe_msg = _vault.scrub_secrets_from_text(str(message))
+        logs_root: Optional[Path] = None
+        test_vault_env = str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
+        if test_vault_env and not _cfg._is_temp_override_path(_cfg.get_live_base_dir()):
+            logs_root = Path(test_vault_env) / "logs"
+        log_master_event(
+            "VALUATION",
+            safe_msg,
+            level=level,
+            extra=dict(extra) if extra else None,
+            source="valuation_engine",
+            logs_root=logs_root,
+        )
+    except Exception:
+        pass
+
+
 def fetch_tier1_sold_listings(
     card: Mapping[str, Any],
     *,
@@ -1239,14 +1266,16 @@ def fetch_tier1_sold_listings(
     if _is_isolated_no_network_mode(transport):
         return []
 
-    query = build_comp_search_query(card)
+    norm_card = normalize_card_input(card)
+    query_130 = build_comp_search_query(norm_card, include_negatives=False)
+    query_ebay = build_comp_search_query(norm_card, include_negatives=True)
     req = {
         "source": "130point",
         "method": "POST",
         "url": "https://back.130point.com/sales/",
-        "query": query,
-        "card": normalize_card_input(card),
-        "data": {"query": query, "type": "2", "subcat": "-1"},
+        "query": query_130,
+        "card": norm_card,
+        "data": {"query": query_130, "type": "2", "subcat": "-1"},
     }
     if transport is not None:
         resp = transport(req)
@@ -1267,20 +1296,33 @@ def fetch_tier1_sold_listings(
     }
     try:
         r = requests.post(req["url"], data=req["data"], headers=headers, proxies=proxies, timeout=10.0)
-        if r.status_code == 200 and r.text:
-            parsed = _parse_sold_html_snippets(r.text)
-            if parsed:
-                return parsed
-    except Exception:
-        pass
+        parsed = _parse_sold_html_snippets(r.text) if (r.status_code == 200 and r.text) else []
+        _log_valuation_event(
+            f"Tier1 130point POST status={r.status_code} raw_candidates={len(parsed)} query={query_130!r}",
+            level="INFO" if r.status_code == 200 else "WARN",
+        )
+        if parsed:
+            return parsed
+    except Exception as exc:
+        _log_valuation_event(
+            f"Tier1 130point POST error={type(exc).__name__}: {exc} query={query_130!r}",
+            level="WARN",
+        )
 
     try:
-        ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query)}&LH_Sold=1&LH_Complete=1&_ipg=60"
+        ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query_ebay)}&LH_Sold=1&LH_Complete=1&_ipg=60"
         r2 = requests.get(ebay_url, headers=headers, proxies=proxies, timeout=10.0)
-        if r2.status_code == 200 and r2.text:
-            return _parse_sold_html_snippets(r2.text)
-    except Exception:
-        pass
+        parsed_ebay = _parse_sold_html_snippets(r2.text) if (r2.status_code == 200 and r2.text) else []
+        _log_valuation_event(
+            f"Tier1 eBay Sold GET status={r2.status_code} raw_candidates={len(parsed_ebay)} query={query_ebay!r}",
+            level="INFO" if r2.status_code == 200 else "WARN",
+        )
+        return parsed_ebay
+    except Exception as exc:
+        _log_valuation_event(
+            f"Tier1 eBay Sold GET error={type(exc).__name__}: {exc} query={query_ebay!r}",
+            level="WARN",
+        )
     return []
 
 
@@ -1302,7 +1344,8 @@ def fetch_tier2_ebay_browse_floor(
     if _is_isolated_no_network_mode(transport):
         return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
 
-    query = build_comp_search_query(card, checklist_subsets=checklist_subsets)
+    query = build_comp_search_query(card, include_negatives=True, checklist_subsets=checklist_subsets)
+    http_status: Any = 200
     if transport is not None:
         resp = transport(
             {
@@ -1315,6 +1358,8 @@ def fetch_tier2_ebay_browse_floor(
         )
         items = []
         if isinstance(resp, Mapping):
+            if resp.get("status_code") is not None:
+                http_status = resp.get("status_code")
             items = resp.get("itemSummaries") or resp.get("items") or resp.get("listings") or []
         elif isinstance(resp, list):
             items = resp
@@ -1338,7 +1383,12 @@ def fetch_tier2_ebay_browse_floor(
             )
     else:
         br = _market_engine.search_ebay_browse_active(query, limit=25)
+        http_status = br.get("status_code") or (200 if br.get("ok") else "err")
         if not br.get("ok"):
+            _log_valuation_event(
+                f"Tier2 eBay Browse status={http_status} raw=0 accepted=0 vetoed=0 error={br.get('error') or 'failed'}",
+                level="WARN",
+            )
             return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
         candidates = [
             {
@@ -1350,7 +1400,11 @@ def fetch_tier2_ebay_browse_floor(
             for it in (br.get("items") or [])
         ]
 
-    accepted, _ = filter_and_trim_comps(card, candidates)
+    accepted, vetoed = filter_and_trim_comps(card, candidates)
+    _log_valuation_event(
+        f"Tier2 eBay Browse status={http_status} raw={len(candidates)} accepted={len(accepted)} vetoed={len(vetoed)}",
+        level="INFO" if (accepted or not candidates) else "WARN",
+    )
     if not accepted:
         return {"configured": True, "active_bin_floor": None, "active_bin_count": 0, "active_listings": []}
     active_listings = [
@@ -1995,55 +2049,13 @@ def build_full_valuation_payload(
     comp_prices = [float(c["item_price"]) for c in accepted_comps if _to_float(c.get("item_price"), 0.0) > 0]
     comp_weights = [float(c.get("recency_weight", 1.0)) for c in accepted_comps if _to_float(c.get("item_price"), 0.0) > 0]
 
-    dual = compute_dual_pricing(
-        comp_prices,
-        comp_weights=comp_weights if comp_weights else None,
-        card=norm_card,
-        fallback_market_value=fallback_market_value,
-        psa9_comps=psa9_comps,
-        psa10_comps=psa10_comps,
-        policy=pol,
-    )
-    market_val = dual["market_value"]
-    list_val = dual["suggested_list_price"]
-
-    # Anchor suggested ask sensibly against active BIN floor if active market is markedly cheaper/higher
-    if active_bin_floor is not None and active_bin_floor > 0 and not comp_prices:
-        market_val = round(max(active_bin_floor * 0.85, dual["intrinsic_floor"]), 2)
-        dual = compute_dual_pricing(
-            (),
-            card=norm_card,
-            fallback_market_value=market_val,
-            psa9_comps=psa9_comps,
-            psa10_comps=psa10_comps,
-            policy=pol,
-        )
-        list_val = dual["suggested_list_price"]
-
-    ship = calculate_shipping_tier(list_val, card=norm_card, card_count=1, policy=pol)
-    profit = calculate_bundle_and_net_profit(list_val, card_count=1, card=norm_card, policy=pol)
-    grading = calculate_grading_ev_and_roi(
-        market_val,
-        projected_psa9=dual["projected_psa9"],
-        projected_psa10=dual["projected_psa10"],
-        projected_bgs95=dual["projected_bgs95"],
-        card=norm_card,
-        psa10_pop=psa10_pop,
-        total_pop=total_pop,
-        gem_rate=gem_rate,
-        policy=pol,
-    )
-    ttl_tier, ttl_days = classify_cache_ttl_tier(norm_card, market_value=market_val, policy=pol)
-    now_s = cached_at or _now_iso()
-    exp_s = expires_at or (_now_utc() + timedelta(days=ttl_days)).isoformat(timespec="seconds")
-
     v2_math: Optional[dict[str, Any]] = None
     if isinstance(extra_fields, Mapping) and isinstance(extra_fields.get("v2_valuation"), Mapping):
         v2_math = dict(extra_fields["v2_valuation"])
     else:
         fb_anchor_arg = extra_fields.get("fallback_anchor") if isinstance(extra_fields, Mapping) else None
         if fb_anchor_arg is None and fallback_market_value is not None and not accepted_comps:
-            fb_anchor_arg = {"anchor_usd": float(fallback_market_value), "fallback_tier": "Model_Scarcity"}
+            fb_anchor_arg = {"anchor_usd": float(fallback_market_value), "fallback_tier": "Explicit_Fallback"}
         act_list_arg = extra_fields.get("active_listings") if isinstance(extra_fields, Mapping) else ()
         if not act_list_arg and active_bin_floor is not None and active_bin_floor > 0:
             act_list_arg = [{"total_price": float(active_bin_floor)}]
@@ -2062,6 +2074,54 @@ def build_full_valuation_payload(
     cl_rng = (v2_math.get("current_listings_range") or {}) if isinstance(v2_math, Mapping) else {}
     rec_tiers = (v2_math.get("recommended_list_prices") or {}) if isinstance(v2_math, Mapping) else {}
 
+    if comp_prices:
+        dual = compute_dual_pricing(
+            comp_prices,
+            comp_weights=comp_weights if comp_weights else None,
+            card=norm_card,
+            fallback_market_value=fallback_market_value,
+            psa9_comps=psa9_comps,
+            psa10_comps=psa10_comps,
+            policy=pol,
+        )
+        market_val = dual["market_value"]
+        list_val = dual["suggested_list_price"]
+        min_sale_val = dual["min_sale_price"]
+    else:
+        v2_fmv = _to_float(v2_math.get("fmv_usd"), 0.0)
+        v2_tier_b = _to_float(rec_tiers.get("market_clearing_bin_obo_usd"), 0.0)
+        v2_tier_a = _to_float(rec_tiers.get("quick_liquidation_usd"), 0.0)
+        dual = compute_dual_pricing(
+            (),
+            card=norm_card,
+            fallback_market_value=v2_fmv if v2_fmv > 0 else fallback_market_value,
+            psa9_comps=psa9_comps,
+            psa10_comps=psa10_comps,
+            policy=pol,
+        )
+        market_val = round(v2_fmv, 2) if v2_fmv > 0 else dual["market_value"]
+        list_val = round(v2_tier_b, 2) if v2_tier_b > 0 else dual["suggested_list_price"]
+        min_sale_val = round(v2_tier_a, 2) if v2_tier_a > 0 else dual["min_sale_price"]
+        if v2_math.get("fallback_tier") == "internal_ival" and comp_source_label in ("", "≈ Est. (Model)"):
+            comp_source_label = "≈ Est. (IVal v2)"
+
+    ship = calculate_shipping_tier(list_val, card=norm_card, card_count=1, policy=pol)
+    profit = calculate_bundle_and_net_profit(list_val, card_count=1, card=norm_card, policy=pol)
+    grading = calculate_grading_ev_and_roi(
+        market_val,
+        projected_psa9=dual["projected_psa9"],
+        projected_psa10=dual["projected_psa10"],
+        projected_bgs95=dual["projected_bgs95"],
+        card=norm_card,
+        psa10_pop=psa10_pop,
+        total_pop=total_pop,
+        gem_rate=gem_rate,
+        policy=pol,
+    )
+    ttl_tier, ttl_days = classify_cache_ttl_tier(norm_card, market_value=market_val, policy=pol)
+    now_s = cached_at or _now_iso()
+    exp_s = expires_at or (_now_utc() + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+
     out: dict[str, Any] = {
         "schema_version": 2,
         "SKU": norm_card["SKU"],
@@ -2069,7 +2129,7 @@ def build_full_valuation_payload(
         # Canonical Inventory.csv & Batch_Inventory_Manifest.csv columns
         "Raw_Price": market_val,
         "Rec_Sale_Price": list_val,
-        "Min_Sale_Price": dual["min_sale_price"],
+        "Min_Sale_Price": min_sale_val,
         "Valuation_Source": comp_source_label,
         "PSA_9_Price": grading["PSA_9_Price"],
         "BGS_9_5_Price": grading["BGS_9_5_Price"],
@@ -2244,12 +2304,19 @@ def _adapt_cached_payload_for_card(
 ) -> dict[str, Any]:
     """Re-applies card-specific `SKU` and `Est_PSA` EV onto a stack-cached market valuation."""
     norm_card = normalize_card_input(card)
+    is_internal_ival = str(cached_payload.get("fallback_tier") or "") == "internal_ival"
+    fb_val = None if is_internal_ival else _to_float(cached_payload.get("Market_Value"), 0.20)
+    extra: dict[str, Any] = {}
+    if isinstance(cached_payload.get("v2_valuation"), Mapping):
+        extra["v2_valuation"] = dict(cached_payload["v2_valuation"])
+    if isinstance(cached_payload.get("active_listings"), list):
+        extra["active_listings"] = list(cached_payload["active_listings"])
     out = build_full_valuation_payload(
         norm_card,
         accepted_comps=cached_payload.get("accepted_comps") or [],
         vetoed_comps=cached_payload.get("vetoed_comps") or [],
-        fallback_market_value=_to_float(cached_payload.get("Market_Value"), 0.20),
-        comp_source_label=_clean_str(cached_payload.get("Comp_Source")) or "≈ Est. (Model)",
+        fallback_market_value=fb_val,
+        comp_source_label=_clean_str(cached_payload.get("Comp_Source")) or ("≈ Est. (IVal v2)" if is_internal_ival else "≈ Est. (Model)"),
         comp_confidence=_clean_str(cached_payload.get("Comp_Confidence")) or "cached",
         active_bin_floor=cached_payload.get("active_bin_floor"),
         active_bin_count=int(cached_payload.get("active_bin_count") or 0),
@@ -2262,6 +2329,7 @@ def _adapt_cached_payload_for_card(
         cached_at=_clean_str(cached_payload.get("cached_at")),
         expires_at=_clean_str(cached_payload.get("expires_at")),
         policy=policy,
+        extra_fields=extra or None,
     )
     return out
 
@@ -2402,6 +2470,10 @@ def price_single_card(
         if enable_auction_houses:
             raw_candidates.extend(fetch_auction_house_comps(norm_card, transport=transport))
         accepted_comps, vetoed_comps = filter_and_trim_comps(norm_card, raw_candidates, reference_now=reference_now)
+        _log_valuation_event(
+            f"Tier1 Comp Gate raw={len(raw_candidates)} accepted={len(accepted_comps)} vetoed={len(vetoed_comps)} sku={norm_card['SKU'] or stack_key}",
+            level="WARN" if (raw_candidates and not accepted_comps) else "INFO",
+        )
 
         # Tier 2: eBay Browse Active Listings & Floor
         browse_info = fetch_tier2_ebay_browse_floor(
@@ -2465,6 +2537,7 @@ def price_single_card(
             confidence = "high" if n_c >= 4 else ("medium" if n_c >= 2 else "low_sample")
         elif bulk_cardsight_entry and _to_float(bulk_cardsight_entry.get("raw_price"), 0.0) > 0:
             fallback_val = _to_float(bulk_cardsight_entry.get("raw_price"), 0.0)
+            fallback_anchor_info = {"anchor_usd": fallback_val, "fallback_tier": "CardSightAI_Bulk"}
             if _to_float(bulk_cardsight_entry.get("psa9_price"), 0.0) > 0:
                 psa9_comps = [_to_float(bulk_cardsight_entry.get("psa9_price"), 0.0)]
             if _to_float(bulk_cardsight_entry.get("psa10_price"), 0.0) > 0:
@@ -2512,6 +2585,7 @@ def price_single_card(
                 if isinstance(resp, Mapping) and _to_float(resp.get("raw_price"), 0.0) > 0:
                     increment_quota_usage("cardsight", 1, db_path=db_path)
                     fallback_val = _to_float(resp.get("raw_price"), 0.0)
+                    fallback_anchor_info = {"anchor_usd": fallback_val, "fallback_tier": "CardSightAI"}
                     if _to_float(resp.get("psa9_price"), 0.0) > 0:
                         psa9_comps = [_to_float(resp.get("psa9_price"), 0.0)]
                     if _to_float(resp.get("psa10_price"), 0.0) > 0:
@@ -2540,18 +2614,17 @@ def price_single_card(
         except Exception:
             pass
 
-    # Tier 4: Empirical Scarcity Estimator when exact comps == 0 and no catalog/thesaurus fallback
+    # Tier 4: Calibrated 5-factor IVal v2 when exact comps == 0 and no CardSightAI/Thesaurus anchor
+    # (Do NOT overwrite calibrated IVal with legacy static intrinsic floor $0.75)
     if not accepted_comps and fallback_val is None:
-        scarcity = estimate_scarcity_model_value(norm_card, db_path=db_path, policy=pol)
-        fallback_val = scarcity["estimated_market_value"]
-        source_label = "≈ Est. (Model)"
-        confidence = scarcity["confidence"]
+        source_label = "≈ Est. (IVal v2)"
+        confidence = "ival_model"
 
     v2_math = compute_valuation_math(
         norm_card,
         sold_comps=accepted_comps,
         active_listings=active_listings if active_listings else ([{"total_price": active_bin_floor}] if active_bin_floor else ()),
-        fallback_anchor=fallback_anchor_info or ({"anchor_usd": fallback_val, "fallback_tier": "Model_Scarcity"} if fallback_val else None),
+        fallback_anchor=fallback_anchor_info,
         print_run_info=pack_odds_info,
         pop_stats={"psa10_pop": psa10_pop, "total_pop": total_pop, "gem_rate": gem_rate},
         psa9_comps=psa9_comps,

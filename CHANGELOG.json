@@ -3,6 +3,22 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.3",
+      "date": "2026-12-16",
+      "title": "Gemini 4 AI Deep-Comp List-Safe Parsing, Calibrated IVal v2 Fallback & 130point Query Hygiene, and Startup Cache Pre-Warm Completion",
+      "summary": "Focused bugfix patch for v0.30.0-beta.3: hardens Gemini 4 Interactions API parsing against list/dict usage/grounding fields and adds scrubbed traceback logging to master.log, stops the legacy $0.75 intrinsic floor from overwriting calibrated 5-factor IVal on zero-comp cards while syncing Raw_Price/Market_Value and Rec_Sale_Price/Tier B, keeps 130point POST queries free of negative tokens with Tier 1/Tier 2 diagnostic logging, and guarantees the Startup Cache Pre-Warm banner completes to 100% and auto-dismisses without stale 304/35% responses.",
+      "sections": {
+        "Bug Fixes": [
+          "Gemini 4 AI Deep-Comp List-Safe Parsing & Scrubbed Error Logging (Core/valuation_ai_pipeline.py, launch_tabulas_hub.py): Added `_safe_int()` to defensively parse scalar, `list` (`grounding_tool_count`, `*_tokens_by_modality`), `Mapping`, and string values without `TypeError: int() argument must be a string, a bytes-like object or a real number, not 'list'`; hardened `_extract_interaction_steps()` with `outputs` fallback and non-answer step filtering; replaced bare `int(...)` calls in `POST /api/valuation/ai-deep-comp` and logged full `scrub_secrets_from_text()` tracebacks to `master.log` on unexpected errors.",
+          "Calibrated 5-Factor IVal v2 Precedence & 130point Query Hygiene (Core/valuation_engine.py, Core/pricing_policy.py): Stopped `price_single_card()` and `build_full_valuation_payload()` from passing the legacy `$0.75` `estimate_scarcity_model_value()` intrinsic floor as `fallback_anchor` when `accepted_comps` is empty and neither CardSightAI nor Player Thesaurus produced an anchor, preserving `fallback_tier=\"internal_ival\"`, `Valuation_Source=\"≈ Est. (IVal v2)\"`, and syncing `Raw_Price`/`Market_Value` = `fmv_usd` and `Rec_Sale_Price`/`Suggested_List_Price` = Tier B (`market_clearing_bin_obo_usd`); updated `fetch_tier1_sold_listings()` to pass `include_negatives=False` for `130point` POST while keeping `include_negatives=True` for eBay Sold HTML and eBay Browse API, with concise `[INFO]`/`[WARN]` diagnostics in `master.log`.",
+          "Startup Cache Pre-Warm Completion & No-Store Polling (launch_tabulas_hub.py, App.jsx): Wrapped `_prewarm_worker()` in `try/finally` with atomic `_CACHE_PREWARM_LOCK` updates (`done=True, percent=100, status='ready'`), included pre-warm state in `_compute_status_revision()` and `/api/status` cache hits, kept `Cache-Control: no-store` on `/api/system/prewarm-status`, and updated `App.jsx` with monotonic `mergePrewarmStatus()` polling and automatic banner dismissal at `done === true` / `percent >= 100`."
+        ],
+        "Tests": [
+          "Beta.3 Live-Fixes Regression Suite (tests/test_v030_beta3_live_fixes.py): Added isolated tests covering list-valued Gemini Interactions API usage/grounding responses + scrubbed traceback logging, zero-comp 5-factor `IVal` preservation vs CardSightAI/comp precedence, clean `130point` queries vs eBay Browse negative tokens, and `GET /api/system/prewarm-status` `Cache-Control: no-store` + `done == True, percent == 100` completion."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.2",
       "date": "2026-12-16",
       "title": "Sandbox Read-Only SlabSquatch Drive Scan, Canonical TCDB Set Name Normalization & Gemini 4 HTTP 402 Circuit-Breaker Reset",

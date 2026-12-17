@@ -30,6 +30,7 @@ import base64
 from datetime import datetime, timezone
 import functools
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -50,7 +51,7 @@ from Core.vision_grader import (
     trip_billing_circuit,
 )
 
-__version__ = "0.30.0-beta.1"
+__version__ = "0.30.0-beta.3"
 
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1/interactions"
 DEFAULT_GEMINI_TIMEOUT_S = 900.0
@@ -235,12 +236,78 @@ def _to_float(val: Any, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
     if isinstance(val, (int, float)):
-        return float(val)
+        return float(val) if math.isfinite(float(val)) else default
     s = str(val).strip().replace("$", "").replace(",", "")
     try:
-        return float(s) if s else default
+        f = float(s) if s else default
+        return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
+
+
+def _safe_int(val: Any, default: int = 0, *, list_len_fallback: bool = False) -> int:
+    """
+    Defensively converts Gemini Interactions API scalar, list, or dict fields into `int`.
+    Handles `list` (summing numeric `tokens`/`count`/`total`/`value`/`queries` entries, or
+    returning `len(val)` when `list_len_fallback=True`), `Mapping`, `None`, `bool`, and
+    numeric strings without raising `TypeError` or `ValueError`.
+    """
+    def _try_scalar_int(item: Any) -> Optional[int]:
+        if item is None or isinstance(item, bool):
+            return None
+        if isinstance(item, int):
+            return item
+        if isinstance(item, float):
+            return int(item) if math.isfinite(item) else None
+        if isinstance(item, str):
+            s = item.strip().replace(",", "")
+            if not s:
+                return None
+            if s.startswith("/") and s[1:].isdigit():
+                return int(s[1:])
+            try:
+                f = float(s)
+                return int(f) if math.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    scalar = _try_scalar_int(val)
+    if scalar is not None:
+        return scalar
+
+    if isinstance(val, Mapping):
+        for key in ("tokens", "count", "total", "value", "queries"):
+            if key in val and val[key] is not None:
+                return _safe_int(val[key], default, list_len_fallback=list_len_fallback)
+        return default
+
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return default
+        acc = 0
+        saw_numeric = False
+        for item in val:
+            if isinstance(item, Mapping):
+                for key in ("tokens", "count", "total", "value", "queries"):
+                    if key in item and item[key] is not None:
+                        sub = _try_scalar_int(item[key])
+                        if sub is not None:
+                            acc += sub
+                            saw_numeric = True
+                        break
+            else:
+                sub = _try_scalar_int(item)
+                if sub is not None:
+                    acc += sub
+                    saw_numeric = True
+        if saw_numeric:
+            return acc
+        if list_len_fallback:
+            return len(val)
+        return default
+
+    return default
 
 
 def estimate_token_count(text: str) -> int:
@@ -384,7 +451,7 @@ def _assert_gemini4_payload_compliant(payload: Mapping[str, Any]) -> None:
         t_lvl = str(gen_cfg.get("thinking_level") or "").strip().lower()
         if t_lvl == "minimal" or t_lvl not in VALID_THINKING_LEVELS:
             raise ValueError(f"Invalid Gemini 4 thinking_level {t_lvl!r}; expected one of {VALID_THINKING_LEVELS}")
-        if int(gen_cfg.get("max_output_tokens") or 0) != 65536:
+        if _safe_int(gen_cfg.get("max_output_tokens"), 0) != 65536:
             raise ValueError(f"Gemini 4 max_output_tokens must be 65536, got {gen_cfg.get('max_output_tokens')!r}")
 
 
@@ -432,7 +499,7 @@ def should_escalate_to_ai(
         2,
     )
     conf_up = _clean_str(disambiguation_confidence).upper() or "HIGH"
-    comps_n = max(int(sold_comps_90d or 0), 0)
+    comps_n = max(_safe_int(sold_comps_90d, 0), 0)
 
     if manual_trigger:
         return {
@@ -466,20 +533,25 @@ def should_escalate_to_ai(
 def _estimate_usage_cost_usd(
     model_id: str,
     *,
-    input_tokens: int,
-    cached_tokens: int,
-    output_tokens: int,
-    thought_tokens: int,
-    grounding_queries: int,
+    input_tokens: Any,
+    cached_tokens: Any,
+    output_tokens: Any,
+    thought_tokens: Any,
+    grounding_queries: Any,
 ) -> float:
     rates = _MODEL_PRICING_PER_M_TOKENS.get(model_id, _MODEL_PRICING_PER_M_TOKENS["gemini-4-hydrogen"])
-    uncached_in = max(int(input_tokens) - int(cached_tokens), 0)
+    in_tok = max(_safe_int(input_tokens, 0), 0)
+    ca_tok = max(_safe_int(cached_tokens, 0), 0)
+    out_tok = max(_safe_int(output_tokens, 0), 0)
+    th_tok = max(_safe_int(thought_tokens, 0), 0)
+    gq_n = max(_safe_int(grounding_queries, 0, list_len_fallback=True), 0)
+    uncached_in = max(in_tok - ca_tok, 0)
     cost = (
         (uncached_in / 1_000_000.0) * rates["input"]
-        + (max(int(cached_tokens), 0) / 1_000_000.0) * rates["cached_input"]
-        + (max(int(output_tokens), 0) / 1_000_000.0) * rates["output"]
-        + (max(int(thought_tokens), 0) / 1_000_000.0) * rates["thought"]
-        + max(int(grounding_queries), 0) * rates["grounding_per_query"]
+        + (ca_tok / 1_000_000.0) * rates["cached_input"]
+        + (out_tok / 1_000_000.0) * rates["output"]
+        + (th_tok / 1_000_000.0) * rates["thought"]
+        + gq_n * rates["grounding_per_query"]
     )
     return round(cost, 6)
 
@@ -538,11 +610,11 @@ def record_ai_token_usage(
                 model_id,
                 _clean_str(thinking_level) or "high",
                 _clean_str(task_kind) or "valuation_disambiguation",
-                int(input_tokens),
-                int(cached_tokens),
-                int(output_tokens),
-                int(thought_tokens),
-                int(grounding_queries),
+                _safe_int(input_tokens, 0),
+                _safe_int(cached_tokens, 0),
+                _safe_int(output_tokens, 0),
+                _safe_int(thought_tokens, 0),
+                _safe_int(grounding_queries, 0, list_len_fallback=True),
                 cost_f,
                 _clean_str(escalated_from) or "",
                 ref_now.isoformat(timespec="seconds"),
@@ -617,15 +689,15 @@ def get_ai_budget_summary(
                 "est_cost_usd": 0.0,
                 "cached_hit_rate_pct": 0.0,
             }
-        in_tok = int(row["in_tok"] or 0)
-        ca_tok = int(row["ca_tok"] or 0)
+        in_tok = _safe_int(row["in_tok"], 0)
+        ca_tok = _safe_int(row["ca_tok"], 0)
         return {
-            "calls": int(row["calls"] or 0),
+            "calls": _safe_int(row["calls"], 0),
             "input_tokens": in_tok,
             "cached_tokens": ca_tok,
-            "output_tokens": int(row["out_tok"] or 0),
-            "thought_tokens": int(row["th_tok"] or 0),
-            "grounding_queries": int(row["gq"] or 0),
+            "output_tokens": _safe_int(row["out_tok"], 0),
+            "thought_tokens": _safe_int(row["th_tok"], 0),
+            "grounding_queries": _safe_int(row["gq"], 0),
             "est_cost_usd": round(float(row["cost_usd"] or 0.0), 6),
             "cached_hit_rate_pct": round(100.0 * ca_tok / in_tok, 2) if in_tok > 0 else 0.0,
         }
@@ -842,7 +914,7 @@ def execute_valuation_tool_call(
             try:
                 raw_sp = json.loads(str(args["sold_prices_json"]))
                 if isinstance(raw_sp, list):
-                    sold_list = [{"item_price": float(p)} for p in raw_sp if _to_float(p, 0.0) > 0]
+                    sold_list = [{"item_price": _to_float(p, 0.0)} for p in raw_sp if _to_float(p, 0.0) > 0]
             except Exception:
                 pass
         act_list = list(ctx.get("active_listings") or ())
@@ -850,14 +922,14 @@ def execute_valuation_tool_call(
             try:
                 raw_ap = json.loads(str(args["active_prices_json"]))
                 if isinstance(raw_ap, list):
-                    act_list = [{"total_price": float(p)} for p in raw_ap if _to_float(p, 0.0) > 0]
+                    act_list = [{"total_price": _to_float(p, 0.0)} for p in raw_ap if _to_float(p, 0.0) > 0]
             except Exception:
                 pass
         pop_stats = dict(ctx.get("pop_stats") or {})
         if args.get("psa10_pop") is not None:
-            pop_stats["psa10_pop"] = int(args["psa10_pop"])
+            pop_stats["psa10_pop"] = _safe_int(args["psa10_pop"], 0)
         if args.get("total_pop") is not None:
-            pop_stats["total_pop"] = int(args["total_pop"])
+            pop_stats["total_pop"] = _safe_int(args["total_pop"], 0)
         return compute_valuation_math(
             card,
             sold_comps=sold_list,
@@ -870,29 +942,68 @@ def execute_valuation_tool_call(
 
 
 def _extract_interaction_steps(resp: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str]:
-    steps = resp.get("steps") if isinstance(resp.get("steps"), list) else []
     tool_calls: list[dict[str, Any]] = []
     text_parts: list[str] = []
 
-    for st in steps:
-        if not isinstance(st, Mapping):
-            continue
-        st_type = str(st.get("type") or "").strip().lower()
-        if st_type == "function_call":
-            tool_calls.append(
-                {
-                    "id": str(st.get("id") or st.get("call_id") or ""),
-                    "name": str(st.get("name") or ""),
-                    "arguments": st.get("arguments") if isinstance(st.get("arguments"), Mapping) else {},
-                }
-            )
-        elif st_type == "model_output":
-            content = st.get("content") if isinstance(st.get("content"), list) else []
-            for blk in content:
-                if isinstance(blk, Mapping) and blk.get("text"):
-                    text_parts.append(str(blk["text"]))
-        elif st.get("text"):
-            text_parts.append(str(st["text"]))
+    def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+        if isinstance(raw_args, Mapping):
+            return dict(raw_args)
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, Mapping):
+                    return dict(parsed)
+            except Exception:
+                pass
+        return {}
+
+    def _consume_entries(entries: Any) -> None:
+        if not isinstance(entries, list):
+            return
+        for st in entries:
+            if not isinstance(st, Mapping):
+                continue
+            st_type = str(st.get("type") or "").strip().lower()
+            if st_type in ("thought", "reasoning", "google_search_call", "google_search_result", "function_result"):
+                continue
+            if st_type in ("function_call", "tool_call"):
+                tool_calls.append(
+                    {
+                        "id": str(st.get("id") or st.get("call_id") or ""),
+                        "name": str(st.get("name") or ""),
+                        "arguments": _parse_tool_args(st.get("arguments")),
+                    }
+                )
+            elif st_type in ("model_output", "message", "output"):
+                content = st.get("content") if st.get("content") is not None else st.get("parts")
+                if isinstance(content, str) and content.strip():
+                    text_parts.append(content)
+                elif isinstance(content, list):
+                    for blk in content:
+                        if not isinstance(blk, Mapping):
+                            continue
+                        blk_type = str(blk.get("type") or "").strip().lower()
+                        if blk_type in ("thought", "reasoning"):
+                            continue
+                        if blk_type in ("function_call", "tool_call"):
+                            tool_calls.append(
+                                {
+                                    "id": str(blk.get("id") or blk.get("call_id") or ""),
+                                    "name": str(blk.get("name") or ""),
+                                    "arguments": _parse_tool_args(blk.get("arguments")),
+                                }
+                            )
+                        elif blk.get("text"):
+                            text_parts.append(str(blk["text"]))
+                elif st.get("text"):
+                    text_parts.append(str(st["text"]))
+            elif st.get("text"):
+                text_parts.append(str(st["text"]))
+
+    if isinstance(resp.get("steps"), list):
+        _consume_entries(resp.get("steps"))
+    if isinstance(resp.get("outputs"), list) and not tool_calls and not text_parts:
+        _consume_entries(resp.get("outputs"))
 
     if not text_parts and isinstance(resp.get("output_text"), str):
         text_parts.append(resp["output_text"])
@@ -901,7 +1012,7 @@ def _extract_interaction_steps(resp: Mapping[str, Any]) -> tuple[list[dict[str, 
         cand0 = resp["candidates"][0] if isinstance(resp["candidates"][0], Mapping) else {}
         parts = ((cand0.get("content") or {}).get("parts") or []) if isinstance(cand0.get("content"), Mapping) else []
         for p in parts:
-            if isinstance(p, Mapping) and p.get("text"):
+            if isinstance(p, Mapping) and p.get("text") and not p.get("thought"):
                 text_parts.append(str(p["text"]))
 
     return tool_calls, "\n".join(text_parts).strip()
@@ -910,11 +1021,11 @@ def _extract_interaction_steps(resp: Mapping[str, Any]) -> tuple[list[dict[str, 
 def _extract_usage_counts(resp: Mapping[str, Any]) -> dict[str, int]:
     u = resp.get("usage") if isinstance(resp.get("usage"), Mapping) else {}
     return {
-        "input_tokens": int(u.get("total_input_tokens") or u.get("input_tokens") or 0),
-        "cached_tokens": int(u.get("total_cached_tokens") or u.get("cached_tokens") or 0),
-        "output_tokens": int(u.get("total_output_tokens") or u.get("output_tokens") or 0),
-        "thought_tokens": int(u.get("total_thought_tokens") or u.get("thought_tokens") or 0),
-        "grounding_queries": int(u.get("grounding_tool_count") or u.get("grounding_queries") or 0),
+        "input_tokens": max(_safe_int(u.get("total_input_tokens") or u.get("input_tokens") or u.get("input_tokens_by_modality"), 0), 0),
+        "cached_tokens": max(_safe_int(u.get("total_cached_tokens") or u.get("cached_tokens") or u.get("cached_tokens_by_modality"), 0), 0),
+        "output_tokens": max(_safe_int(u.get("total_output_tokens") or u.get("output_tokens") or u.get("output_tokens_by_modality"), 0), 0),
+        "thought_tokens": max(_safe_int(u.get("total_thought_tokens") or u.get("thought_tokens"), 0), 0),
+        "grounding_queries": max(_safe_int(u.get("grounding_tool_count") or u.get("grounding_queries") or u.get("web_search_queries"), 0, list_len_fallback=True), 0),
     }
 
 
@@ -934,8 +1045,8 @@ def _reconcile_ai_json_with_local_math(
     merged_card = dict(card)
     if ai_json.get("disambiguated_subset"):
         merged_card["Subset"] = str(ai_json["disambiguated_subset"])
-    if ai_json.get("disambiguated_print_run") and int(ai_json["disambiguated_print_run"] or 0) > 0:
-        pr_n = int(ai_json["disambiguated_print_run"])
+    pr_n = _safe_int(ai_json.get("disambiguated_print_run"), 0)
+    if pr_n > 0:
         merged_card["Print_Run"] = "1/1" if pr_n == 1 else f"/{pr_n}"
 
     fb_anchor = None
@@ -1035,7 +1146,7 @@ def run_valuation_ai_pipeline(
             active_floor_usd=float((local_math.get("current_listings_range") or {}).get("lowest_bin_usd") or 0.0),
             grading_net_ev=float((local_math.get("grading") or {}).get("Grading_Net_EV") or 0.0),
             est_psa_grade=est_grade_f,
-            sold_comps_90d=int((local_math.get("completed_sales_range") or {}).get("sold_90d_count") or 0),
+            sold_comps_90d=_safe_int((local_math.get("completed_sales_range") or {}).get("sold_90d_count"), 0),
             disambiguation_confidence=str(card.get("disambiguation_confidence") or "HIGH"),
             manual_trigger=manual_trigger,
         )
@@ -1129,7 +1240,7 @@ def run_valuation_ai_pipeline(
     turns_executed = 0
     raw_text_out = ""
 
-    for _turn in range(max(1, int(max_tool_turns))):
+    for _turn in range(max(1, _safe_int(max_tool_turns, 6))):
         turns_executed += 1
         req_body: dict[str, Any] = {
             "model": chosen_model,
@@ -1156,7 +1267,7 @@ def run_valuation_ai_pipeline(
                     "timeout": eff_timeout,
                 }
             )
-            t_code = int(resp.get("status_code") or 200) if isinstance(resp, Mapping) and resp.get("status_code") is not None else 200
+            t_code = _safe_int(resp.get("status_code"), 200) if isinstance(resp, Mapping) and resp.get("status_code") is not None else 200
             if t_code == 402:
                 msg_402 = "Gemini API HTTP 402 Payment Required — session circuit-breaker tripped."
                 trip_billing_circuit("gemini", msg_402)
@@ -1257,6 +1368,7 @@ __all__ = [
     "SUPPORTED_V2_AI_MODELS",
     "VALUATION_AI_TOOL_DECLARATIONS",
     "VALID_THINKING_LEVELS",
+    "_safe_int",
     "build_static_valuation_prefix",
     "check_ai_budget_soft_caps",
     "estimate_token_count",

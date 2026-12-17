@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.2";
+const APP_VERSION = "0.30.0-beta.3";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -28246,6 +28246,7 @@ function App() {
   const [envSwitchingNotice, setEnvSwitchingNotice] = useState('');
   const [prewarmStatus, setPrewarmStatus] = useState({
     status: 'idle',
+    done: false,
     percent: 0,
     elapsed_s: 0,
     summary: '',
@@ -28253,6 +28254,22 @@ function App() {
   });
   const [prewarmDismissed, setPrewarmDismissed] = useState(false);
   const prewarmPollInFlightRef = useRef(false);
+  const mergePrewarmStatus = useCallback((prev, next) => {
+    if (!next || typeof next !== 'object') return prev;
+    const prevSt = String(prev?.status || '').toLowerCase();
+    const nextSt = String(next?.status || '').toLowerCase();
+    const prevWarm = Boolean(prev?.done) || Number(prev?.percent || 0) >= 100 || ['ready', 'done', 'completed'].includes(prevSt);
+    const nextWarm = Boolean(next?.done) || Number(next?.percent || 0) >= 100 || ['ready', 'done', 'completed'].includes(nextSt);
+    if (prevWarm && !nextWarm) return prev;
+    const prevPct = Number(prev?.percent || 0);
+    const nextPct = Number(next?.percent || 0);
+    return {
+      ...prev,
+      ...next,
+      done: nextWarm,
+      percent: nextWarm ? 100 : Math.max(prevPct, nextPct),
+    };
+  }, []);
   const [healthReport, setHealthReport] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthOffline, setHealthOffline] = useState(false);
@@ -31447,7 +31464,11 @@ function App() {
           }));
         }
         if (d.cache_prewarm && typeof d.cache_prewarm === 'object') {
-          setPrewarmStatus((prev) => ({ ...prev, ...d.cache_prewarm }));
+          setPrewarmStatus((prev) => mergePrewarmStatus(prev, d.cache_prewarm));
+          const cpSt = String(d.cache_prewarm.status || '').toLowerCase();
+          if (Boolean(d.cache_prewarm.done) || Number(d.cache_prewarm.percent || 0) >= 100 || ['ready', 'done', 'completed'].includes(cpSt)) {
+            setPrewarmDismissed(true);
+          }
         }
       }
     }).catch(() => {});
@@ -32095,19 +32116,31 @@ function App() {
 
   useEffect(() => {
     let active = true;
+    let finished = false;
     let timerId = null;
+    const stopPolling = () => {
+      finished = true;
+      if (timerId !== null) {
+        unregisterPollerInterval(timerId);
+        timerId = null;
+      }
+    };
     const pollPrewarm = () => {
-      if (!active || prewarmPollInFlightRef.current) return;
-      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!active || finished || prewarmPollInFlightRef.current) return;
       prewarmPollInFlightRef.current = true;
       fetch(`${NODE_API_BASE}/system/prewarm-status`, { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (!active || !d || typeof d !== 'object') return;
-          setPrewarmStatus((prev) => ({ ...prev, ...d }));
-          if (String(d.status || '').toLowerCase() !== 'warming' && timerId !== null) {
-            unregisterPollerInterval(timerId);
-            timerId = null;
+          setPrewarmStatus((prev) => mergePrewarmStatus(prev, d));
+          const stLow = String(d.status || '').toLowerCase();
+          const isWarm = Boolean(d.done) || Number(d.percent || 0) >= 100 || ['ready', 'done', 'completed'].includes(stLow);
+          const isIdle = stLow === 'idle';
+          if (isWarm) {
+            setPrewarmDismissed(true);
+            stopPolling();
+          } else if (isIdle) {
+            stopPolling();
           }
         })
         .catch(() => {})
@@ -32116,12 +32149,14 @@ function App() {
         });
     };
     pollPrewarm();
-    timerId = registerPollerInterval(setInterval(pollPrewarm, 900));
+    if (!finished) {
+      timerId = registerPollerInterval(setInterval(pollPrewarm, 900));
+    }
     return () => {
       active = false;
-      if (timerId !== null) unregisterPollerInterval(timerId);
+      stopPolling();
     };
-  }, []);
+  }, [mergePrewarmStatus]);
 
   const fetchHealthFull = useCallback((force = false) => {
     setHealthLoading(true);
@@ -35924,7 +35959,7 @@ function App() {
           </div>
         </header>
 
-        {!prewarmDismissed && String(prewarmStatus?.status || '').toLowerCase() === 'warming' && (() => {
+        {!prewarmDismissed && !prewarmStatus?.done && Number(prewarmStatus?.percent || 0) < 100 && String(prewarmStatus?.status || '').toLowerCase() === 'warming' && (() => {
           const pwSteps = prewarmStatus?.steps || {};
           const pwPct = Math.min(100, Math.max(0, Number(prewarmStatus?.percent || 0)));
           const stepItems = [
