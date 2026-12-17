@@ -3,6 +3,24 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.5",
+      "date": "2026-12-17",
+      "title": "COMC curl_cffi /SearchFeed Transport, Auto-Discovery with Pre-Release Guard, 2D Cross-Ratio Matrix & On-Demand Card-Page Parser",
+      "summary": "Upgrades the COMC engine with Chrome-impersonated curl_cffi transport on the verified /SearchFeed endpoint (supporting ParentSetPath-only feeds without SportID), dual RSS vs. guest HTML (15% + $0.25 / 12.5% high-slab) fee normalization, automatic COMC feed discovery for tracked sets with pre-release checklist gating and post-checklist triggers, 2D cross-player/cross-parallel matrix interpolation with 1D intra-player elasticity fallback, and surgical on-demand COMC card-page parsing.",
+      "sections": {
+        "Features & Improvements": [
+          "Verified /SearchFeed Endpoint, curl_cffi Transport & Dual Fee Normalization (Core/comc_rss_engine.py, Core/pricing_policy.py): Fixed `normalize_comc_rss_url()` to emit `/SearchFeed?...&PageSize=100` (accepting legacy `/SearchFeed.rss`, `/Search.aspx`, and `/Cards/...` inputs), added `ParentSetPath`-only support without requiring `SportID`, corrected `_COMC_SPORT_IDS`, replaced `requests.get()` with Chrome-impersonated `curl_cffi` `_comc_http_get()` + Cloudflare challenge detection, and added `price_mode=\"guest_html\"` (`15% + $0.25` and `12.5%` on `>= $200` slabs) alongside `price_mode=\"rss_simplified\"`.",
+          "SQLite Schema & Auto-Discovery with Pre-Release Guard (Core/valuation_store.py, Core/comc_rss_engine.py): Added `comc_year_directory_cache` (24h TTL) and additive `discovery_status`, `auto_discovered`, `discovery_attempts`, `next_retry_at`, `active_ask_ladder_json`, `print_run_hint`, `card_family`, and `detail_enriched_at` columns; implemented `get_local_checklist_row_count()` pre-release guard (`awaiting_checklist` with 0 HTTP calls & 0 errors when 0 checklist rows), `fetch_comc_year_directory()`, and `discover_comc_feed_for_set()` (`awaiting_comc_listing` +3d/+14d retry or `manual_review` after 10 attempts).",
+          "2D Cross-Player / Cross-Parallel Matrix Interpolation & 1D Elasticity (Core/comc_rss_engine.py, Core/valuation_engine.py): Added `estimate_comc_cross_ratio_value()` with strict `_classify_card_family()` isolation (`base`/`auto`/`relic`/`insert`), rarity/tier/supply-weighted median cross-ratio estimation, 1D intra-player log-linear print-run elasticity fallback (`b` clamped to `[0.30, 1.15]`), and Level-2 eBay verification preservation.",
+          "Surgical On-Demand COMC Card-Page Parser (Core/comc_rss_engine.py, Core/valuation_engine.py): Added `parse_comc_card_page_html()` and `enrich_comc_card_page()` (7-day TTL, >= 3.0s live delay, disabled in batch mode) to extract full `.cardinfo.detailsview .listprice a` ask ladders and `<table class=\"parallels\">` sibling parallels & nested `<tr class=\"grade\">` slab floors.",
+          "Post-Checklist Hook, Parallel Worker, Scheduler, REST API & UI (Core/scraper_engine.py, cli.py, Core/maintenance_scheduler.py, launch_tabulas_hub.py, App.jsx): Queues `comc_rss_discover` on parallel `slot_1..slot_8` after TCDB checklist writes, runs discovery before `comc_rss_sync`, exposes `POST /api/valuation/comc-feeds/discover`, adds **Auto-Discover Tracked Sets** + status badges + Guest Markup controls in `StorefrontPricingPolicyStudioCard`, and surfaces **COMC Cross-Ratio Est.** & `COMC Ask Ladder` in `CompAuditDrawer`."
+        ],
+        "Tests": [
+          "Beta.5 COMC Auto-Discovery, Matrix & Card-Page Suite (tests/test_v030_beta5_comc_autodiscovery_and_matrix.py) + 100% Endpoint Sweep (tests/test_bughunt_all_endpoints.py): Verified `/SearchFeed` normalization, `guest_html` markup reversal, pre-release guard (`0` HTTP calls), 24h directory cache, 2D matrix weighted median + outlier rejection + card-family isolation + 1D curve fallback, Incognito Ohtani `#1` HTML parsing + Cloudflare detection, `comc_rss_discover` worker registration, and `POST /api/valuation/comc-feeds/discover`."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.4",
       "date": "2026-12-16",
       "title": "COMC RSS Level-1 Checklist Pricing Engine, 2026 Shipping Back-Out, Empirical IVal Calibration & Gemini 4 Hydrogen Medium Default",

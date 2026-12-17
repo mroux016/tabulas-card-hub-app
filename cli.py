@@ -236,6 +236,7 @@ JOB_TYPE_ICON_MAP = {
     "refresh_market_valuations": "💰",
     "price_cards": "💵",
     "comc_rss_sync": "🏷️",
+    "comc_rss_discover": "🔎",
     "slab_squatch_etl": "📊",
     "thesaurus_refresh": "🧬",
     "ai_disambiguate_batch": "🧠",
@@ -6315,6 +6316,31 @@ def run_background_job_from_file(payload_path: Path):
             _worker_log_cb(
                 f"✅ COMC RSS sync complete: synced {sync_res.get('feeds_synced', 0)}/{sync_res.get('feeds_total', 0)} feed(s), "
                 f"skipped {sync_res.get('feeds_skipped', 0)} (TTL), upserted {sync_res.get('total_upserted', 0)} floor(s)."
+            )
+        elif job_type == "comc_rss_discover":
+            from Core.comc_rss_engine import discover_comc_feeds_for_tracked_sets
+
+            _worker_log_cb("🔎 Auto-discovering COMC /SearchFeed feeds for tracked sets...")
+            raw_sets = payload.get("set_names") if isinstance(payload.get("set_names"), list) else None
+            force_disc = bool(payload.get("force", False))
+
+            def _on_disc_progress(c_i: int, t_i: int, msg: str = ""):
+                cp_tracker["done"] = int(c_i)
+                cp_tracker["total"] = max(1, int(t_i))
+                if msg:
+                    cp_tracker["current_item"] = str(msg)
+                    _worker_log_cb(f"[{c_i}/{t_i}] COMC Discover: {msg}")
+                _wait_if_paused_or_raise_stop()
+
+            disc_res = discover_comc_feeds_for_tracked_sets(
+                set_names=raw_sets,
+                force=force_disc,
+                progress_cb=_on_disc_progress,
+            )
+            _worker_log_cb(
+                f"✅ COMC auto-discovery complete: {disc_res.get('discovered_active', 0)} active, "
+                f"{disc_res.get('awaiting_checklist', 0)} awaiting checklist, "
+                f"{disc_res.get('awaiting_comc_listing', 0)} awaiting COMC listing."
             )
         elif job_type == "slab_squatch_etl":
             from Core.pack_odds_engine import DEFAULT_PENDING_REMINDER_HOURS, scan_and_ingest_slabsquatch_folder

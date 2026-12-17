@@ -199,6 +199,13 @@ DEFAULT_PRICING_POLICY: dict[str, Any] = {
         "verify_ebay_thin_qty_max": 2,
         "verify_ebay_thin_min_usd": 3.00,
         "comc_ask_premium_flag_ratio": 1.50,
+        "guest_html_markup_pct": 0.15,
+        "guest_html_fixed_fee_usd": 0.25,
+        "guest_html_high_slab_markup_pct": 0.125,
+        "on_demand_page_enrich_enabled": True,
+        "on_demand_page_min_usd": 4.00,
+        "on_demand_page_ttl_days": 7,
+        "cross_ratio_interpolation_enabled": True,
     },
     "slabsquatch_automation": {
         "watched_gdrive_dir": r"G:\My Drive\Tabulas Card Hub\SlabSquatch_Imports",
@@ -403,7 +410,13 @@ def validate_pricing_policy_updates(updates: Mapping[str, Any]) -> tuple[bool, O
                 err_f = _chk_nonneg(ship_fees.get(f_key), f"comc_rss.embedded_shipping_fees.{f_key}")
                 if err_f:
                     return False, err_f
-        for n_key in ("verify_ebay_min_usd", "verify_ebay_thin_qty_max", "verify_ebay_thin_min_usd"):
+        for n_key in (
+            "verify_ebay_min_usd",
+            "verify_ebay_thin_qty_max",
+            "verify_ebay_thin_min_usd",
+            "guest_html_fixed_fee_usd",
+            "on_demand_page_min_usd",
+        ):
             if n_key in comc:
                 err_n = _chk_nonneg(comc.get(n_key), f"comc_rss.{n_key}")
                 if err_n:
@@ -414,19 +427,26 @@ def validate_pricing_policy_updates(updates: Mapping[str, Any]) -> tuple[bool, O
                     return False, "comc_rss.max_cache_age_days must be >= 1."
             except (TypeError, ValueError):
                 return False, f"Invalid comc_rss.max_cache_age_days: {comc['max_cache_age_days']!r}"
+        if "on_demand_page_ttl_days" in comc and comc["on_demand_page_ttl_days"] is not None:
+            try:
+                if int(float(comc["on_demand_page_ttl_days"])) < 1:
+                    return False, "comc_rss.on_demand_page_ttl_days must be >= 1."
+            except (TypeError, ValueError):
+                return False, f"Invalid comc_rss.on_demand_page_ttl_days: {comc['on_demand_page_ttl_days']!r}"
         if "comc_ask_premium_flag_ratio" in comc and comc["comc_ask_premium_flag_ratio"] is not None:
             try:
                 if float(comc["comc_ask_premium_flag_ratio"]) < 1.0:
                     return False, "comc_rss.comc_ask_premium_flag_ratio must be >= 1.0."
             except (TypeError, ValueError):
                 return False, f"Invalid comc_rss.comc_ask_premium_flag_ratio: {comc['comc_ask_premium_flag_ratio']!r}"
-        if "low_qty_ask_haircut_pct" in comc and comc["low_qty_ask_haircut_pct"] is not None:
-            try:
-                hc = float(comc["low_qty_ask_haircut_pct"])
-                if not (0.0 <= hc <= 0.50):
-                    return False, "comc_rss.low_qty_ask_haircut_pct must be between 0.0 and 0.50."
-            except (TypeError, ValueError):
-                return False, f"Invalid comc_rss.low_qty_ask_haircut_pct: {comc['low_qty_ask_haircut_pct']!r}"
+        for pct_key in ("low_qty_ask_haircut_pct", "guest_html_markup_pct", "guest_html_high_slab_markup_pct"):
+            if pct_key in comc and comc[pct_key] is not None:
+                try:
+                    hc = float(comc[pct_key])
+                    if not (0.0 <= hc <= 0.50):
+                        return False, f"comc_rss.{pct_key} must be between 0.0 and 0.50."
+                except (TypeError, ValueError):
+                    return False, f"Invalid comc_rss.{pct_key}: {comc[pct_key]!r}"
 
     return True, None
 

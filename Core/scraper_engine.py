@@ -6761,6 +6761,39 @@ def apply_excel_formulas_and_combine(
     return grouped
 
 
+def _maybe_dispatch_comc_discover_for_set(set_name: str, row_count: int) -> None:
+    """
+    Non-blocking post-checklist hook: when TCDB checklist scraping writes a set CSV
+    with `rows > 0` and the set is not yet `'active'` in `comc_rss_feeds`, queues
+    a parallel `comc_rss_discover` job. Gated off during isolated pytest runs.
+    """
+    s_clean = str(set_name or "").strip()
+    if not s_clean or int(row_count or 0) <= 0:
+        return
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return
+    try:
+        import Core.config as _c
+        from Core.comc_rss_engine import list_comc_rss_feeds
+
+        s_norm = _c.norm(s_clean)
+        for fd in list_comc_rss_feeds():
+            if _c.norm(str(fd.get("set_name") or "")) == s_norm and str(fd.get("discovery_status") or "") == "active":
+                return
+
+        import cli as _cli_mod
+
+        _cli_mod.start_or_queue_background_job(
+            job_type="comc_rss_discover",
+            title=f"Auto-Discover COMC Feed: {s_clean}",
+            payload={"set_names": [s_clean]},
+            lane=None,
+            execution_mode="queue",
+        )
+    except Exception:
+        pass
+
+
 def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: str, replace_set_cleanly: bool = True):
     import Core.config as _c
 
@@ -6819,6 +6852,7 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
                 chk_cache_p.unlink(missing_ok=True)
         except Exception:
             pass
+        _maybe_dispatch_comc_discover_for_set(checklist_set_name, len(set_df))
         return
 
     master_target = _c.resolve_sandbox_write_path(CHECKLIST_PATH)
@@ -6901,6 +6935,7 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
             )
         except Exception:
             pass
+        _maybe_dispatch_comc_discover_for_set(checklist_set_name, len(set_df))
 
 
 def _update_catalog_from_parsed_rows(

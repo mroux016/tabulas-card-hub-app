@@ -7937,6 +7937,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "thesaurus_trace": thesaurus_trace,
                     "comc_floor": comc_floor_out,
                     "comc_calibration": comc_cal_out or {},
+                    "comc_cross_ratio": audit_d.get("comc_cross_ratio"),
+                    "comc_ask_ladder": audit_d.get("comc_ask_ladder") or (comc_floor_out.get("active_ask_ladder") if isinstance(comc_floor_out, dict) else []) or [],
                     "audit_flags": audit_d.get("audit_flags") or [],
                     "audit_notes": audit_d.get("audit_notes") or [],
                     "disambiguation_confidence": disambig_conf,
@@ -14837,6 +14839,48 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "success": True,
                     "feed": feed,
+                    "feeds": list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH),
+                    "summary": get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/comc-feeds/discover":
+            import cli as _cli_mod
+            from Core.comc_rss_engine import (
+                discover_comc_feeds_for_tracked_sets,
+                get_comc_set_floors_summary,
+                list_comc_rss_feeds,
+            )
+
+            p_in = payload if isinstance(payload, dict) else {}
+            set_names = p_in.get("set_names") if isinstance(p_in.get("set_names"), list) else (
+                [str(p_in["set_name"]).strip()] if p_in.get("set_name") else None
+            )
+            force_disc = bool(p_in.get("force", False))
+            if bool(p_in.get("background", False)):
+                res_job = _cli_mod.start_or_queue_background_job(
+                    job_type="comc_rss_discover",
+                    title="Auto-Discover COMC Feeds for Tracked Sets",
+                    payload={"set_names": set_names, "force": force_disc},
+                    lane=None,
+                    execution_mode="queue",
+                )
+                self._send_json({"ok": True, "success": True, "mode": "background", "asyncJob": True, **res_job}, no_cache=True)
+                return
+
+            disc_res = discover_comc_feeds_for_tracked_sets(
+                set_names=set_names,
+                force=force_disc,
+                transport=_DEFAULT_COMC_RSS_TRANSPORT,
+                db_path=_DEFAULT_VALUATION_DB_PATH,
+            )
+            self._send_json(
+                {
+                    **disc_res,
+                    "success": True,
+                    "mode": "instant",
                     "feeds": list_comc_rss_feeds(db_path=_DEFAULT_VALUATION_DB_PATH),
                     "summary": get_comc_set_floors_summary(db_path=_DEFAULT_VALUATION_DB_PATH),
                 },

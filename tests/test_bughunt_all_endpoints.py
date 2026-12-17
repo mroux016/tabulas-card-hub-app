@@ -815,9 +815,20 @@ def isolated_bughunt_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "</channel></rss>"
     )
 
+    def _mock_comc_transport(req: dict[str, Any]) -> dict[str, Any]:
+        src = str(req.get("source") or "")
+        if src == "comc_directory":
+            return {
+                "status_code": 200,
+                "text": '<html><body><a href="/Cards/Baseball/2026/Topps">2026 Topps</a></body></html>',
+            }
+        if src == "comc_card_page":
+            return {"status_code": 200, "text": ""}
+        return {"status_code": 200, "text": _mock_comc_xml}
+
     monkeypatch.setattr(hub, "_DEFAULT_VALUATION_TRANSPORT", _mock_val_transport)
     monkeypatch.setattr(hub, "_DEFAULT_AI_COMP_TRANSPORT", _mock_ai_transport)
-    monkeypatch.setattr(hub, "_DEFAULT_COMC_RSS_TRANSPORT", lambda _req: {"status_code": 200, "text": _mock_comc_xml})
+    monkeypatch.setattr(hub, "_DEFAULT_COMC_RSS_TRANSPORT", _mock_comc_transport)
 
     # Strictly mock 100% of external HTTP & OS process spawns/exits
     import requests
@@ -1579,6 +1590,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     )
     _, comc_add = hit("POST", "/api/valuation/comc-feeds", {"url": "https://www.comc.com/Cards/Baseball/2026/Topps_-_Base", "set_name": "2026 Topps Baseball"})
     comc_fid = (comc_add.get("feed") or {}).get("feed_id") or ""
+    hit("POST", "/api/valuation/comc-feeds/discover", {"force": True})
     hit("POST", "/api/valuation/comc-feeds/sync", {"force": True})
     hit("POST", "/api/valuation/comc-feeds/upload", {"filename": "sweep_feed.rss", "xml": _mock_comc_xml_post})
     hit("POST", "/api/pack-odds/slabsquatch-ingest", {"raw_text": "Base Foil Filagree- ~820 ea", "set_name": "2026 Topps Baseball"})

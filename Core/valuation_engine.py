@@ -2425,6 +2425,7 @@ def price_single_card(
     checklist_subsets: Optional[Sequence[str]] = None,
     overrides_path: Optional[Path | str] = None,
     comc_fast_path: bool = False,
+    allow_on_demand_comc_enrich: bool = True,
 ) -> dict[str, Any]:
     """
     Unified v2 Valuation Pass:
@@ -2478,6 +2479,8 @@ def price_single_card(
     player_index_val = 1.0
     comc_calibrated_flag = False
     comc_fast_path_used = False
+    comc_ask_ladder: list[dict[str, Any]] = []
+    comc_cross_ratio_res: Optional[dict[str, Any]] = None
     audit_flags: list[str] = []
     audit_notes: list[str] = []
 
@@ -2542,6 +2545,36 @@ def price_single_card(
         )
         if not needs_l2_verify and c_qty >= 3:
             comc_fast_path_used = True
+
+    if (
+        not offline_only
+        and allow_on_demand_comc_enrich
+        and comc_enabled
+        and comc_floor is not None
+        and bool(comc_cfg.get("on_demand_page_enrich_enabled", True))
+    ):
+        c_url = str(comc_floor.get("comc_url") or "").strip()
+        c_net_f = float(comc_floor.get("net_floor_usd") or 0.0)
+        enrich_min = _to_float(comc_cfg.get("on_demand_page_min_usd"), 4.00)
+        if c_url and (c_net_f >= enrich_min or force_refresh):
+            try:
+                from Core.comc_rss_engine import enrich_comc_card_page
+
+                enr_res = enrich_comc_card_page(
+                    norm_card,
+                    comc_url=c_url,
+                    transport=transport,
+                    db_path=db_path,
+                    policy=pol,
+                    force=force_refresh,
+                    now=reference_now,
+                )
+                if isinstance(enr_res, Mapping) and enr_res.get("ok") and isinstance(enr_res.get("active_asks"), list) and enr_res["active_asks"]:
+                    comc_ask_ladder = list(enr_res["active_asks"])
+            except Exception:
+                pass
+        if not comc_ask_ladder and isinstance(comc_floor.get("active_ask_ladder"), list):
+            comc_ask_ladder = list(comc_floor["active_ask_ladder"])
 
     if not offline_only and not comc_fast_path_used:
         # Tier 1: 130point / eBay Sold (+ optional Auction Houses) + Strict Bidirectional Comp Gate
@@ -2672,20 +2705,36 @@ def price_single_card(
                     source_label = "CardSightAI Verified"
                     confidence = "catalog_index"
 
-    # Inject COMC Level-1 Active Floor into Range 2 alongside (or in place of empty) eBay Browse listings
+    # Inject COMC Level-1 Active Floor (or full On-Demand Ask Ladder) into Range 2
     if comc_floor is not None:
-        comc_active_entry = {
-            "title": f"{comc_floor.get('set_name', '')} {comc_floor.get('subset_name', '')} #{comc_floor.get('card_number', '')} {comc_floor.get('player', '')} (COMC Floor Qty {comc_floor.get('qty', 1)})".strip(),
-            "item_price": float(comc_floor["net_floor_usd"]),
-            "shipping_price": 0.0,
-            "total_price": float(comc_floor["net_floor_usd"]),
-            "rss_price_usd": float(comc_floor["rss_price_usd"]),
-            "shipping_deduction_usd": float(comc_floor["shipping_deduction_usd"]),
-            "qty": int(comc_floor.get("qty") or 1),
-            "url": str(comc_floor.get("comc_url") or ""),
-            "source": "comc_rss",
-        }
-        active_listings.append(comc_active_entry)
+        if comc_ask_ladder:
+            for idx_ask, ask_it in enumerate(comc_ask_ladder, start=1):
+                net_a = _to_float(ask_it.get("net_floor_usd"), 0.0)
+                if net_a <= 0.0:
+                    continue
+                active_listings.append({
+                    "title": f"{comc_floor.get('set_name', '')} {comc_floor.get('subset_name', '')} #{comc_floor.get('card_number', '')} {comc_floor.get('player', '')} (COMC Ask #{idx_ask})".strip(),
+                    "item_price": net_a,
+                    "shipping_price": 0.0,
+                    "total_price": net_a,
+                    "raw_html_price_usd": _to_float(ask_it.get("raw_html_price_usd"), net_a),
+                    "qty": 1,
+                    "url": str(ask_it.get("url") or comc_floor.get("comc_url") or ""),
+                    "source": "comc_card_page",
+                })
+        else:
+            comc_active_entry = {
+                "title": f"{comc_floor.get('set_name', '')} {comc_floor.get('subset_name', '')} #{comc_floor.get('card_number', '')} {comc_floor.get('player', '')} (COMC Floor Qty {comc_floor.get('qty', 1)})".strip(),
+                "item_price": float(comc_floor["net_floor_usd"]),
+                "shipping_price": 0.0,
+                "total_price": float(comc_floor["net_floor_usd"]),
+                "rss_price_usd": float(comc_floor["rss_price_usd"]),
+                "shipping_deduction_usd": float(comc_floor["shipping_deduction_usd"]),
+                "qty": int(comc_floor.get("qty") or 1),
+                "url": str(comc_floor.get("comc_url") or ""),
+                "source": "comc_rss",
+            }
+            active_listings.append(comc_active_entry)
         all_act_totals = [
             _to_float(it.get("total_price"), 0.0)
             for it in active_listings
@@ -2723,6 +2772,40 @@ def price_single_card(
         source_label = f"🏷️ COMC Floor (Qty {int(comc_floor.get('qty') or 1)})"
         confidence = "comc_level1_floor"
 
+    # 2D Cross-Player / Cross-Parallel Matrix Interpolation (or 1D intra-player curve)
+    if (
+        not accepted_comps
+        and fallback_val is None
+        and comc_floor is None
+        and comc_enabled
+        and bool(comc_cfg.get("cross_ratio_interpolation_enabled", True))
+    ):
+        try:
+            from Core.comc_rss_engine import estimate_comc_cross_ratio_value
+
+            cr_est = estimate_comc_cross_ratio_value(
+                norm_card,
+                db_path=db_path,
+                max_age_days=int(_to_float(comc_cfg.get("max_cache_age_days"), 30) or 30),
+                policy=pol,
+                now=reference_now,
+            )
+            if isinstance(cr_est, Mapping) and _to_float(cr_est.get("estimated_usd"), 0.0) > 0.0:
+                comc_cross_ratio_res = dict(cr_est)
+                fallback_val = float(cr_est["estimated_usd"])
+                fallback_anchor_info = {
+                    "anchor_usd": fallback_val,
+                    "fallback_tier": "COMC_Cross_Ratio",
+                    **comc_cross_ratio_res,
+                }
+                if cr_est.get("method") == "comc_cross_ratio":
+                    source_label = f"🧮 COMC Cross-Ratio ({int(cr_est.get('peer_count') or 0)} peers)"
+                else:
+                    source_label = "📈 COMC 1D Curve"
+                confidence = str(cr_est.get("confidence") or "comc_matrix_low")
+        except Exception:
+            pass
+
     # Tier 4: Calibrated 5-factor IVal v2 when exact comps == 0 and no CardSightAI/Thesaurus/COMC anchor
     # (Do NOT overwrite calibrated IVal with legacy static intrinsic floor $0.75)
     if not accepted_comps and fallback_val is None:
@@ -2748,6 +2831,8 @@ def price_single_card(
     # Flag COMC Ask Premium when COMC net floor exceeds realized sold median by >50%
     sold_med_val = _to_float((v2_math.get("completed_sales_range") or {}).get("median_usd"), 0.0)
     comc_floor_out = dict(comc_floor) if isinstance(comc_floor, Mapping) else None
+    if comc_floor_out is not None and comc_ask_ladder:
+        comc_floor_out["active_ask_ladder"] = list(comc_ask_ladder)
     if comc_floor_out is not None and sold_med_val > 0.0:
         ratio_thresh = max(1.0, _to_float(comc_cfg.get("comc_ask_premium_flag_ratio"), 1.50))
         net_f = float(comc_floor_out.get("net_floor_usd") or 0.0)
@@ -2774,6 +2859,8 @@ def price_single_card(
             "calibrated": comc_calibrated_flag,
         },
         "comc_fast_path_used": comc_fast_path_used,
+        "comc_ask_ladder": comc_ask_ladder,
+        "comc_cross_ratio": comc_cross_ratio_res,
         "audit_flags": audit_flags,
         "audit_notes": audit_notes,
     }
@@ -2915,6 +3002,7 @@ def price_card_batch(
             checklist_subsets=checklist_subsets,
             overrides_path=overrides_path,
             comc_fast_path=comc_fast_path,
+            allow_on_demand_comc_enrich=False,
         )
         if rep_result.get("cache_hit"):
             cache_hits += len(members)

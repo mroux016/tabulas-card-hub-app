@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.4";
+const APP_VERSION = "0.30.0-beta.5";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -22361,6 +22361,7 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   const [comcSetInput, setComcSetInput] = useState('');
   const [comcBusy, setComcBusy] = useState(false);
   const [comcSyncBusy, setComcSyncBusy] = useState(false);
+  const [comcDiscoverBusy, setComcDiscoverBusy] = useState(false);
   const [comcDragOver, setComcDragOver] = useState(false);
   const comcFileRef = useRef(null);
   const [calcParams, setCalcParams] = useState({
@@ -22576,6 +22577,33 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
         }
       })
       .catch(() => {});
+  };
+
+  const handleDiscoverComcFeeds = () => {
+    setComcDiscoverBusy(true);
+    fetch(`${NODE_API_BASE}/valuation/comc-feeds/discover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
+          if (res.summary) setComcSummary(res.summary);
+          pushNotification(
+            'COMC Auto-Discovery Complete',
+            `Active: ${res.discovered_active || 0} • Awaiting Checklist: ${res.awaiting_checklist || 0} • Awaiting COMC: ${res.awaiting_comc_listing || 0}`,
+            'Valuation',
+            'success',
+            { toastOnly: true }
+          );
+        } else {
+          pushNotification('COMC Discovery Error', res?.error || 'COMC auto-discovery failed.', 'Valuation', 'error');
+        }
+      })
+      .catch((e) => pushNotification('COMC Discovery Error', e.message, 'Valuation', 'error'))
+      .finally(() => setComcDiscoverBusy(false));
   };
 
   const handleSyncComcFeeds = () => {
@@ -22989,22 +23017,32 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
       <div className="rounded-xl bg-slate-950/90 border border-emerald-700/45 p-3 space-y-2.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div className="font-extrabold text-emerald-300">🏷️ COMC RSS Feeds (Level-1 Active Floors &amp; 2026 Shipping Back-Out)</div>
+            <div className="font-extrabold text-emerald-300">🏷️ COMC Feeds (Level-1 Active Floors, Auto-Discovery &amp; Fee Normalization)</div>
             <div className="text-[10.5px] text-slate-400">
-              Polite public <span className="font-mono">SearchFeed.rss</span> (&ge;60m TTL, &ge;2.5s delay) cached in SQLite • {comcSummary?.total_cards_cached ?? 0} card floor(s) across {(comcSummary?.sets || []).length} set(s)
+              Polite public <span className="font-mono">/SearchFeed</span> (&ge;60m TTL, &ge;2.5s delay) cached in SQLite • {comcSummary?.total_cards_cached ?? 0} card floor(s) across {(comcSummary?.sets || []).length} set(s)
             </div>
           </div>
-          <button
-            type="button"
-            disabled={comcSyncBusy || comcFeeds.length === 0}
-            onClick={handleSyncComcFeeds}
-            className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-bold text-xs"
-          >
-            {comcSyncBusy ? '⏳ Syncing...' : '🔄 Sync Feeds Now'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={comcDiscoverBusy}
+              onClick={handleDiscoverComcFeeds}
+              className="px-3 py-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 disabled:opacity-40 text-white font-bold text-xs"
+            >
+              {comcDiscoverBusy ? '⏳ Discovering...' : '🔎 Auto-Discover Tracked Sets'}
+            </button>
+            <button
+              type="button"
+              disabled={comcSyncBusy || comcFeeds.length === 0}
+              onClick={handleSyncComcFeeds}
+              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-bold text-xs"
+            >
+              {comcSyncBusy ? '⏳ Syncing...' : '🔄 Sync Feeds Now'}
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
           <label className="block">
             <span className="text-[10px] text-slate-400">Std Raw S&amp;H Back-Out ($)</span>
             <input type="number" step="0.05" min="0" value={comcShipFees.standard_raw ?? 0.50} onChange={(e) => patchComcShipFee('standard_raw', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
@@ -23021,6 +23059,14 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
             <span className="text-[10px] text-slate-400">Verify eBay Min ($)</span>
             <input type="number" step="0.25" min="0" value={comcPol.verify_ebay_min_usd ?? 4.00} onChange={(e) => patchNested('comc_rss', 'verify_ebay_min_usd', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
           </label>
+          <label className="block">
+            <span className="text-[10px] text-slate-400">HTML Guest Markup (%)</span>
+            <input type="number" step="0.5" min="0" max="50" value={Math.round(safeNum(comcPol.guest_html_markup_pct, 0.15) * 1000) / 10} onChange={(e) => patchNested('comc_rss', 'guest_html_markup_pct', Math.max(0, Math.min(0.50, (parseFloat(e.target.value) || 0) / 100)))} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+          </label>
+          <label className="block">
+            <span className="text-[10px] text-slate-400">HTML Guest Fixed ($)</span>
+            <input type="number" step="0.05" min="0" value={comcPol.guest_html_fixed_fee_usd ?? 0.25} onChange={(e) => patchNested('comc_rss', 'guest_html_fixed_fee_usd', parseFloat(e.target.value) || 0)} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" />
+          </label>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
@@ -23028,7 +23074,7 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
             type="text"
             value={comcUrlInput}
             onChange={(e) => setComcUrlInput(e.target.value)}
-            placeholder="Paste COMC SearchFeed.rss, Search.aspx, or /Cards/... URL"
+            placeholder="Paste COMC /SearchFeed, Search.aspx, or /Cards/... URL"
             className="md:col-span-5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white"
           />
           <input
@@ -23080,14 +23126,29 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
             {comcFeeds.length > 0 && (
               <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-2 space-y-1 max-h-28 overflow-auto">
                 <div className="text-[10px] font-bold text-slate-400">Tracked Feeds ({comcFeeds.length})</div>
-                {comcFeeds.map((fd) => (
-                  <div key={fd.feed_id} className="flex items-center justify-between gap-2 text-[10.5px]">
-                    <span className="truncate text-slate-200 font-semibold" title={fd.feed_url}>
-                      {fd.set_name}{fd.subset_hint ? ` [${fd.subset_hint}]` : ''} • {fd.last_item_count || 0} items
-                    </span>
-                    <button type="button" onClick={() => handleDeleteComcFeed(fd.feed_id)} className="text-rose-400 hover:text-rose-300 font-bold shrink-0">✕</button>
-                  </div>
-                ))}
+                {comcFeeds.map((fd) => {
+                  const dst = String(fd.discovery_status || 'active');
+                  const badgeCfg = dst === 'awaiting_checklist'
+                    ? { label: 'Awaiting Checklist', cls: 'bg-sky-950 border-sky-700 text-sky-200' }
+                    : dst === 'awaiting_comc_listing'
+                    ? { label: 'Awaiting COMC', cls: 'bg-amber-950 border-amber-700 text-amber-200' }
+                    : dst === 'manual_review'
+                    ? { label: 'Manual Review', cls: 'bg-rose-950 border-rose-700 text-rose-200' }
+                    : { label: 'Active', cls: 'bg-emerald-950 border-emerald-700 text-emerald-200' };
+                  return (
+                    <div key={fd.feed_id} className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${badgeCfg.cls}`}>
+                          {badgeCfg.label}
+                        </span>
+                        <span className="truncate text-slate-200 font-semibold" title={fd.feed_url || fd.set_name}>
+                          {fd.set_name}{fd.subset_hint ? ` [${fd.subset_hint}]` : ''} • {fd.last_item_count || 0} items
+                        </span>
+                      </div>
+                      <button type="button" onClick={() => handleDeleteComcFeed(fd.feed_id)} className="text-rose-400 hover:text-rose-300 font-bold shrink-0">✕</button>
+                    </div>
+                  );
+                })}
               </div>
             )}
             {(comcSummary?.sets || []).length > 0 && (
@@ -23304,6 +23365,10 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const ivalObj = audit?.internal_valuation || v2Math.internal_valuation || {};
   const dynFloor = audit?.dynamic_floor || {};
   const thTrace = audit?.thesaurus_trace || audit?.fallback_anchor || {};
+  const comcCrossRatio = audit?.comc_cross_ratio || (thTrace?.fallback_tier === 'COMC_Cross_Ratio' ? thTrace : null);
+  const comcAskLadder = Array.isArray(audit?.comc_ask_ladder) && audit.comc_ask_ladder.length > 0
+    ? audit.comc_ask_ladder
+    : (Array.isArray(audit?.comc_floor?.active_ask_ladder) ? audit.comc_floor.active_ask_ladder : []);
   const aiMeta = audit?.ai_deep_comp || audit?.ai_escalation || {};
   const aiUsage = aiMeta?.usage || {};
   const showBilling402Alert = Boolean(billing402Error || audit?.billing_circuit_open || audit?.ai_budget_summary?.billing_circuit_open);
@@ -23477,6 +23542,16 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                         </a>
                       )}
                     </div>
+                  </div>
+                )}
+                {comcAskLadder.length > 0 && (
+                  <div className="mt-1 px-2 py-1 rounded-lg bg-sky-950/40 border border-sky-700/50 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono">
+                    <span className="font-bold text-sky-200">
+                      📊 COMC Ask Ladder ({comcAskLadder.length} {comcAskLadder.length === 1 ? 'copy' : 'copies'})
+                    </span>
+                    <span className="text-slate-300">
+                      ${safeNum(comcAskLadder[0]?.net_floor_usd, 0).toFixed(2)} – ${safeNum(comcAskLadder[comcAskLadder.length - 1]?.net_floor_usd, 0).toFixed(2)}
+                    </span>
                   </div>
                 )}
               </div>
@@ -23725,6 +23800,37 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                 </div>
               )}
             </div>
+
+            {/* COMC 2D CROSS-RATIO / 1D ELASTICITY PROVENANCE (WHEN INVOKED) */}
+            {(audit?.fallback_tier === 'COMC_Cross_Ratio' || Boolean(comcCrossRatio)) && (
+              <div className="rounded-xl bg-teal-950/25 border border-teal-600/50 p-3 space-y-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-teal-300">
+                    🧮 COMC Cross-Ratio Est. (${safeNum(comcCrossRatio?.estimated_usd ?? thTrace?.anchor_usd, 0).toFixed(2)})
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-teal-950 border border-teal-700 text-[10px] font-mono text-teal-200">
+                    {comcCrossRatio?.method === 'comc_intra_player_curve'
+                      ? `1D Curve (b=${safeNum(comcCrossRatio?.elasticity_b, 0.65).toFixed(2)})`
+                      : `${comcCrossRatio?.peer_count ?? 0} peers via ${(comcCrossRatio?.shared_subsets || []).join(', ') || 'shared subsets'}`}
+                  </span>
+                </div>
+                {Array.isArray(comcCrossRatio?.sample_peers) && comcCrossRatio.sample_peers.length > 0 && (
+                  <div className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80">
+                    {comcCrossRatio.sample_peers.slice(0, 4).map((sp, i) => (
+                      <div key={i} className="p-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">{sp.peer_player}</div>
+                          <div className="text-[10px] text-slate-400 font-mono">
+                            via {sp.shared_subset}: Peer ${safeNum(sp.peer_shared_usd, 0).toFixed(2)} &rarr; ${safeNum(sp.peer_target_usd, 0).toFixed(2)}
+                          </div>
+                        </div>
+                        <span className="font-mono font-bold text-teal-300">${safeNum(sp.implied_usd, 0).toFixed(2)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* THESAURUS CROSS-PLAYER TRACE (WHEN INVOKED) */}
             {(audit?.fallback_tier === 'Thesaurus_Cross_Player' || (Array.isArray(thTrace.synthesized_comps) && thTrace.synthesized_comps.length > 0)) && (

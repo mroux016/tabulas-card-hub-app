@@ -163,15 +163,15 @@ def isolated_comc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_comc_url_normalization_and_no_network_guard(isolated_comc_env):
-    u1 = comc.normalize_comc_rss_url("https://www.comc.com/Search.aspx?SportID=6&Year=2026&SetPath=Topps_Chrome_Formula_1_-_Base&Sort=r")
-    assert u1.startswith("https://www.comc.com/SearchFeed.rss?")
+    u1 = comc.normalize_comc_rss_url("https://www.comc.com/Search.aspx?SportID=4&Year=2026&SetPath=Topps_Chrome_Formula_1_-_Base&Sort=r")
+    assert u1.startswith("https://www.comc.com/SearchFeed?")
     assert "PageSize=100" in u1
-    assert "SportID=6" in u1 and "Year=2026" in u1
+    assert "SportID=4" in u1 and "Year=2026" in u1
 
     u2 = comc.normalize_comc_rss_url("https://www.comc.com/Cards/Racing/2026/Topps_Chrome_Formula_1_-_Base")
-    assert u2.startswith("https://www.comc.com/SearchFeed.rss?")
-    assert "SportID=6" in u2
-    assert "ParentSetPath=Topps_Chrome_Formula_1" in u2
+    assert u2.startswith("https://www.comc.com/SearchFeed?")
+    assert "SportID=" not in u2
+    assert "ParentSetPath=Racing%2F2026%2FTopps_Chrome_Formula_1" in u2
     assert "PageSize=100" in u2
 
     feed = comc.add_or_update_comc_rss_feed(u2, db_path=isolated_comc_env["db_path"])

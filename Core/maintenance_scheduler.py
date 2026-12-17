@@ -870,17 +870,36 @@ def _default_task_runner(
         return bool(res.get("ok", True)), str(res.get("message") or "Daily log digest complete.")
 
     if task_id == "comc_rss_sync":
-        from Core.comc_rss_engine import list_comc_rss_feeds, sync_all_comc_rss_feeds
+        from Core.comc_rss_engine import (
+            discover_comc_feeds_for_tracked_sets,
+            list_comc_rss_feeds,
+            sync_all_comc_rss_feeds,
+        )
 
-        feeds = [f for f in list_comc_rss_feeds() if f.get("enabled", True)]
+        disc_note = ""
+        try:
+            _emit("Running COMC auto-discovery for tracked sets...")
+            disc_res = discover_comc_feeds_for_tracked_sets(force=False)
+            disc_note = (
+                f"Discovery: {disc_res.get('discovered_active', 0)} active, "
+                f"{disc_res.get('awaiting_checklist', 0)} awaiting checklist, "
+                f"{disc_res.get('awaiting_comc_listing', 0)} awaiting COMC; "
+            )
+        except Exception:
+            disc_note = ""
+
+        feeds = [
+            f for f in list_comc_rss_feeds()
+            if f.get("enabled", True) and str(f.get("discovery_status") or "active") == "active" and str(f.get("feed_url") or "").strip()
+        ]
         if not feeds:
-            msg = "Skipped COMC RSS sync: no enabled feeds registered."
+            msg = f"{disc_note}Skipped COMC RSS sync: no active enabled feeds registered.".strip()
             _emit(msg)
             return True, msg
-        _emit(f"Syncing {len(feeds)} enabled COMC RSS feed(s)...")
+        _emit(f"Syncing {len(feeds)} active COMC RSS feed(s)...")
         res = sync_all_comc_rss_feeds(force=bool(manual))
         msg = (
-            f"COMC RSS sync complete: synced {res.get('feeds_synced', 0)}/{res.get('feeds_total', 0)} feed(s), "
+            f"{disc_note}COMC RSS sync complete: synced {res.get('feeds_synced', 0)}/{res.get('feeds_total', 0)} feed(s), "
             f"upserted {res.get('total_upserted', 0)} floor(s)."
         )
         _emit(msg)

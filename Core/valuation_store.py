@@ -1225,6 +1225,15 @@ def ensure_v2_valuation_schema(conn: sqlite3.Connection) -> None:
             ON comc_checklist_floors(set_norm, subset_norm, card_number_norm);
         CREATE INDEX IF NOT EXISTS idx_comc_floors_set_cal
             ON comc_checklist_floors(set_norm, subset_norm, condition_bucket);
+
+        CREATE TABLE IF NOT EXISTS comc_year_directory_cache (
+            dir_key      TEXT PRIMARY KEY,
+            sport        TEXT NOT NULL,
+            year         TEXT NOT NULL,
+            entries_json TEXT NOT NULL,
+            fetched_at   TEXT NOT NULL,
+            expires_at   TEXT NOT NULL
+        );
         """
     )
 
@@ -1235,6 +1244,37 @@ def ensure_v2_valuation_schema(conn: sqlite3.Connection) -> None:
     for col_name, col_def in _V2_CARD_AUDIT_COLUMNS:
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE card_valuation_audit ADD COLUMN {col_name} {col_def}")
+
+    feed_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(comc_rss_feeds)").fetchall()
+    }
+    for col_name, col_def in (
+        ("discovery_status", "TEXT NOT NULL DEFAULT 'active'"),
+        ("auto_discovered", "INTEGER NOT NULL DEFAULT 0"),
+        ("discovery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("next_retry_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in feed_cols:
+            conn.execute(f"ALTER TABLE comc_rss_feeds ADD COLUMN {col_name} {col_def}")
+
+    floor_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(comc_checklist_floors)").fetchall()
+    }
+    for col_name, col_def in (
+        ("active_ask_ladder_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("print_run_hint", "INTEGER"),
+        ("card_family", "TEXT NOT NULL DEFAULT 'base'"),
+        ("detail_enriched_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in floor_cols:
+            conn.execute(f"ALTER TABLE comc_checklist_floors ADD COLUMN {col_name} {col_def}")
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_comc_floors_matrix "
+        "ON comc_checklist_floors(set_norm, card_family, condition_bucket)"
+    )
 
 
 @contextmanager
