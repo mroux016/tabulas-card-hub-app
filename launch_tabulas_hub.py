@@ -1909,16 +1909,34 @@ def _safe_quota_status() -> dict:
     }
 
 
+def _get_gemini_billing_circuit_fields() -> dict:
+    try:
+        from Core.vision_grader import get_billing_circuit_status
+
+        st = get_billing_circuit_status("gemini") or {}
+        is_open = bool(st.get("open"))
+        return {
+            "billing_circuit_open": is_open,
+            "billing_circuit_reason": str(st.get("message") or "") if is_open else "",
+        }
+    except Exception:
+        return {"billing_circuit_open": False, "billing_circuit_reason": ""}
+
+
 def _safe_ai_budget_summary() -> dict:
     try:
         from Core.valuation_ai_pipeline import get_ai_budget_summary
 
-        return get_ai_budget_summary(db_path=_DEFAULT_VALUATION_DB_PATH)
+        res = get_ai_budget_summary(db_path=_DEFAULT_VALUATION_DB_PATH)
+        if "billing_circuit_open" not in res:
+            res.update(_get_gemini_billing_circuit_fields())
+        return res
     except Exception:
         return {
             "day_key": "",
             "month_key": "",
             "allowed": True,
+            **_get_gemini_billing_circuit_fields(),
             "daily_cap_usd": 5.0,
             "monthly_cap_usd": 50.0,
             "daily_spent_usd": 0.0,
@@ -1951,6 +1969,7 @@ def _build_v2_quotas_payload() -> dict:
     )
     monthly_q = _safe_quota_status()
     ai_budget = _safe_ai_budget_summary()
+    cb_fields = _get_gemini_billing_circuit_fields()
     vault_configured = {k: bool(has_secret(k)) for k in UI_VAULT_SECRET_KEYS}
     return {
         "ebay_browse": ebay_usage,
@@ -1960,6 +1979,7 @@ def _build_v2_quotas_payload() -> dict:
         "gemini_grounded_search": monthly_q.get("gemini_grounded_search") or {"used": 0, "limit": 5000, "remaining": 5000},
         "monthly_quotas": monthly_q,
         "ai_budget": ai_budget,
+        **cb_fields,
         "vault_configured": vault_configured,
     }
 
@@ -7854,6 +7874,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "dynamic_floor": dyn_floor_entry,
                     "fees": v2_math.get("fees") or {},
                     "ai_budget_summary": _safe_ai_budget_summary(),
+                    **_get_gemini_billing_circuit_fields(),
                     "quotas": _safe_quota_status(),
                 },
                 no_cache=True,
@@ -14201,6 +14222,33 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/api/valuation/ai-reset-circuit":
+            from Core.vision_grader import reset_billing_circuit
+
+            p_in = payload if isinstance(payload, dict) else {}
+            provider_arg = str(p_in.get("provider") or "gemini").strip().lower() or "gemini"
+            if provider_arg in ("all", "*"):
+                reset_billing_circuit(None)
+            elif provider_arg in ("gemini", "cardsight"):
+                reset_billing_circuit(provider_arg)
+            else:
+                reset_billing_circuit("gemini")
+                provider_arg = "gemini"
+
+            cb_fields = _get_gemini_billing_circuit_fields()
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "provider": provider_arg,
+                    **cb_fields,
+                    "ai_budget": _safe_ai_budget_summary(),
+                    "message": f"Reset HTTP 402 billing circuit-breaker for '{provider_arg}'.",
+                },
+                no_cache=True,
+            )
+            return
+
         if route == "/api/valuation/ai-deep-comp" and isinstance(payload, dict):
             import cli as _cli_mod
             from Core.ai_comp_analyst import SUPPORTED_AI_COMP_MODELS, run_ai_deep_comp
@@ -14211,6 +14259,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 run_valuation_ai_pipeline,
             )
             from Core.valuation_engine import get_card_valuation_audit, record_card_valuation_audit
+            from Core.vision_grader import BillingPaymentRequiredError
 
             pol = load_pricing_policy()
             v2_cfg = pol.get("valuation_v2") if isinstance(pol.get("valuation_v2"), dict) else {}
@@ -14276,6 +14325,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         db_path=_DEFAULT_VALUATION_DB_PATH,
                         policy=pol,
                     )
+                except BillingPaymentRequiredError as exc:
+                    cb_fields = _get_gemini_billing_circuit_fields()
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "success": False,
+                            "http_status": 402,
+                            "error_code": "billing_payment_required",
+                            "error": str(exc),
+                            "billing_circuit_open": True,
+                            "billing_circuit_reason": cb_fields.get("billing_circuit_reason") or str(exc),
+                            "quotas": _safe_quota_status(),
+                        },
+                        status=402,
+                        no_cache=True,
+                    )
+                    return
                 except Exception as exc:
                     self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
                     return
@@ -14313,6 +14379,23 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         transport=_DEFAULT_AI_COMP_TRANSPORT,
                         db_path=_DEFAULT_VALUATION_DB_PATH,
                     )
+                except BillingPaymentRequiredError as exc:
+                    cb_fields = _get_gemini_billing_circuit_fields()
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "success": False,
+                            "http_status": 402,
+                            "error_code": "billing_payment_required",
+                            "error": str(exc),
+                            "billing_circuit_open": True,
+                            "billing_circuit_reason": cb_fields.get("billing_circuit_reason") or str(exc),
+                            "quotas": _safe_quota_status(),
+                        },
+                        status=402,
+                        no_cache=True,
+                    )
+                    return
                 except Exception as exc:
                     self._send_json({"ok": False, "success": False, "error": str(exc), "quotas": _safe_quota_status()}, status=400, no_cache=True)
                     return

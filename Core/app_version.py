@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.30.0-beta.1"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.2"
 DEFAULT_FALLBACK_DATE = "2026-12-16"
 DEFAULT_FALLBACK_TITLE = (
-    "Valuation Engine v2 Phases 1–4: Multi-Source Comps, SlabSquatch ETL & Watcher, Position-Locked Player Thesaurus, Gemini 4 Hydrogen/Neon Pipeline, REST API, Settings Backup, Classic-Runtime React UI & Edge-Case Benchmark Suite"
+    "Sandbox Read-Only SlabSquatch Drive Scan, Canonical TCDB Set Name Normalization & Gemini 4 HTTP 402 Circuit-Breaker Reset"
 )
 
 _PRE_STAGE_RANKS = {

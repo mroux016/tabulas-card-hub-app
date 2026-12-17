@@ -3,6 +3,22 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.2",
+      "date": "2026-12-16",
+      "title": "Sandbox Read-Only SlabSquatch Drive Scan, Canonical TCDB Set Name Normalization & Gemini 4 HTTP 402 Circuit-Breaker Reset",
+      "summary": "Focused bugfix patch for v0.30.0-beta.2: allows read-only SlabSquatch Google Drive folder scanning in APP_MODE=sandbox without mutating Drive pending_*.json stubs, normalizes SlabSquatch email filenames to canonical TCDB checklist set names while skipping non-set Substack admin files, syncs Gemini 4 Hydrogen/Neon token pricing rates, surfaces HTTP 402 billing circuit-breaker state across /api/valuation/ai-deep-comp, /api/valuation/ai-budget, and /api/valuation/v2/quotas, and adds POST /api/valuation/ai-reset-circuit plus UI Reset Circuit Breaker alerts.",
+      "sections": {
+        "Bug Fixes": [
+          "Read-Only SlabSquatch Google Drive Scan in Sandbox Mode (Core/pack_odds_engine.py): Updated `get_slabsquatch_gdrive_dir()` to keep blocking Google Drive when `TABULAS_TEST_VAULT_DIR` is set while allowing `APP_MODE=sandbox` to read `load_pricing_policy().get('slabsquatch_automation', {}).get('watched_gdrive_dir')` (with fallback to `TABULAS_SLABSQUATCH_GDRIVE_DIR`, `scraper_settings`, and `DEFAULT_GDRIVE_SLABSQUATCH_DIR`), and updated `scan_and_ingest_slabsquatch_folder()`, `resolve_matching_pending_stubs()`, and `check_pending_slabsquatch_reminders()` to treat the Google Drive folder strictly read-only in sandbox mode without moving, deleting, or rewriting `pending_*.json` stubs.",
+          "Canonical SlabSquatch Filename-to-TCDB Set Normalization & Admin Skip (Core/pack_odds_engine.py): Added `_infer_canonical_set_name_from_slabsquatch_source()` (stripping `YYYYMMDD_` date prefixes and trailing Substack descriptors, normalizing split years like `2025_26` -> `2025-26` and sport aliases `NBA`/`MLB`/`NFL`/`NHL`/`F1`, and matching local `Set_Checklists/*.csv` / `Set_Pack_Odds.json` via token overlap + `SequenceMatcher`) and `_is_non_set_slabsquatch_admin_source()` to skip Substack verification-code, payment-receipt, and sign-in files during folder scans.",
+          "Gemini 4 Pricing Rate Sync, HTTP 402 Surfacing & Circuit-Breaker Reset (Core/valuation_ai_pipeline.py, launch_tabulas_hub.py, App.jsx): Updated `_MODEL_PRICING_PER_M_TOKENS` (`gemini-4-hydrogen`: `1.50` / `0.075` / `7.50`; `gemini-4-neon`: `3.00` / `0.15` / `15.00`), added `POST /api/valuation/ai-reset-circuit` calling `reset_billing_circuit('gemini')`, returned HTTP 402 + `billing_circuit_open` / `billing_circuit_reason` from `/api/valuation/ai-deep-comp`, `/api/valuation/ai-budget`, `/api/valuation/v2/quotas`, and `/api/valuation/audit/<sku>`, and added inline Google AI Studio Prepay billing alerts with a **Reset Circuit Breaker** button in `CompAuditDrawer` and `StorefrontPricingPolicyStudioCard`."
+        ],
+        "Tests": [
+          "Beta.2 Bugfix Regression Tests & Route Coverage (tests/test_v030_beta2_bugfixes.py, tests/test_bughunt_all_endpoints.py): Added isolated tests covering read-only Google Drive scanning in `APP_MODE=sandbox`, SlabSquatch filename-to-TCDB set matching & admin-file skipping, Gemini 4 pricing rate sync, HTTP 402 surfacing, `POST /api/valuation/ai-reset-circuit`, and registered the new route in `tests/test_bughunt_all_endpoints.py`."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.1",
       "date": "2026-12-16",
       "title": "Valuation Engine v2 Phases 1–4: Multi-Source Comps, SlabSquatch ETL & Watcher, Position-Locked Player Thesaurus, Gemini 4 Hydrogen/Neon Pipeline, REST API, Settings Backup, Classic-Runtime React UI & Edge-Case Benchmark Suite",

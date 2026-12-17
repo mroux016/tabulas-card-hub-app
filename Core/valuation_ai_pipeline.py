@@ -45,6 +45,7 @@ import Core.secret_vault as _vault
 import Core.valuation_store as _valuation_store
 from Core.vision_grader import (
     BillingPaymentRequiredError,
+    get_billing_circuit_status,
     is_billing_circuit_open,
     trip_billing_circuit,
 )
@@ -70,17 +71,17 @@ FORBIDDEN_GEMINI4_KEYS: frozenset[str] = frozenset(
 
 _MODEL_PRICING_PER_M_TOKENS: dict[str, dict[str, float]] = {
     "gemini-4-hydrogen": {
-        "input": 0.15,
-        "cached_input": 0.0075,
-        "output": 0.60,
-        "thought": 0.60,
+        "input": 1.50,
+        "cached_input": 0.075,
+        "output": 7.50,
+        "thought": 7.50,
         "grounding_per_query": 0.035,
     },
     "gemini-4-neon": {
-        "input": 1.25,
-        "cached_input": 0.0625,
-        "output": 5.00,
-        "thought": 5.00,
+        "input": 3.00,
+        "cached_input": 0.15,
+        "output": 15.00,
+        "thought": 15.00,
         "grounding_per_query": 0.035,
     },
 }
@@ -679,11 +680,16 @@ def get_ai_budget_summary(
     daily_rem = round(max(eff_daily_cap - daily_stats["est_cost_usd"], 0.0), 6)
     monthly_rem = round(max(eff_monthly_cap - monthly_stats["est_cost_usd"], 0.0), 6)
     allowed = (daily_stats["est_cost_usd"] < eff_daily_cap) and (monthly_stats["est_cost_usd"] < eff_monthly_cap)
+    cb_state = get_billing_circuit_status("gemini") or {}
+    cb_open = bool(cb_state.get("open"))
+    cb_reason = str(cb_state.get("message") or "") if cb_open else ""
 
     return {
         "day_key": day_k,
         "month_key": month_k,
         "allowed": allowed,
+        "billing_circuit_open": cb_open,
+        "billing_circuit_reason": cb_reason,
         "daily_cap_usd": eff_daily_cap,
         "monthly_cap_usd": eff_monthly_cap,
         "daily_spent_usd": daily_stats["est_cost_usd"],

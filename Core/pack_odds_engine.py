@@ -54,6 +54,7 @@ DEFAULT_GDRIVE_SLABSQUATCH_DIR = Path(r"G:\My Drive\Tabulas Card Hub\SlabSquatch
 DEFAULT_PENDING_REMINDER_HOURS = 48.0
 
 _ORIG_CHECKLIST_DIR = Path(getattr(_cfg, "CHECKLIST_DIR", Path(_cfg._INITIAL_BASE_DIR) / "Data" / "Checklists_and_Resources"))
+_ORIG_SET_CHECKLISTS_DIR = Path(getattr(_cfg, "SET_CHECKLISTS_DIR", _ORIG_CHECKLIST_DIR / "Set_Checklists"))
 
 _PACK_ODDS_STORE_LOCK = threading.Lock()
 _PACK_ODDS_STORE_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
@@ -204,8 +205,8 @@ def get_slabsquatch_gdrive_dir(gdrive_dir: Optional[Path | str] = None) -> Optio
     """
     Resolves the optional Google Drive SlabSquatch mirror folder
     (default `G:\\My Drive\\Tabulas Card Hub\\SlabSquatch_Imports`).
-    Returns `None` when absent or when running in isolated test/sandbox mode
-    without an explicit `gdrive_dir`.
+    Returns `None` when absent or when running in isolated pytest mode (`TABULAS_TEST_VAULT_DIR`)
+    without an explicit `gdrive_dir`. Allowed read-only in `APP_MODE=sandbox`.
     """
     if gdrive_dir is not None and str(gdrive_dir).strip():
         cand = Path(gdrive_dir)
@@ -213,10 +214,25 @@ def get_slabsquatch_gdrive_dir(gdrive_dir: Optional[Path | str] = None) -> Optio
 
     if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
         return None
-    if str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox":
-        return None
 
     env_dir = str(os.environ.get("TABULAS_SLABSQUATCH_GDRIVE_DIR") or "").strip()
+
+    try:
+        from Core.pricing_policy import load_pricing_policy
+
+        pol = load_pricing_policy()
+        sq_cfg = pol.get("slabsquatch_automation") if isinstance(pol.get("slabsquatch_automation"), Mapping) else {}
+        pol_gd = str(sq_cfg.get("watched_gdrive_dir") or "").strip()
+        if pol_gd:
+            cand = Path(pol_gd)
+            is_default_pol = os.path.normcase(str(cand)) == os.path.normcase(str(DEFAULT_GDRIVE_SLABSQUATCH_DIR))
+            if is_default_pol and env_dir and Path(env_dir).is_dir():
+                return Path(env_dir)
+            if cand.is_dir():
+                return cand
+    except Exception:
+        pass
+
     if env_dir:
         cand = Path(env_dir)
         return cand if cand.is_dir() else None
@@ -1523,6 +1539,297 @@ def _detect_sheet_columns(headers: list[str]) -> dict[str, Any]:
     return col_map
 
 
+_SLABSQUATCH_ADMIN_FILENAME_RE = re.compile(
+    r"\b(?:verification\s+code|verify\s+your\s+email|payment\s+receipt|subscription\s+receipt|"
+    r"billing\s+receipt|sign\s+in|log\s+in|magic\s+link|login\s+link|password\s+reset|"
+    r"reset\s+your\s+password|one[\s-]+time\s+(?:code|passcode)|account\s+verification)\b",
+    re.IGNORECASE,
+)
+_SLABSQUATCH_ADMIN_BODY_RE = re.compile(
+    r"\b(?:verification\s+code|payment\s+receipt|your\s+receipt\s+from|sign\s+in\s+to\s+substack|"
+    r"log\s+in\s+to\s+substack|magic\s+link|confirm\s+your\s+email|one[\s-]+time\s+passcode)\b",
+    re.IGNORECASE,
+)
+_SLABSQUATCH_LEADING_DATE_RE = re.compile(
+    r"^(?:19|20)\d{2}[-_]?(?:0[1-9]|1[0-2])[-_]?(?:0[1-9]|[12]\d|3[01])[\s_-]+"
+)
+_SLABSQUATCH_DESCRIPTOR_TAIL_RE = re.compile(
+    r"(?:^|\s)(?:"
+    r"early\s+acc(?:ess|\w*)?"
+    r"|production\s+(?:numbers?|runs?|n\w*|r\w*)?"
+    r"|print\s+(?:runs?|r\w*)?"
+    r"|pack\s+odds"
+    r"|deep\s+d(?:ive|\w*)?"
+    r"|parallels?"
+    r"|inserts?"
+    r"|guide"
+    r"|breakdown"
+    r"|checklist"
+    r"|analysis"
+    r"|preview"
+    r"|spreadsheet"
+    r"|slabsquatch"
+    r"|substack"
+    r"|newsletter"
+    r"|full\s+list"
+    r")\b.*$",
+    re.IGNORECASE,
+)
+_SPORT_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bNBA\b", re.IGNORECASE), "Basketball"),
+    (re.compile(r"\bMLB\b", re.IGNORECASE), "Baseball"),
+    (re.compile(r"\bNFL\b", re.IGNORECASE), "Football"),
+    (re.compile(r"\bNHL\b", re.IGNORECASE), "Hockey"),
+    (re.compile(r"\bF1\b", re.IGNORECASE), "Formula 1 Racing"),
+)
+_SPORT_CANON_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("basketball", ("basketball", "nba", "wnba")),
+    ("baseball", ("baseball", "mlb")),
+    ("football", ("football", "nfl")),
+    ("hockey", ("hockey", "nhl")),
+    ("formula1", ("formula 1", "f1", "formula 1 racing")),
+    ("soccer", ("soccer", "mls", "uefa", "fifa", "premier league")),
+    ("golf", ("golf", "pga")),
+    ("ufc", ("ufc", "mma")),
+)
+_SET_MATCH_STOPWORDS: frozenset[str] = frozenset(
+    {"and", "the", "of", "cards", "trading", "basketball", "baseball", "football", "hockey", "soccer", "golf", "formula", "racing"}
+)
+
+
+def _normalize_split_season_years(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        y1 = int(m.group(1))
+        y2 = int(m.group(2))
+        if y2 == (y1 + 1) % 100:
+            return f"{y1}-{m.group(2)}"
+        return m.group(0)
+
+    return re.sub(r"(?<![0-9A-Za-z])((?:19|20)\d{2})[_/\s](\d{2})(?![0-9])", _repl, str(text or ""))
+
+
+def _extract_set_years(text: str) -> set[str]:
+    norm = _normalize_split_season_years(text)
+    years: set[str] = set()
+    for m in re.finditer(r"\b((?:19|20)\d{2}(?:-\d{2})?)\b", norm):
+        years.add(m.group(1))
+    return years
+
+
+def _extract_set_sport(text: str) -> str:
+    low = f" {str(text or '').lower()} "
+    for sport_key, kws in _SPORT_CANON_KEYWORDS:
+        for kw in kws:
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", low):
+                return sport_key
+    return ""
+
+
+def _collect_known_local_set_names(store_path: Optional[Path | str] = None) -> list[str]:
+    """
+    Collects canonical set names from local `Set_Checklists/*.csv` and `Set_Pack_Odds.json`.
+    Respects `TABULAS_TEST_VAULT_DIR` isolation so tests never read live `C:\\Tabulas Card Hub\\Data`.
+    """
+    out: list[str] = []
+    seen_cf: set[str] = set()
+
+    def _add(raw_name: str) -> None:
+        cleaned = _clean_label(_normalize_split_season_years(str(raw_name or "").replace("_", " ")))
+        if cleaned and cleaned.casefold() not in seen_cf:
+            seen_cf.add(cleaned.casefold())
+            out.append(cleaned)
+
+    chk_dirs: list[Path] = []
+    is_test_iso = bool(str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip())
+    if is_test_iso:
+        cur_chk = Path(getattr(_cfg, "SET_CHECKLISTS_DIR", _ORIG_SET_CHECKLISTS_DIR))
+        if cur_chk != _ORIG_SET_CHECKLISTS_DIR and cur_chk.is_dir():
+            chk_dirs.append(cur_chk)
+        if store_path is not None:
+            sp_chk = Path(store_path).parent / "Set_Checklists"
+            if sp_chk.is_dir() and sp_chk not in chk_dirs:
+                chk_dirs.append(sp_chk)
+    else:
+        try:
+            if hasattr(_cfg, "get_set_checklists_read_dirs"):
+                chk_dirs.extend([Path(d) for d in _cfg.get_set_checklists_read_dirs() if Path(d).is_dir()])
+            else:
+                cur_chk = Path(getattr(_cfg, "SET_CHECKLISTS_DIR", _ORIG_SET_CHECKLISTS_DIR))
+                if cur_chk.is_dir():
+                    chk_dirs.append(cur_chk)
+        except Exception:
+            pass
+
+    for cdir in chk_dirs:
+        try:
+            for csv_p in sorted(cdir.glob("*.csv")):
+                _add(csv_p.stem)
+        except Exception:
+            continue
+
+    try:
+        store = load_pack_odds_store(store_path=store_path)
+        for sk, srec in (store.get("sets") or {}).items():
+            if isinstance(srec, Mapping):
+                _add(str(srec.get("set_name") or sk))
+            else:
+                _add(str(sk))
+    except Exception:
+        pass
+
+    return out
+
+
+def _is_non_set_slabsquatch_admin_source(
+    filename: str = "",
+    text_lines: Sequence[str] = (),
+) -> bool:
+    """
+    Returns True for non-set Substack admin emails/files (verification codes,
+    payment receipts, sign-in links) so folder scans never pollute `Set_Pack_Odds.json`.
+    """
+    stem = Path(str(filename or "")).stem
+    stem_norm = _clean_label(stem.replace("_", " ").replace("-", " "))
+    if stem_norm and _SLABSQUATCH_ADMIN_FILENAME_RE.search(stem_norm):
+        return True
+
+    non_empty = [str(ln).strip() for ln in (text_lines or ()) if str(ln).strip()]
+    if not non_empty:
+        return False
+
+    head_blob = "\n".join(non_empty[:15])
+    if _SLABSQUATCH_ADMIN_BODY_RE.search(head_blob):
+        full_blob = "\n".join(non_empty[:120])
+        has_odds_or_pr = bool(
+            _GUIDE_PR_RE.search(full_blob)
+            or _GUIDE_TILDE_NUM_RE.search(full_blob)
+            or _ODDS_RATIO_RE.search(full_blob)
+            or _SERIAL_SLASH_RE.search(full_blob)
+        )
+        if not has_odds_or_pr:
+            return True
+    return False
+
+
+def _infer_canonical_set_name_from_slabsquatch_source(
+    filename: str = "",
+    text_lines: Sequence[str] = (),
+    known_sets: Optional[Iterable[str]] = None,
+) -> str:
+    """
+    Normalizes SlabSquatch email/spreadsheet filenames into canonical TCDB set names:
+      - Strips leading `YYYYMMDD_` date prefixes
+      - Normalizes split years (`2026_27` -> `2026-27`, `2025_26` -> `2025-26`)
+      - Strips trailing post descriptors (`Early Access`, `Production Numbers`, `Print Runs`,
+        `Deep Dive`, `Parallels`, `Inserts`, `Guide`, truncated trailing words)
+      - Normalizes sport aliases (`NBA` -> `Basketball`, `MLB` -> `Baseball`,
+        `NFL` -> `Football`, `NHL` -> `Hockey`, `F1` -> `Formula 1 Racing`)
+      - Matches against `known_sets` using token overlap + `SequenceMatcher`, falling back
+        to the cleaned set title when no local checklist exists yet.
+    """
+    raw_stem = Path(str(filename or "")).stem.strip()
+    if not raw_stem and text_lines:
+        for ln in text_lines[:10]:
+            s_ln = str(ln or "").strip()
+            if not s_ln:
+                continue
+            if s_ln.lower().startswith("subject:"):
+                raw_stem = s_ln.split(":", 1)[1].strip()
+                break
+            if not _PENDING_HEADER_IGNORE_RE.match(s_ln):
+                raw_stem = s_ln
+                break
+
+    work = _SLABSQUATCH_LEADING_DATE_RE.sub("", raw_stem).strip()
+    work = _normalize_split_season_years(work)
+    work = work.replace("_", " ")
+    work = re.sub(r"\s+[-–—]\s+", " ", work)
+    work = _clean_label(work)
+
+    # Strip trailing Substack/newsletter descriptors (including truncated tails like `Production N`)
+    stripped = _SLABSQUATCH_DESCRIPTOR_TAIL_RE.sub("", work).strip()
+    if stripped:
+        work = _clean_label(stripped)
+
+    # Drop truncated single-letter trailing token on long filenames (e.g. "... Production N" if missed)
+    toks = work.split()
+    if len(raw_stem) >= 40 and len(toks) >= 3 and len(toks[-1]) == 1 and toks[-1].upper() not in ("U", "X", "A"):
+        work = " ".join(toks[:-1])
+
+    for pat, repl in _SPORT_ALIAS_PATTERNS:
+        work = pat.sub(repl, work)
+    cleaned_title = _clean_label(work)
+    if not cleaned_title:
+        return "Unknown Set"
+
+    known_list = [_clean_label(s) for s in (known_sets or ()) if _clean_label(s)]
+    if not known_list:
+        return cleaned_title
+
+    cand_cf = cleaned_title.casefold()
+    for ks in known_list:
+        if ks.casefold() == cand_cf:
+            return ks
+
+    cand_years = _extract_set_years(cleaned_title)
+    cand_sport = _extract_set_sport(cleaned_title)
+    hint_sport = cand_sport
+    if not hint_sport and text_lines:
+        hint_sport = _extract_set_sport(" ".join(str(x) for x in list(text_lines)[:25]))
+
+    def _core_tokens(s: str) -> list[str]:
+        norm = _normalize_split_season_years(s).lower()
+        raw_t = re.findall(r"[a-z0-9]+(?:-[0-9]{2})?", norm)
+        return [t for t in raw_t if t not in _SET_MATCH_STOPWORDS]
+
+    cand_core = _core_tokens(cleaned_title)
+    cand_core_set = set(cand_core)
+    if not cand_core_set:
+        return cleaned_title
+
+    scored: list[tuple[float, str, str]] = []
+    for ks in known_list:
+        ks_years = _extract_set_years(ks)
+        if cand_years and ks_years and cand_years.isdisjoint(ks_years):
+            continue
+        ks_sport = _extract_set_sport(ks)
+        if cand_sport and ks_sport and cand_sport != ks_sport:
+            continue
+
+        ks_core = _core_tokens(ks)
+        ks_core_set = set(ks_core)
+        if not ks_core_set:
+            continue
+
+        inter = cand_core_set & ks_core_set
+        if not inter:
+            continue
+
+        union = cand_core_set | ks_core_set
+        core_jaccard = len(inter) / float(len(union))
+        cand_cov = len(inter) / float(len(cand_core_set))
+        ks_cov = len(inter) / float(len(ks_core_set))
+        seq_ratio = SequenceMatcher(None, cand_cf, ks.casefold()).ratio()
+        core_seq = SequenceMatcher(None, " ".join(cand_core), " ".join(ks_core)).ratio()
+
+        exact_core_match = (cand_core_set == ks_core_set) and len(cand_core_set) >= 2
+        fuzzy_match = (cand_cov >= 0.75 and ks_cov >= 0.75 and core_jaccard >= 0.80 and seq_ratio >= 0.68)
+        if not (exact_core_match or fuzzy_match):
+            continue
+
+        sport_bonus = 0.08 if (hint_sport and ks_sport == hint_sport) else 0.0
+        score = (0.50 * core_jaccard) + (0.25 * seq_ratio) + (0.25 * core_seq) + sport_bonus
+        scored.append((score, ks, ks_sport))
+
+    if not scored:
+        return cleaned_title
+
+    scored.sort(key=lambda it: it[0], reverse=True)
+    if len(scored) >= 2 and abs(scored[0][0] - scored[1][0]) < 1e-6 and scored[0][2] != scored[1][2]:
+        return cleaned_title
+    return scored[0][1]
+
+
 def parse_slabsquatch_spreadsheet(
     source: Union[str, Path, bytes],
     *,
@@ -1540,17 +1847,22 @@ def parse_slabsquatch_spreadsheet(
     eff_filename = _clean_label(filename or detected_name)
     ext = Path(eff_filename).suffix.lower() if eff_filename else ""
 
-    eff_set = _clean_label(set_name)
-    if not eff_set and eff_filename:
-        stem_clean = Path(eff_filename).stem.replace("_", " ").replace("-", " ")
-        stem_clean = re.sub(r"\b(?:slabsquatch|print\s*runs?|pack\s*odds)\b", "", stem_clean, flags=re.IGNORECASE)
-        eff_set = _clean_label(stem_clean)
-    eff_set = eff_set or "Unknown Set"
-
     if not ext and raw_bytes.lstrip().startswith(b"%PDF"):
         ext = ".pdf"
     elif not ext and raw_bytes[:2] == b"PK":
         ext = ".xlsx"
+
+    eff_set = _clean_label(set_name)
+    if not eff_set and eff_filename:
+        preview_lines: list[str] = []
+        if ext in (".txt", ".md", ""):
+            preview_lines = raw_bytes.decode("utf-8-sig", errors="replace").splitlines()[:30]
+        eff_set = _infer_canonical_set_name_from_slabsquatch_source(
+            eff_filename,
+            preview_lines,
+            _collect_known_local_set_names(),
+        )
+    eff_set = eff_set or "Unknown Set"
 
     if ext == ".pdf":
         lines = extract_pdf_lines(raw_bytes)
@@ -1733,11 +2045,29 @@ def ingest_pack_odds_file(
     eff_filename = _clean_label(filename or detected_name)
     source_hash = hashlib.sha256(raw_bytes).hexdigest()
 
+    ext = Path(eff_filename).suffix.lower() if eff_filename else ""
+    preview_lines: list[str] = []
+    if ext in (".txt", ".md", ""):
+        preview_lines = raw_bytes.decode("utf-8-sig", errors="replace").splitlines()[:120]
+
     eff_set = _clean_label(set_name)
-    if not eff_set and eff_filename:
-        stem_clean = Path(eff_filename).stem.replace("_", " ").replace("-", " ")
-        stem_clean = re.sub(r"\b(?:slabsquatch|print\s*runs?|pack\s*odds)\b", "", stem_clean, flags=re.IGNORECASE)
-        eff_set = _clean_label(stem_clean)
+    if not eff_set:
+        if _is_non_set_slabsquatch_admin_source(eff_filename, preview_lines):
+            return {
+                "success": True,
+                "skipped_admin": True,
+                "skipped_duplicate": False,
+                "source_hash": source_hash,
+                "source_name": eff_filename or "inline",
+                "set_name": "",
+                "subsets_updated": 0,
+                "message": f"Skipped non-set SlabSquatch admin file '{eff_filename or 'inline'}'.",
+            }
+        eff_set = _infer_canonical_set_name_from_slabsquatch_source(
+            eff_filename,
+            preview_lines,
+            _collect_known_local_set_names(store_path=store_path),
+        )
     eff_set = eff_set or "Unknown Set"
 
     if not force and has_slabsquatch_source_hash(source_hash, db_path=db_path):
@@ -1751,7 +2081,6 @@ def ingest_pack_odds_file(
             "message": f"Skipped duplicate SlabSquatch source '{eff_filename or eff_set}' (SHA-256 match).",
         }
 
-    ext = Path(eff_filename).suffix.lower() if eff_filename else ""
     known_subs, _ = _get_checklist_subsets_for_set(eff_set)
     eff_subs = list(checklist_subsets) if checklist_subsets is not None else known_subs
 
@@ -1976,15 +2305,20 @@ def resolve_matching_pending_stubs(
     ingested_files: Iterable[str] = (),
     *,
     now: Optional[datetime] = None,
+    readonly_dirs: Optional[Iterable[Path | str]] = None,
 ) -> list[dict[str, Any]]:
     """
     Marks and archives `pending_<slug>.json` stubs into `<dir>/resolved/` whenever
     a matching `.xlsx`/`.csv`/spreadsheet for that set/slug has been ingested.
+    Directories listed in `readonly_dirs` are inspected read-only without moving,
+    deleting, or rewriting any `pending_*.json` files.
     """
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     resolved_ts = ref_now.isoformat(timespec="seconds")
+
+    ro_set = {os.path.normcase(str(Path(d).resolve())) for d in (readonly_dirs or ()) if d}
 
     ingested_labels = [str(s).strip() for s in ingested_sets if str(s or "").strip()]
     ingested_slugs = {_normalize_slabsquatch_slug(s) for s in ingested_labels}
@@ -2002,6 +2336,7 @@ def resolve_matching_pending_stubs(
     for sdir in scan_dirs:
         if not sdir.is_dir():
             continue
+        is_ro = os.path.normcase(str(sdir.resolve())) in ro_set
         for stub_path in sorted(sdir.glob("pending_*.json")):
             if not stub_path.is_file():
                 continue
@@ -2014,6 +2349,20 @@ def resolve_matching_pending_stubs(
 
             matched = _stub_matches_ingested(stub_path, stub_data, ingested_slugs, ingested_labels)
             if not matched:
+                continue
+
+            if is_ro:
+                resolved_items.append(
+                    {
+                        "stub_file": stub_path.name,
+                        "path": str(stub_path),
+                        "archive_path": "",
+                        "read_only": True,
+                        "set_name": str(stub_data.get("set_name") or ""),
+                        "matched": str(matched),
+                        "resolved_at": resolved_ts,
+                    }
+                )
                 continue
 
             updated = dict(stub_data)
@@ -2033,7 +2382,9 @@ def resolve_matching_pending_stubs(
             resolved_items.append(
                 {
                     "stub_file": stub_path.name,
+                    "path": str(stub_path),
                     "archive_path": str(archive_path),
+                    "read_only": False,
                     "set_name": str(updated.get("set_name") or ""),
                     "matched": str(matched),
                     "resolved_at": resolved_ts,
@@ -2049,15 +2400,21 @@ def check_pending_slabsquatch_reminders(
     now: Optional[datetime] = None,
     notifications_csv: Optional[Path | str] = None,
     emit_notifications: bool = True,
+    readonly_dirs: Optional[Iterable[Path | str]] = None,
+    already_resolved_paths: Optional[Iterable[Path | str]] = None,
 ) -> dict[str, Any]:
     """
     Checks unresolved `pending_*.json` stubs across `scan_dirs` and emits at most one
     deduplicated Hub inbox reminder per stub once older than `reminder_hours` (default 48h).
+    Directories listed in `readonly_dirs` are inspected read-only (never rewriting stubs).
     """
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     threshold_h = max(float(reminder_hours or DEFAULT_PENDING_REMINDER_HOURS), 0.0)
+
+    ro_set = {os.path.normcase(str(Path(d).resolve())) for d in (readonly_dirs or ()) if d}
+    skip_paths = {os.path.normcase(str(Path(p).resolve())) for p in (already_resolved_paths or ()) if p}
 
     pending_stubs: list[dict[str, Any]] = []
     reminders_emitted: list[dict[str, Any]] = []
@@ -2067,8 +2424,11 @@ def check_pending_slabsquatch_reminders(
     for sdir in scan_dirs:
         if not sdir.is_dir():
             continue
+        is_ro = os.path.normcase(str(sdir.resolve())) in ro_set
         for stub_path in sorted(sdir.glob("pending_*.json")):
             if not stub_path.is_file():
+                continue
+            if os.path.normcase(str(stub_path.resolve())) in skip_paths:
                 continue
             try:
                 stub_data = json.loads(stub_path.read_text(encoding="utf-8-sig"))
@@ -2094,6 +2454,7 @@ def check_pending_slabsquatch_reminders(
                 "post_url": post_url,
                 "age_hours": age_hours,
                 "reminder_sent_at": str(stub_data.get("reminder_sent_at") or ""),
+                "read_only": is_ro,
             }
             pending_stubs.append(entry_info)
 
@@ -2123,11 +2484,12 @@ def check_pending_slabsquatch_reminders(
                     now=ref_now,
                 )
 
-            rem_ts = ref_now.isoformat(timespec="seconds")
-            updated_stub = dict(stub_data)
-            updated_stub["reminder_sent_at"] = rem_ts
-            updated_stub["reminder_notification_id"] = nid
-            _cfg.atomic_write_text(stub_path, json.dumps(updated_stub, indent=2), encoding="utf-8")
+            if not is_ro:
+                rem_ts = ref_now.isoformat(timespec="seconds")
+                updated_stub = dict(stub_data)
+                updated_stub["reminder_sent_at"] = rem_ts
+                updated_stub["reminder_notification_id"] = nid
+                _cfg.atomic_write_text(stub_path, json.dumps(updated_stub, indent=2), encoding="utf-8")
 
             if emitted:
                 reminders_emitted.append(
@@ -2169,9 +2531,15 @@ def scan_and_ingest_slabsquatch_folder(
     `.csv`, `.pdf`, `.txt`, and `.md` files, ingests new ones (SHA-256 deduplicated),
     auto-resolves matching `pending_<slug>.json` stubs, and emits a single deduplicated
     Hub reminder for any pending stub older than `pending_reminder_hours` (default 48h).
+    When `APP_MODE=sandbox`, the Google Drive folder is treated strictly read-only.
     """
     local_dir = get_slabsquatch_imports_dir(imports_dir)
     gd_dir = get_slabsquatch_gdrive_dir(gdrive_dir) if include_gdrive else None
+
+    is_sandbox = str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox" or (
+        not str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip()
+        and bool(getattr(_cfg, "is_sandbox_mode", lambda: False)())
+    )
 
     scan_dirs: list[Path] = []
     seen_dirs: set[str] = set()
@@ -2183,16 +2551,24 @@ def scan_and_ingest_slabsquatch_folder(
             seen_dirs.add(norm_d)
             scan_dirs.append(d)
 
+    readonly_dirs: list[Path] = []
+    if is_sandbox and gd_dir is not None and gd_dir.is_dir():
+        if not local_dir.is_dir() or os.path.normcase(str(gd_dir.resolve())) != os.path.normcase(str(local_dir.resolve())):
+            readonly_dirs.append(gd_dir)
+
     if not scan_dirs:
         return {
             "success": True,
             "imports_dir": str(local_dir),
             "gdrive_dir": str(gd_dir) if gd_dir else "",
             "gdrive_scanned": False,
+            "gdrive_read_only": False,
             "scanned_dirs": [],
             "files_scanned": 0,
             "files_ingested": 0,
             "files_skipped_duplicate": 0,
+            "files_skipped_admin": 0,
+            "skipped_admin_files": [],
             "pending_resolved": [],
             "pending_reminders": [],
             "unresolved_pending_count": 0,
@@ -2212,6 +2588,8 @@ def scan_and_ingest_slabsquatch_folder(
 
     ingested = 0
     skipped = 0
+    skipped_admin = 0
+    skipped_admin_files: list[str] = []
     errors: list[str] = []
     results: list[dict[str, Any]] = []
     ingested_sets: list[str] = []
@@ -2227,6 +2605,10 @@ def scan_and_ingest_slabsquatch_folder(
                 force=force,
             )
             results.append(res)
+            if res.get("skipped_admin"):
+                skipped_admin += 1
+                skipped_admin_files.append(fpath.name)
+                continue
             if res.get("set_name"):
                 ingested_sets.append(str(res["set_name"]))
             ingested_files.append(fpath.name)
@@ -2250,6 +2632,7 @@ def scan_and_ingest_slabsquatch_folder(
         ingested_sets,
         ingested_files=ingested_files,
         now=now,
+        readonly_dirs=readonly_dirs,
     )
     rem_res: dict[str, Any] = {"reminders_emitted": [], "pending_stubs": []}
     if check_pending_reminders:
@@ -2258,6 +2641,8 @@ def scan_and_ingest_slabsquatch_folder(
             reminder_hours=pending_reminder_hours,
             now=now,
             notifications_csv=notifications_csv,
+            readonly_dirs=readonly_dirs,
+            already_resolved_paths=[r.get("path") for r in pending_resolved if r.get("path")],
         )
 
     return {
@@ -2265,10 +2650,13 @@ def scan_and_ingest_slabsquatch_folder(
         "imports_dir": str(local_dir),
         "gdrive_dir": str(gd_dir) if gd_dir else "",
         "gdrive_scanned": bool(gd_dir is not None and gd_dir in scan_dirs),
+        "gdrive_read_only": bool(readonly_dirs),
         "scanned_dirs": [str(d) for d in scan_dirs],
         "files_scanned": len(files),
         "files_ingested": ingested,
         "files_skipped_duplicate": skipped,
+        "files_skipped_admin": skipped_admin,
+        "skipped_admin_files": skipped_admin_files,
         "pending_resolved": pending_resolved,
         "pending_reminders": rem_res.get("reminders_emitted") or [],
         "unresolved_pending_count": len(rem_res.get("pending_stubs") or []),
@@ -2375,6 +2763,8 @@ __all__ = [
     "DEFAULT_PACK_CONFIGS",
     "DEFAULT_PENDING_REMINDER_HOURS",
     "SCHEMA_VERSION",
+    "_infer_canonical_set_name_from_slabsquatch_source",
+    "_is_non_set_slabsquatch_admin_source",
     "assign_rarity_ranks",
     "check_pending_slabsquatch_reminders",
     "check_slabsquatch_rss_feed",

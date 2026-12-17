@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.1";
+const APP_VERSION = "0.30.0-beta.2";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -22354,6 +22354,7 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   const [portfolioFloor, setPortfolioFloor] = useState(null);
   const [v2Quotas, setV2Quotas] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [resettingCircuit, setResettingCircuit] = useState(false);
   const [calcParams, setCalcParams] = useState({
     unit_price: '2.50',
     card_count: '3',
@@ -22484,6 +22485,28 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   const activePrev = preview?.active || {};
   const pfSum = portfolioFloor?.summary || {};
   const aiBud = v2Quotas?.ai_budget || {};
+  const billingCircuitOpen = Boolean(v2Quotas?.billing_circuit_open || aiBud?.billing_circuit_open);
+  const billingCircuitReason = v2Quotas?.billing_circuit_reason || aiBud?.billing_circuit_reason || '';
+
+  const handleResetBillingCircuit = () => {
+    setResettingCircuit(true);
+    fetch(`${NODE_API_BASE}/valuation/ai-reset-circuit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'gemini' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          loadV2Telemetry();
+          pushNotification('Circuit Breaker Reset', 'Gemini API HTTP 402 circuit-breaker cleared for this session.', 'Valuation', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Reset Failed', res?.error || 'Could not reset circuit breaker.', 'Valuation', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Reset Error', e.message, 'Valuation', 'error'))
+      .finally(() => setResettingCircuit(false));
+  };
 
   return (
     <div className={`lg:col-span-12 ${skin.cardBg} border border-indigo-500/40 rounded-2xl p-4 space-y-4`}>
@@ -22839,6 +22862,28 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
           </span>
         </div>
       </div>
+
+      {billingCircuitOpen && (
+        <div className="rounded-xl bg-amber-950/75 border border-rose-500/75 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-extrabold text-amber-200">
+              ⚠️ Gemini API HTTP 402 Billing Circuit-Breaker Open
+            </div>
+            <div className="text-[11px] text-rose-100/90">
+              Google AI Studio Prepay billing requires a &gt;$0 balance ($5 min deposit to unlock Ultra monthly credits). Top up your Prepay balance, then click Reset Circuit Breaker without restarting the server.
+              {billingCircuitReason ? <span className="ml-1 font-mono text-amber-300">({billingCircuitReason})</span> : null}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={resettingCircuit}
+            onClick={handleResetBillingCircuit}
+            className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 text-white font-bold text-xs shrink-0 disabled:opacity-50"
+          >
+            {resettingCircuit ? '⏳ Resetting...' : '🔄 Reset Circuit Breaker'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -22854,6 +22899,8 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const [applyingTier, setApplyingTier] = useState(false);
   const [showIvalBreakdown, setShowIvalBreakdown] = useState(false);
   const [showVetoed, setShowVetoed] = useState(true);
+  const [billing402Error, setBilling402Error] = useState(null);
+  const [resettingCircuit, setResettingCircuit] = useState(false);
 
   const sku = String(target?.sku || target?.card?.SKU || '').trim();
   const batchName = String(target?.batchName || target?.card?._BatchName || '').trim();
@@ -22876,6 +22923,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   useEffect(() => {
     if (sku) {
       setAudit(null);
+      setBilling402Error(null);
       fetchAudit();
     }
   }, [sku, fetchAudit]);
@@ -22918,6 +22966,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
 
   const handleRunAiDeepComp = () => {
     setAiBusy(true);
+    setBilling402Error(null);
     fetch(`${NODE_API_BASE}/valuation/ai-deep-comp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -22930,19 +22979,46 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
         persist: true,
       }),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((data) => ({ status: r.status, res: data })).catch(() => ({ status: r.status, res: null })))
+      .then(({ status, res }) => {
         if (res && (res.ok || res.success)) {
+          setBilling402Error(null);
           fetchAudit();
           if (onValuationUpdated) onValuationUpdated(res);
           const costNote = res.est_cost_usd != null ? ` • $${safeNum(res.est_cost_usd, 0).toFixed(4)}` : '';
           pushNotification('🧠 AI Deep-Comp Complete', `Grounded valuation via ${aiModel} (${thinkingLevel}): Market $${safeNum(res.Market_Value ?? res.market_value, 0).toFixed(2)}${costNote}`, 'Valuation', 'success');
+        } else if (status === 402 || res?.http_status === 402 || res?.billing_circuit_open) {
+          const msg = res?.billing_circuit_reason || res?.error || 'Gemini API returned HTTP 402 Payment Required.';
+          setBilling402Error(msg);
+          fetchAudit();
+          pushNotification('Gemini Billing Required (HTTP 402)', msg, 'Valuation', 'error');
         } else {
           pushNotification('AI Deep-Comp Failed', res?.error || 'Check GEMINI_API_KEY in Private API Vault.', 'Valuation', 'warning');
         }
       })
       .catch((e) => pushNotification('AI Deep-Comp Error', e.message, 'Valuation', 'error'))
       .finally(() => setAiBusy(false));
+  };
+
+  const handleResetBillingCircuit = () => {
+    setResettingCircuit(true);
+    fetch(`${NODE_API_BASE}/valuation/ai-reset-circuit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'gemini' }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && (res.ok || res.success)) {
+          setBilling402Error(null);
+          fetchAudit();
+          pushNotification('Circuit Breaker Reset', 'Gemini API HTTP 402 circuit-breaker cleared. You can retry AI Valuation now.', 'Valuation', 'success', { toastOnly: true });
+        } else {
+          pushNotification('Reset Failed', res?.error || 'Could not reset circuit breaker.', 'Valuation', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Reset Error', e.message, 'Valuation', 'error'))
+      .finally(() => setResettingCircuit(false));
   };
 
   const handleApplyTier = (tierKey, tierPrice) => {
@@ -22988,6 +23064,8 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const thTrace = audit?.thesaurus_trace || audit?.fallback_anchor || {};
   const aiMeta = audit?.ai_deep_comp || audit?.ai_escalation || {};
   const aiUsage = aiMeta?.usage || {};
+  const showBilling402Alert = Boolean(billing402Error || audit?.billing_circuit_open || audit?.ai_budget_summary?.billing_circuit_open);
+  const billing402Text = billing402Error || audit?.billing_circuit_reason || audit?.ai_budget_summary?.billing_circuit_reason || '';
   const strPctVal = audit?.str_pct ?? v2Math.str_pct;
   const liqTier = String(audit?.liquidity_tier || v2Math.liquidity_tier || 'ILLIQUID').toUpperCase();
   const popDilution = String(audit?.pop_dilution_risk || grading.pop_dilution_risk || v2Math.pop_dilution_risk || 'LOW').toUpperCase();
@@ -23321,6 +23399,25 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
                   </button>
                 </div>
               </div>
+              {showBilling402Alert && (
+                <div className="rounded-lg bg-amber-950/75 border border-rose-500/75 p-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="font-extrabold text-amber-200">⚠️ Gemini HTTP 402 Payment Required — Circuit-Breaker Open</div>
+                    <div className="text-rose-100/90">
+                      Google AI Studio Prepay billing requires a &gt;$0 balance ($5 min deposit to unlock Ultra monthly credits). Top up your Prepay balance, then reset below.
+                      {billing402Text ? <span className="ml-1 font-mono text-amber-300">({billing402Text})</span> : null}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={resettingCircuit}
+                    onClick={handleResetBillingCircuit}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white font-bold shrink-0 disabled:opacity-50"
+                  >
+                    {resettingCircuit ? '⏳ Resetting...' : '🔄 Reset Circuit Breaker'}
+                  </button>
+                </div>
+              )}
               {(aiUsage.input_tokens > 0 || aiMeta.est_cost_usd != null) && (
                 <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-fuchsia-200 bg-slate-950/80 border border-fuchsia-900/60 rounded-lg px-2.5 py-1.5">
                   <span>Cache Hit: {(aiUsage.cached_tokens || 0).toLocaleString()} / {(aiUsage.input_tokens || 0).toLocaleString()} tok ({safeNum(aiMeta.cached_hit_rate_pct, 0).toFixed(1)}%)</span>
