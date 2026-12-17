@@ -307,27 +307,15 @@ def test_phase_c_ui_dev_visibility_display_dropdown_and_phase_b_controls(
             # Dev button is visible in dev/sandbox mode
             assert page.locator("[data-testid='header-dev-btn']").is_visible()
 
-            # Restored standalone top-bar C | S | L Spacing pill (Display dropdown removed)
+            # Top-bar Display dropdown and standalone spacing toggle are both absent
             assert page.locator("[data-testid='header-display-dropdown-btn']").count() == 0
-            density_toggle = page.locator("[data-testid='header-density-toggle']")
-            assert density_toggle.is_visible()
-            toggle_box_before = density_toggle.bounding_box()
-            assert toggle_box_before is not None
-            for d_id, d_lbl in (("compact", "C"), ("standard", "S"), ("comfortable", "L")):
-                btn_d = density_toggle.locator(f"[data-header-density-option='{d_id}']")
-                assert btn_d.is_visible()
-                assert btn_d.inner_text().strip() == d_lbl
+            assert page.locator("[data-testid='header-density-toggle']").count() == 0
 
-            density_toggle.locator("[data-header-density-option='comfortable']").click()
-            page.wait_for_timeout(120)
-            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
-            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "comfortable"
-            toggle_box_after = density_toggle.bounding_box()
-            assert toggle_box_after is not None and abs(toggle_box_after["height"] - toggle_box_before["height"]) <= 1.0
-
-            # Bottom-left Nav-Rail Paint Palette popover (Theme Skins + WYSIWYG Auto|XS|S|M|L|XL)
+            # Bottom-left Nav-Rail Paint Palette popover (Theme Skins + Layout Spacing + WYSIWYG Auto|XS|S|M|L|XL)
             palette_btn = page.locator("[data-testid='nav-appearance-palette-btn']")
             assert palette_btn.is_visible()
+            assert palette_btn.get_attribute("title") == "Appearance: Skins, Spacing & Text Size"
+            assert palette_btn.get_attribute("aria-label") == "Appearance: Skins, Spacing & Text Size"
             palette_btn.click()
             page.wait_for_timeout(150)
             pop = page.locator("[data-testid='nav-appearance-popover']")
@@ -339,6 +327,20 @@ def test_phase_c_ui_dev_visibility_display_dropdown_and_phase_b_controls(
 
             assert page.locator("[data-testid='nav-appearance-skins-group'] [data-appearance-skin-option]").count() >= 9
 
+            spacing_grp = page.locator("[data-testid='nav-appearance-spacing-group']")
+            assert spacing_grp.is_visible()
+            for s_id, s_lbl in (("compact", "Compact"), ("standard", "Standard"), ("comfortable", "Comfortable")):
+                btn_s = spacing_grp.locator(f"[data-appearance-spacing-option='{s_id}']")
+                assert btn_s.is_visible()
+                assert btn_s.inner_text().strip() == s_lbl
+
+            spacing_grp.locator("[data-appearance-spacing-option='comfortable']").click()
+            page.wait_for_timeout(120)
+            assert spacing_grp.locator("[data-appearance-spacing-option='comfortable']").get_attribute("aria-pressed") == "true"
+            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "comfortable"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "comfortable"
+
+            assert page.locator("[data-testid='nav-appearance-text-size-group'] [data-appearance-text-size-option='auto']").inner_text().strip() == "Auto"
             fs_values = []
             heights = []
             for f_id in ("xs", "s", "m", "l", "xl"):
@@ -392,16 +394,20 @@ def test_phase_c_ui_dev_visibility_display_dropdown_and_phase_b_controls(
             assert page.locator("[data-testid='ui-text-size-selector'] [data-text-size-option='xl']").get_attribute("aria-pressed") == "true"
             assert page.locator("[data-testid='ui-density-selector'] [data-density-option='comfortable']").get_attribute("aria-pressed") == "true"
 
-            # Reset via Paint Palette popover + restore standard spacing
+            # Reset via Paint Palette popover restores default skin, standard spacing & auto text size
             palette_btn.click()
             page.wait_for_timeout(120)
             page.locator("[data-testid='nav-appearance-reset-btn']").click()
             page.wait_for_timeout(120)
             assert page.evaluate("() => document.documentElement.dataset.textSize") == "auto"
+            assert page.evaluate("() => document.documentElement.dataset.uiDensity") == "standard"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_text_size_v1')") == "auto"
+            assert page.evaluate("() => window.localStorage.getItem('tabulas_ui_density_v1')") == "standard"
             assert page.evaluate("() => window.localStorage.getItem('tabulas_skin')") == "screenshot_signature_3d"
             page.keyboard.press("Escape")
-            density_toggle.locator("[data-header-density-option='standard']").click()
-            page.wait_for_timeout(100)
+            page.wait_for_timeout(120)
+            assert page.locator("[data-testid='ui-text-size-selector'] [data-text-size-option='auto']").get_attribute("aria-pressed") == "true"
+            assert page.locator("[data-testid='ui-density-selector'] [data-density-option='standard']").get_attribute("aria-pressed") == "true"
 
             # Phase B controls in Settings -> Integrations
             page.locator("[data-settings-category='integrations']").click()

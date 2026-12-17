@@ -34,6 +34,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote as _url_quote, unquote, urlparse
 
+warnings.filterwarnings(
+    "ignore",
+    message=r"builtin type (SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
+    category=DeprecationWarning,
+)
+
 _ACTIVE_HTTP_SERVER = None
 _ACTIVE_SERVER_PORT = 5000
 _ACTIVE_FORCE_BROWSER = False

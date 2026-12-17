@@ -671,25 +671,28 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                                 }"""
                             )
 
-                        def _click_header_density(opt_id: str) -> None:
-                            toggle = page.locator("[data-testid='header-density-toggle']")
-                            assert toggle.is_visible()
-                            toggle.locator(f"[data-header-density-option='{opt_id}']").click()
-                            page.wait_for_timeout(180)
+                        assert page.locator("[data-testid='header-density-toggle']").count() == 0
 
-                        # Verify bottom-nav Paint Palette popover opens cleanly
-                        palette_btn = page.locator("[data-testid='nav-appearance-palette-btn']")
-                        assert palette_btn.is_visible()
-                        palette_btn.click()
-                        page.wait_for_timeout(120)
-                        assert page.locator("[data-testid='nav-appearance-popover']").is_visible()
-                        page.keyboard.press("Escape")
-                        page.wait_for_timeout(80)
+                        def _click_popover_spacing(opt_id: str) -> None:
+                            palette_btn = page.locator("[data-testid='nav-appearance-palette-btn']")
+                            assert palette_btn.is_visible()
+                            palette_btn.click()
+                            page.wait_for_timeout(120)
+                            pop = page.locator("[data-testid='nav-appearance-popover']")
+                            assert pop.is_visible()
+                            assert pop.locator("[data-testid='nav-appearance-skins-group']").is_visible()
+                            spacing_grp = pop.locator("[data-testid='nav-appearance-spacing-group']")
+                            assert spacing_grp.is_visible()
+                            assert pop.locator("[data-testid='nav-appearance-text-size-group']").is_visible()
+                            spacing_grp.locator(f"[data-appearance-spacing-option='{opt_id}']").click()
+                            page.wait_for_timeout(150)
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(80)
 
-                        _click_header_density("compact")
+                        _click_popover_spacing("compact")
                         m_compact = _measure_batch_density_metrics()
 
-                        _click_header_density("comfortable")
+                        _click_popover_spacing("comfortable")
                         m_comf = _measure_batch_density_metrics()
 
                         assert m_compact["rootFs"] == "15px" and m_comf["rootFs"] == "15px", (
@@ -718,7 +721,7 @@ def test_ui_boot_smoke_renders_cleanly_without_errors(isolated_ui_boot_server: d
                         assert page.evaluate("() => getComputedStyle(document.documentElement).fontSize") == "15px"
 
                         # Restore compact + auto text size
-                        _click_header_density("compact")
+                        _click_popover_spacing("compact")
                         page.set_viewport_size({"width": 1440, "height": 900})
 
                         # Phase D Settings Audit & Snapshot Backup/Restore UI checks

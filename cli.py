@@ -17,9 +17,16 @@ import sys
 import threading
 import time
 import traceback
+import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"builtin type (SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute",
+    category=DeprecationWarning,
+)
 
 import pandas as pd
 

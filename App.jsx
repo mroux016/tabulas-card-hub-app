@@ -34348,15 +34348,15 @@ function App() {
             })}
           </nav>
 
-          {/* Combined Appearance Paint Palette (Theme Skins + WYSIWYG Text Size) */}
+          {/* Combined Appearance Paint Palette (Theme Skins + Layout Spacing + WYSIWYG Text Size) */}
           <div ref={appearancePopoverRef} className={`p-2 border-t ${skin.border} shrink-0 flex justify-center`}>
             <button
               type="button"
               data-testid="nav-appearance-palette-btn"
               aria-haspopup="dialog"
               aria-expanded={showAppearancePopover}
-              aria-label="Appearance: Theme Skins & Text Size"
-              title="Appearance: Theme Skins & Text Size"
+              aria-label="Appearance: Skins, Spacing & Text Size"
+              title="Appearance: Skins, Spacing & Text Size"
               onClick={() => setShowAppearancePopover((prev) => !prev)}
               className={`w-full flex items-center ${navExpanded ? 'justify-between px-2.5' : 'justify-center px-1'} py-2 rounded-xl border transition cursor-pointer ${
                 showAppearancePopover
@@ -34395,7 +34395,7 @@ function App() {
                     style={{ background: skin.swatch }}
                   />
                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-950/75 border border-slate-700/70 text-slate-200">
-                    {UI_TEXT_SIZE_OPTIONS.find((o) => o.id === uiTextSize)?.shortLabel || 'Auto'}
+                    {UI_DENSITY_OPTIONS.find((o) => o.id === uiDensity)?.shortLabel || 'S'} · {UI_TEXT_SIZE_OPTIONS.find((o) => o.id === uiTextSize)?.shortLabel || 'Auto'}
                   </span>
                 </span>
               ) : (
@@ -34427,10 +34427,20 @@ function App() {
                     type="button"
                     data-testid="nav-appearance-reset-btn"
                     onClick={() => {
-                      changeSkin('screenshot_signature_3d');
-                      changeUiTextSize('auto');
+                      setSkinKey('screenshot_signature_3d');
+                      safeLocalStorageSet('tabulas_skin', 'screenshot_signature_3d');
+                      setUiDensity('standard');
+                      safeLocalStorageSet(UI_DENSITY_STORAGE_KEY, 'standard');
+                      setBatchToolbarCollapsed(false);
+                      setUiTextSize('auto');
+                      safeLocalStorageSet(UI_TEXT_SIZE_STORAGE_KEY, 'auto');
+                      syncUiPrefsToBackend({
+                        skin: 'screenshot_signature_3d',
+                        ui_density: 'standard',
+                        text_size: 'auto',
+                      });
                     }}
-                    title="Reset Theme Skin & Text Size to defaults"
+                    title="Reset Theme Skin, Layout Spacing & Text Size to defaults"
                     className="text-[11px] font-semibold text-slate-400 hover:text-white underline-offset-2 hover:underline"
                   >
                     Reset
@@ -34471,6 +34481,46 @@ function App() {
                         </button>
                       );
                     })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-slate-300">Layout Spacing</span>
+                    <span className="text-[10px] text-slate-400 font-mono">
+                      {UI_DENSITY_OPTIONS.find((o) => o.id === uiDensity)?.label || 'Standard'}
+                    </span>
+                  </div>
+                  <div
+                    data-testid="nav-appearance-spacing-group"
+                    role="group"
+                    aria-label="Layout Spacing"
+                    className="rounded-xl bg-slate-950/90 border border-slate-800 p-1 grid grid-cols-3 gap-1"
+                  >
+                    {UI_DENSITY_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-density-ignore="1"
+                        data-appearance-spacing-option={opt.id}
+                        aria-pressed={uiDensity === opt.id}
+                        onClick={() => changeUiDensity(opt.id)}
+                        title={`${opt.label} Spacing — ${opt.desc}`}
+                        style={{
+                          minHeight: '30px',
+                          fontSize: '11px',
+                          lineHeight: 1,
+                          padding: '0 6px',
+                        }}
+                        className={`inline-flex items-center justify-center rounded-lg font-bold transition whitespace-nowrap ${
+                          uiDensity === opt.id
+                            ? `${skin.accentActive} shadow`
+                            : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -35001,33 +35051,6 @@ function App() {
                 {showMonitor ? '▶️ Hide Monitor' : `🖥️ Monitor${anyLaneRunning ? ' (Live)' : ''}`}
               </button>
             )}
-            <div
-              data-testid="header-density-toggle"
-              role="group"
-              aria-label="UI Spacing"
-              style={{ height: '34px' }}
-              className="inline-flex items-center rounded-xl bg-slate-950/90 border border-slate-700/80 p-0.5 gap-0.5 shrink-0"
-            >
-              {UI_DENSITY_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  data-density-ignore="1"
-                  data-header-density-option={opt.id}
-                  aria-pressed={uiDensity === opt.id}
-                  onClick={() => changeUiDensity(opt.id)}
-                  title={`${opt.label} Spacing — ${opt.desc}`}
-                  style={{ minWidth: '26px', height: '28px', fontSize: '11px', lineHeight: 1 }}
-                  className={`inline-flex items-center justify-center rounded-lg px-1.5 font-extrabold transition whitespace-nowrap ${
-                    uiDensity === opt.id
-                      ? `${skin.accentActive} shadow`
-                      : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
-                  }`}
-                >
-                  {opt.shortLabel}
-                </button>
-              ))}
-            </div>
             <button
               type="button"
               data-testid="top-right-settings-gear"
