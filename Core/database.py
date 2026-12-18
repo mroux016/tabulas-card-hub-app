@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import pandas as pd
 
@@ -43,6 +43,7 @@ from Core.config import (
     PROCESSED_ARCHIVE_DIR,
     REFERENCE_TEMPLATES_DIR,
     REVIEWED_CARDS_DIR,
+    SET_CHECKLISTS_DIR,
     SKU_COUNTER_FILE,
     SKU_START,
     atomic_write_bytes,
@@ -60,6 +61,7 @@ from Core.config import (
     parse_unified_card_filename,
     sanitize_filename_part,
     strip_accents,
+    strip_redundant_set_prefix,
 )
 import Core.config as _cfg
 from Core.graded_cards import (
@@ -1225,6 +1227,421 @@ def audit_inventory_attributes_against_checklist(
         "mismatches": mismatches,
         "fixed_count": len(fixed_skus),
         "fixed_skus": fixed_skus,
+    }
+
+
+_REF_BRACKET_RE = re.compile(r"^(\[[^\]]+\]_)\[([^\]]+)\](_\[#.*)$")
+
+
+def cleanup_redundant_set_prefixes_in_checklists(
+    *,
+    dry_run: bool = True,
+    set_names: Optional[Sequence[str]] = None,
+    selected_pairs: Optional[Sequence[dict[str, Any]]] = None,
+    sync_inventory_and_refs: bool = True,
+    set_checklists_dir: Optional[Path | str] = None,
+    master_checklist_path: Optional[Path | str] = None,
+    inventory_file: Optional[Path | str] = None,
+    batches_dir: Optional[Path | str] = None,
+    reference_templates_dir: Optional[Path | str] = None,
+    db_path: Optional[Path | str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """
+    Scans `Set_Checklists/*.csv` (and `Master_Checklist.csv`) for redundant set-name
+    prefixes in `Subset_Parallel`/`Subset` using `strip_redundant_set_prefix()`.
+    In `dry_run=True` mode, returns per-(Set, Old_Subset -> New_Subset) diffs with
+    affected checklist/inventory/batch/reference counts and collision skips.
+    In `dry_run=False` mode, atomically updates Set_Checklists, rebuilds Master_Checklist,
+    updates Inventory.csv (marking `Needs_Revalue=True` + invalidating stack cache),
+    updates uncommitted batch manifests, safely renames non-colliding Reference_Library
+    templates, and bumps reference cache generation.
+    """
+    def _emit(msg: str) -> None:
+        if log_cb is not None:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
+    is_custom_paths = any(
+        p is not None
+        for p in (set_checklists_dir, master_checklist_path, inventory_file, batches_dir, reference_templates_dir)
+    )
+    eff_chk_dir = Path(set_checklists_dir) if set_checklists_dir is not None else Path(SET_CHECKLISTS_DIR)
+    eff_master_path = Path(master_checklist_path) if master_checklist_path is not None else Path(CHECKLIST_PATH)
+    eff_inv_path = Path(inventory_file) if inventory_file is not None else Path(INVENTORY_FILE)
+    eff_batches_dir = Path(batches_dir) if batches_dir is not None else Path(BATCHES_DIR)
+    eff_ref_dir = Path(reference_templates_dir) if reference_templates_dir is not None else Path(REFERENCE_TEMPLATES_DIR)
+
+    if not is_custom_paths:
+        eff_chk_dir = _cfg.resolve_sandbox_write_path(eff_chk_dir)
+        eff_master_path = _cfg.resolve_sandbox_write_path(eff_master_path)
+        eff_inv_path = _cfg.resolve_sandbox_write_path(eff_inv_path)
+        eff_batches_dir = _cfg.resolve_sandbox_write_path(eff_batches_dir)
+        eff_ref_dir = _cfg.resolve_sandbox_write_path(eff_ref_dir)
+
+    target_set_keys = {
+        canonical_set_key(str(s).strip())
+        for s in (set_names or ())
+        if str(s or "").strip() and str(s).strip().lower() not in ("all", "all sets")
+    }
+    selected_pair_keys: Optional[set[tuple[str, str]]] = None
+    if selected_pairs is not None:
+        selected_pair_keys = {
+            (canonical_set_key(str(p.get("set_name") or p.get("set") or "")), str(p.get("old_subset") or "").strip())
+            for p in selected_pairs
+            if isinstance(p, dict) and str(p.get("old_subset") or "").strip()
+        }
+
+    # Pre-index Inventory.csv rows by (canonical_set_key(Set), subset)
+    inv_df = None
+    inv_counts: dict[tuple[str, str], int] = defaultdict(int)
+    if eff_inv_path.is_file():
+        try:
+            inv_df = pd.read_csv(eff_inv_path, dtype=str, keep_default_na=False)
+            for _, ir in inv_df.iterrows():
+                s_k = canonical_set_key(str(ir.get("Set") or ""))
+                sub_v = str(ir.get("Subset") or ir.get("Subset_Parallel") or "").strip()
+                if s_k and sub_v:
+                    inv_counts[(s_k, sub_v)] += 1
+        except Exception:
+            inv_df = None
+
+    # Pre-index uncommitted batches
+    batch_files: list[tuple[Path, Path, pd.DataFrame]] = []
+    batch_counts: dict[tuple[str, str], int] = defaultdict(int)
+    if eff_batches_dir.is_dir():
+        for b_dir in sorted(eff_batches_dir.iterdir()):
+            if not b_dir.is_dir() or (b_dir / "_COMMITTED.lock").exists():
+                continue
+            man_p = b_dir / "Batch_Inventory_Manifest.csv"
+            if not man_p.is_file():
+                continue
+            try:
+                bdf = pd.read_csv(man_p, dtype=str, keep_default_na=False)
+                batch_files.append((b_dir, man_p, bdf))
+                for _, br in bdf.iterrows():
+                    s_k = canonical_set_key(str(br.get("Set") or ""))
+                    sub_v = str(br.get("Subset_Parallel") or br.get("Subset") or "").strip()
+                    if s_k and sub_v:
+                        batch_counts[(s_k, sub_v)] += 1
+            except Exception:
+                continue
+
+    # Pre-index Reference_Library/<Set>/ folders by canonical_set_key
+    ref_set_dirs: dict[str, Path] = {}
+    if eff_ref_dir.is_dir():
+        for ent in sorted(eff_ref_dir.iterdir()):
+            if not ent.is_dir() or ent.name.startswith(".") or ent.name.lower() in ("logs", "reports"):
+                continue
+            sk = canonical_set_key(ent.name.replace("_", " "))
+            if sk and sk not in ref_set_dirs:
+                ref_set_dirs[sk] = ent
+
+    def _find_ref_rename_candidates(set_key: str, old_sub: str, new_sub: str) -> list[tuple[Path, Path]]:
+        s_dir = ref_set_dirs.get(set_key)
+        if s_dir is None or not s_dir.is_dir():
+            return []
+        old_san = sanitize_filename_part(old_sub)[:42].rstrip("_")
+        new_san = sanitize_filename_part(new_sub)[:42].rstrip("_")
+        if not old_san or not new_san or old_san == new_san:
+            return []
+        cands: list[tuple[Path, Path]] = []
+        for f in sorted(s_dir.iterdir()):
+            if not f.is_file():
+                continue
+            m = _REF_BRACKET_RE.match(f.name)
+            if not m:
+                continue
+            if m.group(2) != old_san:
+                continue
+            dst = s_dir / f"{m.group(1)}[{new_san}]{m.group(3)}"
+            if not dst.exists():
+                cands.append((f, dst))
+        return cands
+
+    csv_files: list[Path] = []
+    if eff_chk_dir.is_dir():
+        csv_files = sorted(p for p in eff_chk_dir.glob("*.csv") if p.is_file())
+
+    sets_scanned = 0
+    diff_map: dict[tuple[str, str], dict[str, Any]] = {}
+    total_collisions_skipped = 0
+    modified_csv_frames: list[tuple[Path, pd.DataFrame]] = []
+    all_set_frames_for_master: list[pd.DataFrame] = []
+    affected_sets_list: list[str] = []
+    seen_affected_sk: set[str] = set()
+
+    _emit(f"Scanning {len(csv_files)} set checklist(s) for redundant subset prefixes (dry_run={dry_run})...")
+
+    for csv_p in csv_files:
+        try:
+            df = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
+        except Exception:
+            continue
+        if df.empty:
+            all_set_frames_for_master.append(df)
+            continue
+
+        sub_col = "Subset_Parallel" if "Subset_Parallel" in df.columns else ("Subset" if "Subset" in df.columns else "")
+        set_col = "Set" if "Set" in df.columns else ""
+        cnum_col = "Card_Number" if "Card_Number" in df.columns else ("Card Number" if "Card Number" in df.columns else "")
+        if not sub_col:
+            all_set_frames_for_master.append(df)
+            continue
+
+        set_name_disp = ""
+        if set_col:
+            for v in df[set_col]:
+                if str(v or "").strip():
+                    set_name_disp = str(v).strip()
+                    break
+        if not set_name_disp:
+            set_name_disp = csv_p.stem.replace("_", " ")
+
+        sk = canonical_set_key(set_name_disp)
+        if target_set_keys and sk not in target_set_keys:
+            all_set_frames_for_master.append(df)
+            continue
+
+        sets_scanned += 1
+
+        # Build existing (norm(Card_Number), norm(Subset)) -> set of row indices for collision guard
+        existing_by_cnum_sub: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for idx_r, row_r in df.iterrows():
+            cn_n = norm(str(row_r.get(cnum_col) or "").lstrip("#")) if cnum_col else ""
+            sb_n = norm(str(row_r.get(sub_col) or ""))
+            existing_by_cnum_sub[(cn_n, sb_n)].append(idx_r)
+
+        planned_targets: set[tuple[str, str]] = set()
+        csv_dirty = False
+
+        for idx_r, row_r in df.iterrows():
+            row_set = str(row_r.get(set_col) or "").strip() or set_name_disp
+            row_sk = canonical_set_key(row_set)
+            old_sub = str(row_r.get(sub_col) or "").strip()
+            if not old_sub:
+                continue
+            new_sub = strip_redundant_set_prefix(row_set, old_sub)
+            if not new_sub or new_sub == old_sub:
+                continue
+            if selected_pair_keys is not None and (row_sk, old_sub) not in selected_pair_keys:
+                continue
+
+            cn_n = norm(str(row_r.get(cnum_col) or "").lstrip("#")) if cnum_col else ""
+            dest_key = (cn_n, norm(new_sub))
+            existing_holders = existing_by_cnum_sub.get(dest_key) or []
+            has_collision = any(h != idx_r for h in existing_holders) or (cn_n != "" and dest_key in planned_targets)
+
+            dkey = (row_set, old_sub)
+            if dkey not in diff_map:
+                ref_cands = _find_ref_rename_candidates(row_sk, old_sub, new_sub)
+                diff_map[dkey] = {
+                    "set_name": row_set,
+                    "set_key": row_sk,
+                    "old_subset": old_sub,
+                    "new_subset": new_sub,
+                    "checklist_rows_affected": 0,
+                    "inventory_skus_affected": int(inv_counts.get((row_sk, old_sub), 0)),
+                    "batch_rows_affected": int(batch_counts.get((row_sk, old_sub), 0)),
+                    "ref_images_affected": len(ref_cands),
+                    "collisions_skipped": 0,
+                }
+
+            if has_collision:
+                diff_map[dkey]["collisions_skipped"] += 1
+                total_collisions_skipped += 1
+                continue
+
+            planned_targets.add(dest_key)
+            diff_map[dkey]["checklist_rows_affected"] += 1
+
+            if not dry_run:
+                df.at[idx_r, sub_col] = new_sub
+                if sub_col == "Subset_Parallel" and "Subset" in df.columns:
+                    df.at[idx_r, "Subset"] = new_sub
+                csv_dirty = True
+                if row_sk not in seen_affected_sk:
+                    seen_affected_sk.add(row_sk)
+                    affected_sets_list.append(row_set)
+
+        if csv_dirty and not dry_run:
+            modified_csv_frames.append((csv_p, df))
+            _emit(f"  [Clean] {set_name_disp}: cleaned subset prefixes in {csv_p.name}")
+        all_set_frames_for_master.append(df)
+
+    diffs_list = sorted(
+        diff_map.values(),
+        key=lambda d: (d["set_name"].lower(), d["old_subset"].lower()),
+    )
+
+    fixed_skus: list[str] = []
+    updated_batch_rows = 0
+    renamed_ref_images = 0
+
+    if not dry_run and (modified_csv_frames or any(d["checklist_rows_affected"] > 0 for d in diffs_list)):
+        # 1. Atomically write modified Set_Checklists/*.csv
+        for csv_p, df_mod in modified_csv_frames:
+            atomic_write_text(csv_p, df_mod.to_csv(index=False), encoding="utf-8-sig")
+
+        # 2. Rebuild Master_Checklist.csv atomically
+        if all_set_frames_for_master:
+            try:
+                master_df = pd.concat(all_set_frames_for_master, ignore_index=True)
+                eff_master_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(eff_master_path, master_df.to_csv(index=False), encoding="utf-8-sig")
+            except Exception as mc_err:
+                _emit(f"  [!] Master checklist rebuild note: {mc_err}")
+        invalidate_master_checklist_cache(delete_disk_cache=True)
+
+        # Build fast lookup (set_key, old_sub) -> new_sub for non-zero cleaned diffs
+        rename_map: dict[tuple[str, str], str] = {
+            (d["set_key"], d["old_subset"]): d["new_subset"]
+            for d in diffs_list
+            if d["checklist_rows_affected"] > 0
+        }
+
+        if sync_inventory_and_refs and rename_map:
+            # 3. Cascade to Inventory.csv (preserving verified Front_File/Back_File/Corners_File!)
+            if inv_df is not None and not inv_df.empty:
+                inv_dirty = False
+                inv_sub_col = "Subset" if "Subset" in inv_df.columns else ("Subset_Parallel" if "Subset_Parallel" in inv_df.columns else "")
+                invalidated_keys: set[str] = set()
+                if inv_sub_col:
+                    for idx_i, ir in inv_df.iterrows():
+                        row_set = str(ir.get("Set") or "").strip()
+                        r_sk = canonical_set_key(row_set)
+                        old_sub = str(ir.get(inv_sub_col) or "").strip()
+                        new_sub = rename_map.get((r_sk, old_sub))
+                        if not new_sub or new_sub == old_sub:
+                            continue
+                        try:
+                            from Core.valuation_engine import build_stack_cache_key
+
+                            old_sk = build_stack_cache_key(ir.to_dict())
+                            if old_sk:
+                                invalidated_keys.add(old_sk)
+                        except Exception:
+                            pass
+                        inv_df.at[idx_i, inv_sub_col] = new_sub
+                        if "Subset_Parallel" in inv_df.columns and inv_sub_col != "Subset_Parallel":
+                            inv_df.at[idx_i, "Subset_Parallel"] = new_sub
+                        inv_df.at[idx_i, "Needs_Revalue"] = "True"
+                        inv_df.at[idx_i, "Needs_Revalue_Reason"] = "subset_prefix_cleaned"
+                        inv_dirty = True
+                        sku_v = str(ir.get("SKU") or "").strip()
+                        if sku_v:
+                            fixed_skus.append(sku_v)
+                        try:
+                            from Core.valuation_engine import build_stack_cache_key
+
+                            new_sk = build_stack_cache_key(inv_df.loc[idx_i].to_dict())
+                            if new_sk:
+                                invalidated_keys.add(new_sk)
+                        except Exception:
+                            pass
+                if inv_dirty:
+                    if inventory_file is None:
+                        save_inventory_df(inv_df)
+                    else:
+                        atomic_write_text(eff_inv_path, inv_df.to_csv(index=False), encoding="utf-8-sig")
+                    try:
+                        from Core.valuation_engine import invalidate_stack_cache_key
+
+                        for sk_inv in invalidated_keys:
+                            invalidate_stack_cache_key(sk_inv, db_path=db_path)
+                    except Exception:
+                        pass
+                    if inventory_file is None and fixed_skus:
+                        try:
+                            import cli as _cli_mod
+
+                            _cli_mod.upsert_inventory_valuation_meta(
+                                {
+                                    sk_f: {"Needs_Revalue": True, "Needs_Revalue_Reason": "subset_prefix_cleaned"}
+                                    for sk_f in fixed_skus
+                                }
+                            )
+                        except Exception:
+                            pass
+                    _emit(f"  [Inventory] Updated {len(fixed_skus)} SKU(s) & marked Needs_Revalue=True")
+
+            # 4. Cascade to uncommitted batches
+            for b_dir, man_p, bdf in batch_files:
+                if bdf.empty:
+                    continue
+                b_col = "Subset_Parallel" if "Subset_Parallel" in bdf.columns else ("Subset" if "Subset" in bdf.columns else "")
+                if not b_col:
+                    continue
+                b_dirty = False
+                changed_b_skus: dict[str, str] = {}
+                for idx_b, br in bdf.iterrows():
+                    r_sk = canonical_set_key(str(br.get("Set") or ""))
+                    old_sub = str(br.get(b_col) or "").strip()
+                    new_sub = rename_map.get((r_sk, old_sub))
+                    if not new_sub or new_sub == old_sub:
+                        continue
+                    bdf.at[idx_b, b_col] = new_sub
+                    if "Subset" in bdf.columns and b_col != "Subset":
+                        bdf.at[idx_b, "Subset"] = new_sub
+                    b_dirty = True
+                    updated_batch_rows += 1
+                    sku_b = str(br.get("SKU") or "").strip()
+                    if sku_b:
+                        changed_b_skus[sku_b] = new_sub
+                if b_dirty:
+                    atomic_write_text(man_p, bdf.to_csv(index=False), encoding="utf-8-sig")
+                    meta_p = b_dir / "batch_items_metadata.json"
+                    if meta_p.is_file() and changed_b_skus:
+                        try:
+                            raw_m = json.loads(meta_p.read_text(encoding="utf-8-sig"))
+                            if isinstance(raw_m, dict):
+                                for sku_b, n_sub in changed_b_skus.items():
+                                    if isinstance(raw_m.get(sku_b), dict):
+                                        raw_m[sku_b]["Subset_Parallel"] = n_sub
+                                        raw_m[sku_b]["Subset"] = n_sub
+                                atomic_write_text(meta_p, json.dumps(raw_m, indent=2), encoding="utf-8")
+                        except Exception:
+                            pass
+
+            # 5. Safely rename non-colliding Reference_Library/<Set>/ template files
+            for (r_sk, old_sub), new_sub in rename_map.items():
+                for src_p, dst_p in _find_ref_rename_candidates(r_sk, old_sub, new_sub):
+                    try:
+                        if src_p.exists() and not dst_p.exists():
+                            os.replace(str(src_p), str(dst_p))
+                            renamed_ref_images += 1
+                    except Exception:
+                        pass
+
+            # 6. Bump reference cache generation & clear review API caches
+            try:
+                from Core.review_api_helpers import bump_reference_cache_generation, clear_review_api_caches
+
+                bump_reference_cache_generation(changed_sets=affected_sets_list, reason="subset_prefix_cleanup")
+                clear_review_api_caches()
+            except Exception:
+                pass
+
+    return {
+        "ok": True,
+        "success": True,
+        "dry_run": bool(dry_run),
+        "applied": not bool(dry_run),
+        "sets_scanned": sets_scanned,
+        "sets_affected": len({d["set_key"] for d in diffs_list if d["checklist_rows_affected"] > 0}),
+        "affected_sets": affected_sets_list,
+        "total_diffs": len(diffs_list),
+        "total_checklist_rows": sum(d["checklist_rows_affected"] for d in diffs_list),
+        "total_inventory_skus": sum(d["inventory_skus_affected"] for d in diffs_list),
+        "total_batch_rows": sum(d["batch_rows_affected"] for d in diffs_list),
+        "total_ref_images": sum(d["ref_images_affected"] for d in diffs_list),
+        "collisions_skipped": total_collisions_skipped,
+        "fixed_skus": fixed_skus,
+        "updated_batch_rows": updated_batch_rows,
+        "renamed_ref_images": renamed_ref_images,
+        "diffs": diffs_list,
     }
 
 

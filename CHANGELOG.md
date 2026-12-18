@@ -2,6 +2,16 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.10] — 2026-12-17 — Redundant Set-Prefix Subset Cleanup, Zero-Cost Idle-Time Maintenance Engine, Post-Download Visual DB & Reference Cache Sync, and Unified Verbose Live Monitor Logging
+
+### Features & Improvements
+- **Checklist Builder Redundant Set-Prefix Cleanup (`Core/config.py`, `Core/scraper_engine.py`, `Core/database.py`, `Core/valuation_engine.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added canonical `strip_redundant_set_prefix(set_name, subset_name)` (protecting retro insert years and never returning empty or bare sport words), wired it into `clean_tcdb_subset_title()` at scrape time, and added `POST /api/checklists/cleanup-redundant-subsets` + the Checklist Builder `🧹 Clean Redundant Subsets` Preview Diff Modal with collision guards and atomic cascade to `Set_Checklists/`, `Master_Checklist.csv`, `Inventory.csv` (`Needs_Revalue=True`), uncommitted batches, and `Reference_Library/`.
+- **Zero-Cost Idle-Time Maintenance Engine (`Core/maintenance_scheduler.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added interactive activity tracking (ignoring polling routes), `is_app_idle()`, and 6 sequential, zero-AI, zero-Cloudflare idle tasks (`idle_visual_index_sync`, `idle_valuation_refresh`, `idle_tcdb_image_recon` building `tcdb_recon_queue.json`, `idle_release_calendar_and_comc`, `idle_attribute_and_subset_audit`, `idle_log_sync`) with auto-yield on user return, `GET /api/maintenance/idle-status`, `POST /api/maintenance/idle-config`, `POST /api/maintenance/idle-run-now`, and a Settings Idle-Time Maintenance panel with 1-click **Launch Queued TCDB Download**.
+- **Automatic Visual DB & Reference Image Cache Sync (`Core/review_api_helpers.py`, `Core/neural_vision.py`, `Core/scraper_engine.py`, `Core/commit_pipeline.py`, `cli.py`, `launch_tabulas_hub.py`)**: Added `reference_cache_generation.json` cross-process invalidation, `POST /api/internal/invalidate-reference-cache`, `run_incremental_visual_db_sync()` (set-scoped incremental DINOv2 + prototype rebuild even after partial/Cloudflare-paused downloads), and Card-Number fallback mismatch hints.
+- **Unified Verbose Live Monitor Logging (`Core/maintenance_scheduler.py`, `cli.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Added `begin_monitored_operation()` streaming verbose progress to the Live Monitor, daily worker logs, and `master.log` for Revalue, Attribute Audit, Subset Cleanup, Instant Log Sync, Visual Sync, and `[IDLE]` tasks, with 30-minute recent task retention and `[IDLE]` highlighting.
+
+---
+
 ## [v0.30.0-beta.9] — 2026-12-17 — Force Revalue All & Direct Comp Editing, Tier-1 `curl_cffi` 403 & Tier-2 Veto Fixes, Full Valuation Provenance, Card-Number-First Checklist Attributes & Instant Log Sync
 
 ### Features & Improvements

@@ -22,9 +22,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import Core.config as _cfg
 from Core.config import (
     ARCHIVE_LOGS_DIR,
     CACHE_DIR,
+    CACHE_SYSTEM_DIR,
     CHECKLIST_PATH,
     DAILY_LOGS_ROOT,
     DATA_DIR,
@@ -33,9 +35,15 @@ from Core.config import (
     LEARNED_SET_PRIORS_FILE,
     LOGS_DIR,
     MAINTENANCE_SCHEDULE_FILE,
+    REFERENCE_TEMPLATES_DIR,
     REPORTS_DIR,
+    REVIEWED_CARDS_DIR,
+    SET_CHECKLISTS_DIR,
     atomic_write_text,
+    canonical_set_key,
     interprocess_file_lock,
+    norm,
+    sanitize_filename_part,
 )
 
 __version__ = "0.25.0-beta.6"
@@ -179,7 +187,7 @@ def register_background_task(
     clean_tid = str(task_id or "background_task").strip() or "background_task"
     clean_title = str(title or clean_tid).strip() or clean_tid
     clean_trigger = str(trigger or "background").strip().lower()
-    if clean_trigger not in ("scheduled", "manual", "background"):
+    if clean_trigger not in ("scheduled", "manual", "background", "idle"):
         clean_trigger = "background"
     run_id = f"bg_{clean_tid}_{uuid.uuid4().hex[:8]}"
     now_ep = time.time()
@@ -343,6 +351,122 @@ def clear_background_task_registry() -> None:
         _BG_TASKS_REV += 1
 
 
+class MonitoredOperation:
+    """
+    Unified verbose Live Monitor + `master.log` + daily worker log context manager
+    for both background and fast in-process operations.
+    """
+
+    def __init__(
+        self,
+        task_id: str,
+        job_type: str,
+        title: str,
+        *,
+        icon: str = "⚙️",
+        trigger: str = "manual",
+        detail: str = "",
+        log_slug: Optional[str] = None,
+    ) -> None:
+        self.task_id = str(task_id or "operation")
+        self.job_type = str(job_type or self.task_id)
+        self.title = str(title or self.task_id)
+        self.trigger = str(trigger or "manual")
+        self.log_slug = str(log_slug or self.job_type or self.task_id)
+        self.run_id = register_background_task(
+            task_id=self.task_id,
+            job_type=self.job_type,
+            title=self.title,
+            icon=icon,
+            trigger=self.trigger,
+            detail=detail or f"Starting {self.title}...",
+        )
+        self._finished = False
+        self._emit_to_files(detail or f"Started {self.title}", level="INFO")
+
+    def _emit_to_files(self, message: str, *, level: str = "INFO") -> None:
+        clean_m = str(message or "").strip()
+        if not clean_m:
+            return
+        try:
+            from Core.master_logger import log_master_event, log_worker_line
+
+            log_worker_line(self.log_slug, clean_m, lane=self.task_id, job_type=self.job_type)
+            log_master_event(
+                category="monitor" if self.trigger != "idle" else "idle_maintenance",
+                action=self.job_type,
+                message=f"[{self.title}] {clean_m}",
+                level=level,
+            )
+        except Exception:
+            pass
+
+    def log(
+        self,
+        message: str,
+        *,
+        current: Optional[int] = None,
+        total: Optional[int] = None,
+        percent: Optional[int] = None,
+        detail: Optional[str] = None,
+        level: str = "INFO",
+    ) -> None:
+        updates: dict[str, Any] = {"log_line": str(message or "")}
+        if detail is not None:
+            updates["detail"] = str(detail)
+        elif message:
+            updates["detail"] = str(message)
+        if current is not None:
+            updates["current"] = int(current)
+        if total is not None:
+            updates["total"] = int(total)
+        if percent is not None:
+            updates["percent"] = int(percent)
+        update_background_task(self.run_id, **updates)
+        self._emit_to_files(str(message or ""), level=level)
+
+    def finish(self, status: str = "COMPLETED", detail: str = "", error_msg: str = "") -> None:
+        if self._finished:
+            return
+        self._finished = True
+        finish_background_task(self.run_id, status=status, detail=detail, error_msg=error_msg)
+        self._emit_to_files(
+            f"[{status}] {detail or error_msg or 'Finished'}",
+            level="ERROR" if status == "FAILED" else "INFO",
+        )
+
+    def __enter__(self) -> "MonitoredOperation":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if not self._finished:
+            if exc_val is not None:
+                self.finish(status="FAILED", detail=str(exc_val), error_msg=str(exc_val))
+            else:
+                self.finish(status="COMPLETED")
+
+
+def begin_monitored_operation(
+    task_id: str,
+    job_type: str,
+    title: str,
+    *,
+    icon: str = "⚙️",
+    trigger: str = "manual",
+    detail: str = "",
+    log_slug: Optional[str] = None,
+) -> MonitoredOperation:
+    return MonitoredOperation(
+        task_id,
+        job_type,
+        title,
+        icon=icon,
+        trigger=trigger,
+        detail=detail,
+        log_slug=log_slug,
+    )
+
+
 def _default_task_entry(task_id: str) -> dict[str, Any]:
     meta = TASK_DEFINITIONS[task_id]
     entry: dict[str, Any] = {
@@ -365,11 +489,144 @@ def _default_task_entry(task_id: str) -> dict[str, Any]:
     return entry
 
 
+IDLE_TASK_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "idle_visual_index_sync": {
+        "task_id": "idle_visual_index_sync",
+        "label": "Incremental Visual DB & Prototype Sync",
+        "description": "Zero-cost incremental DINOv2 neural embedding & prototype composite sync only for sets with new/modified images.",
+        "icon": "🧬",
+        "default_enabled": True,
+        "default_cooldown_hours": 2,
+    },
+    "idle_valuation_refresh": {
+        "task_id": "idle_valuation_refresh",
+        "label": "Non-AI Stale & Needs-Revalue Refresh",
+        "description": "Refreshes Needs_Revalue=True and TTL-expired inventory valuations strictly with allow_ai=False within free/API budgets.",
+        "icon": "💰",
+        "default_enabled": True,
+        "default_cooldown_hours": 6,
+        "default_max_cards_per_run": 25,
+    },
+    "idle_tcdb_image_recon": {
+        "task_id": "idle_tcdb_image_recon",
+        "label": "TCDB Image Recon Queue Builder",
+        "description": "Local-only audit of tracked Set_Checklists vs Reference_Library for missing fronts, missing backs, and low-res upgrade candidates.",
+        "icon": "📥",
+        "default_enabled": True,
+        "default_cooldown_hours": 12,
+    },
+    "idle_release_calendar_and_comc": {
+        "task_id": "idle_release_calendar_and_comc",
+        "label": "Release Calendar & COMC RSS Floor Sync",
+        "description": "Non-Cloudflare release calendar check plus COMC auto-discovery and Level-1 RSS floor sync.",
+        "icon": "🏷️",
+        "default_enabled": True,
+        "default_cooldown_hours": 12,
+    },
+    "idle_attribute_and_subset_audit": {
+        "task_id": "idle_attribute_and_subset_audit",
+        "label": "Dry-Run Attribute & Subset Prefix Audit",
+        "description": "Dry-run checklist attribute mismatch scan and redundant subset-prefix scan caching actionable badge counts.",
+        "icon": "🧹",
+        "default_enabled": True,
+        "default_cooldown_hours": 12,
+    },
+    "idle_log_sync": {
+        "task_id": "idle_log_sync",
+        "label": "Incremental Daily Log Snapshot Sync",
+        "description": "Syncs today's daily log folder to Google Drive only when log files changed since the last upload.",
+        "icon": "📜",
+        "default_enabled": True,
+        "default_cooldown_hours": 2,
+    },
+}
+
+
+def _default_idle_task_entry(task_id: str) -> dict[str, Any]:
+    meta = IDLE_TASK_DEFINITIONS[task_id]
+    entry: dict[str, Any] = {
+        "task_id": task_id,
+        "label": meta["label"],
+        "description": meta["description"],
+        "icon": meta["icon"],
+        "enabled": bool(meta["default_enabled"]),
+        "cooldown_hours": float(meta["default_cooldown_hours"]),
+        "last_run": "",
+        "last_status": "idle",
+        "last_message": "",
+        "last_summary": {},
+    }
+    if "default_max_cards_per_run" in meta:
+        entry["max_cards_per_run"] = int(meta["default_max_cards_per_run"])
+    return entry
+
+
+def build_default_idle_maintenance_config() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "idle_threshold_minutes": 20,
+        "max_task_duration_minutes": 45,
+        "quiet_hours": {
+            "enabled": False,
+            "start": "02:00",
+            "end": "06:00",
+        },
+        "tasks": {tid: _default_idle_task_entry(tid) for tid in IDLE_TASK_DEFINITIONS},
+    }
+
+
+def _normalize_idle_maintenance_dict(raw: Any) -> dict[str, Any]:
+    base = build_default_idle_maintenance_config()
+    if not isinstance(raw, dict):
+        return base
+    if "enabled" in raw:
+        base["enabled"] = bool(raw["enabled"])
+    if "idle_threshold_minutes" in raw:
+        try:
+            base["idle_threshold_minutes"] = max(5, min(180, int(raw["idle_threshold_minutes"])))
+        except Exception:
+            pass
+    if "max_task_duration_minutes" in raw:
+        try:
+            base["max_task_duration_minutes"] = max(5, min(240, int(raw["max_task_duration_minutes"])))
+        except Exception:
+            pass
+    qh = raw.get("quiet_hours")
+    if isinstance(qh, dict):
+        base["quiet_hours"]["enabled"] = bool(qh.get("enabled", False))
+        base["quiet_hours"]["start"] = _normalize_time_of_day(qh.get("start"), "02:00")
+        base["quiet_hours"]["end"] = _normalize_time_of_day(qh.get("end"), "06:00")
+    raw_tasks = raw.get("tasks") if isinstance(raw.get("tasks"), dict) else {}
+    for tid in IDLE_TASK_DEFINITIONS:
+        entry = base["tasks"][tid]
+        src = raw_tasks.get(tid)
+        if isinstance(src, dict):
+            if "enabled" in src:
+                entry["enabled"] = bool(src["enabled"])
+            if "cooldown_hours" in src:
+                try:
+                    entry["cooldown_hours"] = max(0.25, min(168.0, float(src["cooldown_hours"])))
+                except Exception:
+                    pass
+            if "max_cards_per_run" in entry and "max_cards_per_run" in src:
+                try:
+                    entry["max_cards_per_run"] = max(1, min(500, int(src["max_cards_per_run"])))
+                except Exception:
+                    pass
+            entry["last_run"] = str(src.get("last_run") or "")
+            entry["last_status"] = str(src.get("last_status") or "idle")
+            entry["last_message"] = str(src.get("last_message") or "")
+            if isinstance(src.get("last_summary"), dict):
+                entry["last_summary"] = dict(src["last_summary"])
+    return base
+
+
 def build_default_schedule() -> dict[str, Any]:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "tasks": {tid: _default_task_entry(tid) for tid in TASK_DEFINITIONS},
+        "idle_maintenance": build_default_idle_maintenance_config(),
     }
 
 
@@ -424,6 +681,7 @@ def _normalize_schedule_dict(raw: Any) -> dict[str, Any]:
                     entry["sync_to_gdrive"] = bool(src["sync_to_gdrive"])
                 if "gdrive_sync_dir" in src:
                     entry["gdrive_sync_dir"] = str(src.get("gdrive_sync_dir") or "").strip()
+    base["idle_maintenance"] = _normalize_idle_maintenance_dict(raw.get("idle_maintenance"))
     if raw.get("updated_at"):
         base["updated_at"] = str(raw.get("updated_at"))
     return base
@@ -1099,6 +1357,859 @@ def tick_maintenance_scheduler(
 evaluate_and_run_due_tasks = tick_maintenance_scheduler
 
 
+# ==============================================================================
+# IDLE-TIME MAINTENANCE ENGINE (ZERO-COST, ZERO-INTERVENTION)
+# ==============================================================================
+_ACTIVITY_LOCK = threading.Lock()
+_LAST_USER_ACTIVITY_TS: float = time.time()
+_LAST_USER_ACTIVITY_ROUTE: str = "startup"
+_IDLE_ACTIVE_TASK_LOCK = threading.Lock()
+_IDLE_ACTIVE_TASK: Optional[str] = None
+_IDLE_RUN_LOCK = threading.Lock()
+
+_POLLING_EXACT_ROUTES: set[str] = {
+    "/api/lanes",
+    "/api/jobs/live",
+    "/api/health",
+    "/api/health/full",
+    "/api/logs",
+    "/api/maintenance/idle-status",
+    "/api/maintenance/schedule",
+    "/api/status",
+    "/api/sandbox/status",
+    "/api/notifications",
+    "/favicon.ico",
+}
+_POLLING_ROUTE_PREFIXES: tuple[str, ...] = (
+    "/static/",
+    "/api/logs/",
+    "/api/maintenance/reconcile-downloads/status",
+    "/api/maintenance/release-dates/status",
+)
+
+
+def is_polling_route(route: str) -> bool:
+    clean_r = str(route or "").split("?", 1)[0].strip()
+    if not clean_r:
+        return True
+    if clean_r in _POLLING_EXACT_ROUTES:
+        return True
+    return any(clean_r.startswith(pref) for pref in _POLLING_ROUTE_PREFIXES)
+
+
+def record_user_activity(
+    route: str = "",
+    *,
+    source: str = "http",
+    now_epoch: Optional[float] = None,
+) -> bool:
+    """
+    Updates `last_user_activity_ts` for interactive user requests while ignoring
+    background polling endpoints (`/api/lanes`, `/api/jobs/live`, `/api/health`, `/api/logs`, etc.).
+    Returns True if activity was recorded.
+    """
+    if source == "http" and route and is_polling_route(route):
+        return False
+    ts = float(now_epoch) if now_epoch is not None else time.time()
+    with _ACTIVITY_LOCK:
+        global _LAST_USER_ACTIVITY_TS, _LAST_USER_ACTIVITY_ROUTE
+        _LAST_USER_ACTIVITY_TS = ts
+        _LAST_USER_ACTIVITY_ROUTE = str(route or source or "interactive")
+    return True
+
+
+def get_last_user_activity_ts() -> float:
+    with _ACTIVITY_LOCK:
+        return float(_LAST_USER_ACTIVITY_TS)
+
+
+def set_last_user_activity_ts(ts: float, route: str = "manual") -> None:
+    with _ACTIVITY_LOCK:
+        global _LAST_USER_ACTIVITY_TS, _LAST_USER_ACTIVITY_ROUTE
+        _LAST_USER_ACTIVITY_TS = float(ts)
+        _LAST_USER_ACTIVITY_ROUTE = str(route or "manual")
+
+
+def get_idle_seconds(now_epoch: Optional[float] = None) -> float:
+    now_v = float(now_epoch) if now_epoch is not None else time.time()
+    return max(0.0, now_v - get_last_user_activity_ts())
+
+
+def is_in_quiet_hours(quiet_cfg: Optional[dict[str, Any]], now_dt: Optional[datetime] = None) -> bool:
+    if not isinstance(quiet_cfg, dict) or not bool(quiet_cfg.get("enabled", False)):
+        return False
+    ref_dt = now_dt or datetime.now()
+    cur_mins = ref_dt.hour * 60 + ref_dt.minute
+    s_h, s_m = (int(x) for x in _normalize_time_of_day(quiet_cfg.get("start"), "02:00").split(":"))
+    e_h, e_m = (int(x) for x in _normalize_time_of_day(quiet_cfg.get("end"), "06:00").split(":"))
+    start_m = s_h * 60 + s_m
+    end_m = e_h * 60 + e_m
+    if start_m == end_m:
+        return False
+    if start_m < end_m:
+        return start_m <= cur_mins < end_m
+    return cur_mins >= start_m or cur_mins < end_m
+
+
+def is_app_idle(
+    cfg: Optional[dict[str, Any]] = None,
+    *,
+    now_epoch: Optional[float] = None,
+    now_dt: Optional[datetime] = None,
+    busy_checker: Optional[Callable[[], tuple[bool, str]]] = None,
+    schedule_path: Optional[Path] = None,
+) -> tuple[bool, str, float]:
+    """
+    Returns `(is_idle, reason, idle_seconds)`.
+    True ONLY when idle maintenance is enabled, `idle_seconds >= idle_threshold_minutes * 60`,
+    not inside quiet hours, and no foreground/heavy worker slot is active.
+    """
+    full_cfg = cfg if isinstance(cfg, dict) else load_maintenance_schedule(schedule_path)
+    idle_cfg = full_cfg.get("idle_maintenance") if isinstance(full_cfg.get("idle_maintenance"), dict) else build_default_idle_maintenance_config()
+    idle_sec = get_idle_seconds(now_epoch=now_epoch)
+    if not bool(idle_cfg.get("enabled", True)):
+        return False, "disabled", idle_sec
+    thresh_sec = max(60.0, float(idle_cfg.get("idle_threshold_minutes", 20)) * 60.0)
+    if idle_sec < thresh_sec:
+        return False, f"active_recently ({int(idle_sec)}s < {int(thresh_sec)}s)", idle_sec
+    if is_in_quiet_hours(idle_cfg.get("quiet_hours"), now_dt=now_dt):
+        return False, "quiet_hours", idle_sec
+    busy, busy_reason = is_worker_pool_busy(busy_checker=busy_checker)
+    if busy:
+        return False, f"worker_busy: {busy_reason}", idle_sec
+    return True, "idle", idle_sec
+
+
+def update_idle_maintenance_config(
+    updates: dict[str, Any],
+    schedule_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Merges `idle_maintenance` settings & per-task toggles into `maintenance_schedule.json`."""
+    path = _resolve_schedule_path(schedule_path)
+    lock_path = path.with_suffix(".json.lock")
+    with interprocess_file_lock(lock_path):
+        if path.exists():
+            try:
+                curr = _normalize_schedule_dict(json.loads(path.read_text(encoding="utf-8-sig")))
+            except Exception:
+                curr = build_default_schedule()
+        else:
+            curr = build_default_schedule()
+        src = updates.get("idle_maintenance") if isinstance(updates.get("idle_maintenance"), dict) else updates
+        merged_idle = dict(curr.get("idle_maintenance") or build_default_idle_maintenance_config())
+        if isinstance(src, dict):
+            if "enabled" in src:
+                merged_idle["enabled"] = bool(src["enabled"])
+            if "idle_threshold_minutes" in src:
+                merged_idle["idle_threshold_minutes"] = src["idle_threshold_minutes"]
+            if "max_task_duration_minutes" in src:
+                merged_idle["max_task_duration_minutes"] = src["max_task_duration_minutes"]
+            if isinstance(src.get("quiet_hours"), dict):
+                merged_idle["quiet_hours"] = {
+                    **(merged_idle.get("quiet_hours") or {}),
+                    **src["quiet_hours"],
+                }
+            if isinstance(src.get("tasks"), dict):
+                cur_tasks = dict(merged_idle.get("tasks") or {})
+                for tid, patch in src["tasks"].items():
+                    if tid in IDLE_TASK_DEFINITIONS and isinstance(patch, dict):
+                        cur_tasks[tid] = {**(cur_tasks.get(tid) or _default_idle_task_entry(tid)), **patch}
+                merged_idle["tasks"] = cur_tasks
+        curr["idle_maintenance"] = _normalize_idle_maintenance_dict(merged_idle)
+        curr["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, json.dumps(curr, indent=2), encoding="utf-8")
+        return curr
+
+
+def _idle_cache_system_dir() -> Path:
+    return Path(_cfg.resolve_sandbox_write_path(CACHE_SYSTEM_DIR))
+
+
+def _get_tcdb_recon_queue_path(output_path: Optional[Path | str] = None) -> Path:
+    return Path(output_path) if output_path is not None else (_idle_cache_system_dir() / "tcdb_recon_queue.json")
+
+
+def _get_idle_audit_summary_path(output_path: Optional[Path | str] = None) -> Path:
+    return Path(output_path) if output_path is not None else (_idle_cache_system_dir() / "idle_audit_summary.json")
+
+
+def run_idle_tcdb_image_recon(
+    *,
+    set_checklists_dir: Optional[Path | str] = None,
+    reference_templates_dir: Optional[Path | str] = None,
+    output_path: Optional[Path | str] = None,
+    low_res_kb_threshold: float = 35.0,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """
+    Zero-network, zero-Cloudflare local audit of `Set_Checklists/*.csv` vs `Reference_Library/<Set>/`
+    identifying missing fronts, missing backs (where front exists), and low-res (<35KB) upgrade candidates.
+    Persists `Cache/System/tcdb_recon_queue.json`.
+    """
+    def _emit(m: str) -> None:
+        if log_cb:
+            try:
+                log_cb(m)
+            except Exception:
+                pass
+
+    chk_dir = Path(set_checklists_dir) if set_checklists_dir is not None else Path(SET_CHECKLISTS_DIR)
+    ref_dir = Path(reference_templates_dir) if reference_templates_dir is not None else Path(REFERENCE_TEMPLATES_DIR)
+    out_p = _get_tcdb_recon_queue_path(output_path)
+
+    # Map canonical_set_key -> folder path in Reference_Library
+    ref_folders: dict[str, Path] = {}
+    if ref_dir.is_dir():
+        for ent in sorted(ref_dir.iterdir()):
+            if not ent.is_dir() or ent.name.startswith(".") or ent.name.lower() in ("logs", "reports"):
+                continue
+            sk = canonical_set_key(ent.name.replace("_", " "))
+            if sk and sk not in ref_folders:
+                ref_folders[sk] = ent
+
+    csv_files = sorted(chk_dir.glob("*.csv")) if chk_dir.is_dir() else []
+    sets_summary: list[dict[str, Any]] = []
+    tot_miss_f = 0
+    tot_miss_b = 0
+    tot_upgrades = 0
+    sets_scanned = 0
+
+    for csv_p in csv_files:
+        if should_yield and should_yield():
+            _emit("[IDLE] Yielding TCDB image recon due to resumed user activity.")
+            break
+        try:
+            with open(csv_p, "r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                rows = list(reader)
+        except Exception:
+            continue
+        if not rows:
+            continue
+
+        set_disp = ""
+        for r in rows:
+            sv = str(r.get("Set") or "").strip()
+            if sv:
+                set_disp = sv
+                break
+        if not set_disp:
+            set_disp = csv_p.stem.replace("_", " ")
+        sk = canonical_set_key(set_disp)
+        sets_scanned += 1
+
+        # Index disk files by (cid, side) and (cnum_norm, side)
+        by_cid_side: dict[tuple[str, str], int] = {}
+        by_cn_side: dict[tuple[str, str], int] = {}
+        s_folder = ref_folders.get(sk)
+        if s_folder is not None and s_folder.is_dir():
+            try:
+                with os.scandir(s_folder) as it:
+                    for ent in it:
+                        if not ent.is_file():
+                            continue
+                        ext = os.path.splitext(ent.name)[1].lower()
+                        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                            continue
+                        m_side = re.search(r"_([FB])\.[^.]+$", ent.name, re.IGNORECASE)
+                        if not m_side:
+                            continue
+                        side_c = m_side.group(1).upper()
+                        try:
+                            b_sz = int(ent.stat().st_size)
+                        except OSError:
+                            b_sz = 0
+                        m_cid = re.search(r"\[TCDB(\d+)\]", ent.name, re.IGNORECASE)
+                        if m_cid:
+                            k_cid = (m_cid.group(1), side_c)
+                            by_cid_side[k_cid] = max(by_cid_side.get(k_cid, 0), b_sz)
+                        m_cn = re.search(r"_\[#([^\]]+)\]", ent.name)
+                        if m_cn:
+                            k_cn = (norm(m_cn.group(1).lstrip("#")), side_c)
+                            by_cn_side[k_cn] = max(by_cn_side.get(k_cn, 0), b_sz)
+            except OSError:
+                pass
+
+        miss_f = 0
+        miss_b = 0
+        upgrades = 0
+        thresh_bytes = int(low_res_kb_threshold * 1024)
+        for r in rows:
+            cid_raw = str(r.get("TCDB_CID") or r.get("CID") or "").strip()
+            cid_digits = re.sub(r"[^0-9]", "", cid_raw)
+            cn_norm = norm(str(r.get("Card_Number") or r.get("Card Number") or "").lstrip("#"))
+            f_sz = by_cid_side.get((cid_digits, "F"), -1) if cid_digits else -1
+            if f_sz < 0 and cn_norm:
+                f_sz = by_cn_side.get((cn_norm, "F"), -1)
+            b_sz = by_cid_side.get((cid_digits, "B"), -1) if cid_digits else -1
+            if b_sz < 0 and cn_norm:
+                b_sz = by_cn_side.get((cn_norm, "B"), -1)
+
+            if f_sz < 0:
+                miss_f += 1
+            else:
+                if f_sz < thresh_bytes:
+                    upgrades += 1
+                if b_sz < 0:
+                    miss_b += 1
+                elif b_sz < thresh_bytes:
+                    upgrades += 1
+
+        if miss_f > 0 or miss_b > 0 or upgrades > 0:
+            tot_miss_f += miss_f
+            tot_miss_b += miss_b
+            tot_upgrades += upgrades
+            sets_summary.append({
+                "set_name": set_disp,
+                "folder_name": s_folder.name if s_folder is not None else sanitize_filename_part(set_disp),
+                "total_cards": len(rows),
+                "missing_fronts": miss_f,
+                "missing_backs": miss_b,
+                "upgrade_candidates": upgrades,
+                "total_actions": miss_f + miss_b + upgrades,
+            })
+
+    sets_summary.sort(key=lambda x: (-int(x["total_actions"]), x["set_name"].lower()))
+    payload = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "sets_scanned": sets_scanned,
+        "sets_needing_action": len(sets_summary),
+        "totals": {
+            "missing_fronts": tot_miss_f,
+            "missing_backs": tot_miss_b,
+            "upgrade_candidates": tot_upgrades,
+        },
+        "sets": sets_summary,
+    }
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out_p, json.dumps(payload, indent=2), encoding="utf-8")
+    _emit(
+        f"[IDLE] TCDB Image Recon complete: scanned {sets_scanned} set(s) -> "
+        f"{tot_miss_f:,} missing fronts, {tot_miss_b:,} missing backs, {tot_upgrades:,} upgrade candidates."
+    )
+    return payload
+
+
+def run_idle_visual_index_sync(
+    *,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Incremental DINOv2 + prototype sync ONLY for sets with new/modified images since last watermark."""
+    def _emit(m: str) -> None:
+        if log_cb:
+            try:
+                log_cb(m)
+            except Exception:
+                pass
+
+    wm_path = _idle_cache_system_dir() / "visual_index_watermark.json"
+    prev_wm: dict[str, Any] = {}
+    if wm_path.is_file():
+        try:
+            prev_wm = json.loads(wm_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            prev_wm = {}
+    prev_sets = prev_wm.get("sets") if isinstance(prev_wm.get("sets"), dict) else {}
+
+    curr_sets: dict[str, dict[str, Any]] = {}
+    changed_sets: list[str] = []
+    seen_sk: set[str] = set()
+    for root in (REFERENCE_TEMPLATES_DIR, REVIEWED_CARDS_DIR):
+        if not root.is_dir():
+            continue
+        for ent in sorted(root.iterdir()):
+            if not ent.is_dir() or ent.name.startswith(".") or ent.name.lower() in ("logs", "reports"):
+                continue
+            try:
+                st = ent.stat()
+                cnt = sum(1 for _ in os.scandir(ent))
+                sig = f"{int(st.st_mtime_ns)}:{cnt}"
+            except OSError:
+                continue
+            label = ent.name.replace("_", " ").strip()
+            sk = canonical_set_key(label)
+            key = f"{root.name}::{sk}"
+            curr_sets[key] = {"sig": sig, "label": label}
+            if prev_sets.get(key, {}).get("sig") != sig and sk not in seen_sk:
+                seen_sk.add(sk)
+                changed_sets.append(label)
+
+    if not changed_sets:
+        _emit("[IDLE] Visual Index Sync: 0 sets changed since last watermark — nothing to embed.")
+        return {"ok": True, "changed_sets": [], "newly_embedded": 0, "message": "0 sets changed since last watermark."}
+
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "changed_sets": changed_sets, "message": "Yielded on user activity."}
+
+    import cli as _cli_mod
+
+    _emit(f"[IDLE] Visual Index Sync: updating {len(changed_sets)} changed set(s)...")
+    res = _cli_mod.run_incremental_visual_db_sync(set_names=changed_sets, reason="idle_visual_index_sync", log_cb=_emit)
+    wm_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        wm_path,
+        json.dumps({"updated_at": datetime.now().isoformat(timespec="seconds"), "sets": curr_sets}, indent=2),
+        encoding="utf-8",
+    )
+    newly_emb = int(((res.get("neural") or {}).get("newly_embedded")) or 0)
+    return {
+        "ok": True,
+        "changed_sets": changed_sets,
+        "newly_embedded": newly_emb,
+        "message": f"Incremental visual sync complete for {len(changed_sets)} set(s) (newly_embedded={newly_emb}).",
+    }
+
+
+def run_idle_valuation_refresh(
+    *,
+    max_cards_per_run: int = 25,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """
+    Zero-AI (`allow_neon_escalation=False, manual_deep_ai=False`) valuation refresh prioritizing
+    `Needs_Revalue=True` SKUs first, then expired TTL SKUs.
+    """
+    def _emit(m: str) -> None:
+        if log_cb:
+            try:
+                log_cb(m)
+            except Exception:
+                pass
+
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "updated": 0, "message": "Yielded before valuation refresh."}
+
+    from Core.database import load_inventory_df
+    import cli as _cli_mod
+
+    inv_df = load_inventory_df()
+    if inv_df is None or inv_df.empty:
+        _emit("[IDLE] Valuation Refresh: Inventory is empty.")
+        return {"ok": True, "updated": 0, "message": "Inventory empty."}
+
+    reval_skus: list[str] = []
+    ttl_skus: list[str] = []
+    now_dt = datetime.now()
+    for _, row in inv_df.iterrows():
+        if str(row.get("Status") or "").strip().lower() == "sold":
+            continue
+        sku = str(row.get("SKU") or "").strip()
+        if not sku:
+            continue
+        if str(row.get("Needs_Revalue") or "").strip().lower() in ("true", "1", "yes"):
+            reval_skus.append(sku)
+            continue
+        last_val = _parse_iso_dt(str(row.get("Last_Valued") or row.get("Valuation_Date") or ""))
+        tier = str(row.get("Rip_Status") or "").strip().lower()
+        ttl_days = 3 if tier in ("hot", "prospect", "rookie") else (30 if tier in ("stable", "vintage") else 7)
+        if last_val is None or (now_dt - last_val) >= timedelta(days=ttl_days):
+            ttl_skus.append(sku)
+
+    target_skus = (reval_skus + ttl_skus)[: max(1, int(max_cards_per_run or 25))]
+    if not target_skus:
+        _emit("[IDLE] Valuation Refresh: All active inventory valuations are fresh.")
+        return {"ok": True, "updated": 0, "message": "All active inventory valuations are fresh."}
+
+    _emit(f"[IDLE] Refreshing {len(target_skus)} valuation(s) (Needs_Revalue={len(reval_skus)}, TTL_expired={len(ttl_skus)}, allow_ai=False)...")
+    res = _cli_mod.execute_valuation_pricing_workflow(
+        target="inventory",
+        skus=target_skus,
+        force_refresh=False,
+        allow_neon_escalation=False,
+        manual_deep_ai=False,
+        persist=True,
+        log_cb=_emit,
+    )
+    upd_cnt = len(res.get("updated_skus") or [])
+    return {
+        "ok": bool(res.get("ok", True)),
+        "updated": upd_cnt,
+        "targeted": len(target_skus),
+        "message": f"Refreshed {upd_cnt}/{len(target_skus)} non-AI valuation(s).",
+    }
+
+
+def run_idle_release_calendar_and_comc(
+    *,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Non-Cloudflare release calendar check + COMC auto-discovery + COMC RSS Level-1 floor sync."""
+    def _emit(m: str) -> None:
+        if log_cb:
+            try:
+                log_cb(m)
+            except Exception:
+                pass
+
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "message": "Yielded before COMC/release sync."}
+
+    from Core.comc_rss_engine import discover_comc_feeds_for_tracked_sets, sync_all_comc_rss_feeds
+
+    _emit("[IDLE] Running COMC auto-discovery (zero Cloudflare calls)...")
+    disc_res = discover_comc_feeds_for_tracked_sets(force=False)
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "discovery": disc_res, "message": "Yielded after COMC discovery."}
+
+    _emit("[IDLE] Running COMC RSS Level-1 floor sync...")
+    rss_res = sync_all_comc_rss_feeds(force=False)
+    msg = (
+        f"COMC discovery active={disc_res.get('discovered_active', 0)}; "
+        f"RSS synced={rss_res.get('feeds_synced', 0)}/{rss_res.get('feeds_total', 0)} "
+        f"({rss_res.get('total_upserted', 0)} floor(s) upserted)."
+    )
+    _emit(f"[IDLE] {msg}")
+    return {"ok": True, "discovery": disc_res, "rss": rss_res, "message": msg}
+
+
+def run_idle_attribute_and_subset_audit(
+    *,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Dry-run checklist attribute audit + dry-run redundant subset prefix scan."""
+    def _emit(m: str) -> None:
+        if log_cb:
+            try:
+                log_cb(m)
+            except Exception:
+                pass
+
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "message": "Yielded before audit."}
+
+    from Core.database import (
+        audit_inventory_attributes_against_checklist,
+        cleanup_redundant_set_prefixes_in_checklists,
+    )
+
+    _emit("[IDLE] Running dry-run checklist attribute audit...")
+    attr_res = audit_inventory_attributes_against_checklist(apply_fixes=False)
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "message": "Yielded during audit."}
+
+    _emit("[IDLE] Running dry-run redundant subset prefix scan...")
+    sub_res = cleanup_redundant_set_prefixes_in_checklists(dry_run=True, log_cb=_emit)
+    summary = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "attribute_mismatches": int(attr_res.get("mismatch_count", 0) or 0),
+        "inventory_scanned": int(attr_res.get("scanned", 0) or 0),
+        "redundant_subset_diffs": int(sub_res.get("total_diffs", 0) or 0),
+        "redundant_subset_sets": int(sub_res.get("sets_affected", 0) or 0),
+        "redundant_checklist_rows": int(sub_res.get("total_checklist_rows", 0) or 0),
+    }
+    sum_p = _get_idle_audit_summary_path()
+    sum_p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(sum_p, json.dumps(summary, indent=2), encoding="utf-8")
+    msg = (
+        f"Dry-run audits: {summary['attribute_mismatches']} attr mismatch(es), "
+        f"{summary['redundant_subset_diffs']} subset prefix diff(s) across {summary['redundant_subset_sets']} set(s)."
+    )
+    _emit(f"[IDLE] {msg}")
+    return {"ok": True, "summary": summary, "message": msg}
+
+
+def run_idle_log_sync(
+    *,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Incremental daily log snapshot sync to Google Drive when today's logs changed."""
+    def _emit(m: str) -> None:
+        if log_cb:
+            try:
+                log_cb(m)
+            except Exception:
+                pass
+
+    if should_yield and should_yield():
+        return {"ok": False, "yielded": True, "message": "Yielded before log sync."}
+
+    today_ymd = datetime.now().strftime("%Y%m%d")
+    today_dir = Path(DAILY_LOGS_ROOT) / today_ymd
+    sig = "empty"
+    if today_dir.is_dir():
+        cnt = 0
+        max_mt = 0
+        tot_sz = 0
+        for p in today_dir.iterdir():
+            if p.is_file():
+                try:
+                    st = p.stat()
+                    cnt += 1
+                    max_mt = max(max_mt, int(st.st_mtime_ns))
+                    tot_sz += int(st.st_size)
+                except OSError:
+                    pass
+        sig = f"{today_ymd}:{cnt}:{max_mt}:{tot_sz}"
+
+    wm_p = _idle_cache_system_dir() / "idle_log_sync_watermark.json"
+    prev_sig = ""
+    if wm_p.is_file():
+        try:
+            prev_sig = str(json.loads(wm_p.read_text(encoding="utf-8-sig")).get("sig") or "")
+        except Exception:
+            prev_sig = ""
+    if sig == prev_sig:
+        _emit("[IDLE] Log Sync: Daily logs unchanged since last upload.")
+        return {"ok": True, "synced": False, "message": "Daily logs unchanged since last upload."}
+
+    from Core.settings_backup import sync_daily_logs_to_gdrive
+
+    _emit("[IDLE] Syncing daily log snapshot to Google Drive...")
+    res = sync_daily_logs_to_gdrive()
+    if res.get("ok"):
+        wm_p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            wm_p,
+            json.dumps({"updated_at": datetime.now().isoformat(timespec="seconds"), "sig": sig}, indent=2),
+            encoding="utf-8",
+        )
+    msg = str(res.get("message") or "Log snapshot sync complete.")
+    _emit(f"[IDLE] {msg}")
+    return {"ok": bool(res.get("ok", True)), "synced": bool(res.get("ok", False)), "message": msg}
+
+
+def _default_idle_task_runner(
+    task_id: str,
+    *,
+    task_cfg: Optional[dict[str, Any]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    should_yield: Optional[Callable[[], bool]] = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    if task_id == "idle_visual_index_sync":
+        r = run_idle_visual_index_sync(log_cb=log_cb, should_yield=should_yield)
+        return bool(r.get("ok", True)), str(r.get("message") or ""), r
+    if task_id == "idle_valuation_refresh":
+        max_c = int((task_cfg or {}).get("max_cards_per_run") or 25)
+        r = run_idle_valuation_refresh(max_cards_per_run=max_c, log_cb=log_cb, should_yield=should_yield)
+        return bool(r.get("ok", True)), str(r.get("message") or ""), r
+    if task_id == "idle_tcdb_image_recon":
+        r = run_idle_tcdb_image_recon(log_cb=log_cb, should_yield=should_yield)
+        totals = r.get("totals") or {}
+        msg = (
+            f"Recon: {totals.get('missing_fronts', 0)} missing fronts, "
+            f"{totals.get('missing_backs', 0)} missing backs, "
+            f"{totals.get('upgrade_candidates', 0)} upgrade candidates."
+        )
+        return True, msg, r
+    if task_id == "idle_release_calendar_and_comc":
+        r = run_idle_release_calendar_and_comc(log_cb=log_cb, should_yield=should_yield)
+        return bool(r.get("ok", True)), str(r.get("message") or ""), r
+    if task_id == "idle_attribute_and_subset_audit":
+        r = run_idle_attribute_and_subset_audit(log_cb=log_cb, should_yield=should_yield)
+        return bool(r.get("ok", True)), str(r.get("message") or ""), r
+    if task_id == "idle_log_sync":
+        r = run_idle_log_sync(log_cb=log_cb, should_yield=should_yield)
+        return bool(r.get("ok", True)), str(r.get("message") or ""), r
+    raise ValueError(f"Unknown idle task_id: {task_id}")
+
+
+def run_idle_maintenance_task(
+    task_id: str,
+    *,
+    schedule_path: Optional[Path] = None,
+    manual: bool = False,
+    task_runner: Optional[Callable[[str], tuple[bool, str]]] = None,
+    busy_checker: Optional[Callable[[], tuple[bool, str]]] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Executes a single idle maintenance task sequentially with `[IDLE]` Monitor logging."""
+    if task_id not in IDLE_TASK_DEFINITIONS:
+        return {"success": False, "ok": False, "status": "error", "message": f"Unknown idle task_id: {task_id}"}
+
+    ref_now = now or datetime.now()
+    now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
+    meta = IDLE_TASK_DEFINITIONS[task_id]
+    title = f"[IDLE] {meta['label']}"
+    start_activity_ts = get_last_user_activity_ts()
+
+    def _should_yield() -> bool:
+        if manual:
+            return False
+        if get_last_user_activity_ts() > start_activity_ts:
+            return True
+        busy, _ = is_worker_pool_busy(busy_checker=busy_checker)
+        return bool(busy)
+
+    with _IDLE_RUN_LOCK:
+        cfg = load_maintenance_schedule(schedule_path)
+        idle_cfg = cfg.setdefault("idle_maintenance", build_default_idle_maintenance_config())
+        t_entry = idle_cfg.setdefault("tasks", {}).setdefault(task_id, _default_idle_task_entry(task_id))
+
+        with _IDLE_ACTIVE_TASK_LOCK:
+            global _IDLE_ACTIVE_TASK
+            _IDLE_ACTIVE_TASK = task_id
+
+        ok = False
+        msg = ""
+        summary_d: dict[str, Any] = {}
+        try:
+            with begin_monitored_operation(
+                task_id,
+                f"idle_{task_id}" if not task_id.startswith("idle_") else task_id,
+                title,
+                icon=meta.get("icon", "💤"),
+                trigger="manual" if manual else "idle",
+                detail=f"Starting {title}...",
+                log_slug="idle_maintenance",
+            ) as op:
+                if task_runner is not None:
+                    op.log(f"[IDLE] Running {meta['label']}...")
+                    res_t = task_runner(task_id)
+                    if isinstance(res_t, tuple) and len(res_t) >= 2:
+                        ok, msg = bool(res_t[0]), str(res_t[1])
+                        if len(res_t) >= 3 and isinstance(res_t[2], dict):
+                            summary_d = res_t[2]
+                    else:
+                        ok, msg = True, str(res_t)
+                else:
+                    ok, msg, summary_d = _default_idle_task_runner(
+                        task_id,
+                        task_cfg=t_entry,
+                        log_cb=op.log,
+                        should_yield=_should_yield,
+                    )
+                t_entry["last_run"] = now_str
+                t_entry["last_status"] = "ok" if ok else "error"
+                t_entry["last_message"] = msg
+                if isinstance(summary_d, dict):
+                    t_entry["last_summary"] = {
+                        k: v for k, v in summary_d.items() if k in ("totals", "summary", "updated", "newly_embedded", "sets_scanned", "sets_needing_action", "synced")
+                    }
+                op.finish(
+                    status="COMPLETED" if ok else "FAILED",
+                    detail=msg,
+                    error_msg="" if ok else msg,
+                )
+        except Exception as exc:
+            ok = False
+            msg = f"Error: {exc}"
+            t_entry["last_run"] = now_str
+            t_entry["last_status"] = "error"
+            t_entry["last_message"] = msg
+        finally:
+            with _IDLE_ACTIVE_TASK_LOCK:
+                _IDLE_ACTIVE_TASK = None
+
+        saved = save_maintenance_schedule(cfg, schedule_path)
+        return {
+            "ok": bool(ok),
+            "success": bool(ok),
+            "task_id": task_id,
+            "status": t_entry["last_status"],
+            "message": msg,
+            "summary": summary_d,
+            "schedule": saved,
+        }
+
+
+def tick_idle_maintenance(
+    *,
+    schedule_path: Optional[Path] = None,
+    now_epoch: Optional[float] = None,
+    now_dt: Optional[datetime] = None,
+    busy_checker: Optional[Callable[[], tuple[bool, str]]] = None,
+    task_runner: Optional[Callable[[str], tuple[bool, str]]] = None,
+) -> dict[str, Any]:
+    """
+    Checks if the app is idle; if so, picks the next enabled idle task whose
+    `cooldown_hours` has elapsed and runs at most ONE task sequentially.
+    """
+    ref_dt = now_dt or datetime.now()
+    cfg = load_maintenance_schedule(schedule_path)
+    idle_ok, idle_reason, idle_sec = is_app_idle(
+        cfg,
+        now_epoch=now_epoch,
+        now_dt=ref_dt,
+        busy_checker=busy_checker,
+        schedule_path=schedule_path,
+    )
+    if not idle_ok:
+        return {"ran": False, "reason": idle_reason, "idle_seconds": round(idle_sec, 1)}
+
+    idle_tasks = ((cfg.get("idle_maintenance") or {}).get("tasks")) or {}
+    for tid in IDLE_TASK_DEFINITIONS:
+        t_cfg = idle_tasks.get(tid) or {}
+        if not bool(t_cfg.get("enabled", True)):
+            continue
+        cooldown_h = float(t_cfg.get("cooldown_hours") or IDLE_TASK_DEFINITIONS[tid]["default_cooldown_hours"])
+        last_dt = _parse_iso_dt(str(t_cfg.get("last_run") or ""))
+        if last_dt is not None and (ref_dt - last_dt) < timedelta(hours=cooldown_h):
+            continue
+        res = run_idle_maintenance_task(
+            tid,
+            schedule_path=schedule_path,
+            manual=False,
+            task_runner=task_runner,
+            busy_checker=busy_checker,
+            now=ref_dt,
+        )
+        return {"ran": True, "task_id": tid, "idle_seconds": round(idle_sec, 1), "result": res}
+
+    return {"ran": False, "reason": "all_tasks_in_cooldown", "idle_seconds": round(idle_sec, 1)}
+
+
+def get_idle_maintenance_status(
+    *,
+    schedule_path: Optional[Path] = None,
+    now_epoch: Optional[float] = None,
+    busy_checker: Optional[Callable[[], tuple[bool, str]]] = None,
+) -> dict[str, Any]:
+    """Returns full idle-maintenance configuration, live idle timer, recon queue, and audit summary."""
+    cfg = load_maintenance_schedule(schedule_path)
+    idle_cfg = cfg.get("idle_maintenance") or build_default_idle_maintenance_config()
+    idle_ok, idle_reason, idle_sec = is_app_idle(
+        cfg,
+        now_epoch=now_epoch,
+        busy_checker=busy_checker,
+        schedule_path=schedule_path,
+    )
+    busy, busy_reason = is_worker_pool_busy(busy_checker=busy_checker)
+    with _IDLE_ACTIVE_TASK_LOCK:
+        active_task = _IDLE_ACTIVE_TASK
+
+    recon_q: dict[str, Any] = {"generated_at": "", "sets_scanned": 0, "sets_needing_action": 0, "totals": {"missing_fronts": 0, "missing_backs": 0, "upgrade_candidates": 0}, "sets": []}
+    rq_p = _get_tcdb_recon_queue_path()
+    if rq_p.is_file():
+        try:
+            raw_rq = json.loads(rq_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_rq, dict):
+                recon_q = raw_rq
+        except Exception:
+            pass
+
+    audit_sum: dict[str, Any] = {}
+    as_p = _get_idle_audit_summary_path()
+    if as_p.is_file():
+        try:
+            raw_as = json.loads(as_p.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_as, dict):
+                audit_sum = raw_as
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "success": True,
+        "idle_maintenance": idle_cfg,
+        "idle_seconds": round(idle_sec, 1),
+        "threshold_seconds": int(idle_cfg.get("idle_threshold_minutes", 20)) * 60,
+        "is_idle": idle_ok,
+        "idle_reason": idle_reason,
+        "worker_busy": busy,
+        "busy_reason": busy_reason,
+        "active_idle_task": active_task,
+        "tcdb_recon_queue": recon_q,
+        "audit_summary": audit_sum,
+    }
+
+
 def start_maintenance_scheduler_daemon(
     poll_seconds: int = 60,
     shutdown_event: Optional[threading.Event] = None,
@@ -1126,6 +2237,10 @@ def start_maintenance_scheduler_daemon(
         while not _should_stop():
             try:
                 evaluate_and_run_due_tasks()
+            except Exception:
+                pass
+            try:
+                tick_idle_maintenance()
             except Exception:
                 pass
             if _DAEMON_STOP_EVENT.wait(timeout=interval) or _should_stop():

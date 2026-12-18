@@ -1160,48 +1160,10 @@ def _strip_trailing_sport(set_name: str) -> str:
 
 def deduplicate_subset_prefix(set_name: str, subset_name: str) -> str:
     """
-    Strips redundant leading year/brand/set tokens from `subset_name` that already
-    appear in `set_name` (e.g., `2025 Topps Stadium Club Baseball` +
-    `2025 Stadium Club In Case of Emergency` -> `In Case of Emergency`).
-    Never strips down to empty string or strips standalone parallel color/finish words.
+    Delegates to `Core.config.strip_redundant_set_prefix` so valuation queries,
+    checklist scraping, and bulk cleanup share one deterministic prefix sanitizer.
     """
-    raw_sub = _clean_str(subset_name).strip("[] ")
-    if not raw_sub or raw_sub.lower() in ("base", "base set"):
-        return raw_sub
-    raw_set = _clean_str(set_name)
-    if not raw_set:
-        return raw_sub
-
-    set_tokens = {
-        re.sub(r"[^a-z0-9]", "", tok.lower())
-        for tok in _cfg.strip_accents(raw_set).split()
-    }
-    set_tokens.discard("")
-    set_tokens.update({"baseball", "basketball", "football", "hockey", "racing", "soccer"})
-
-    sub_parts = raw_sub.split()
-    strip_idx = 0
-    saw_anchor = False
-    while strip_idx < len(sub_parts):
-        tok_norm = re.sub(r"[^a-z0-9]", "", _cfg.strip_accents(sub_parts[strip_idx]).lower())
-        if not tok_norm:
-            strip_idx += 1
-            continue
-        is_year = bool(re.match(r"^(?:19|20)\d{2}$", tok_norm))
-        # Only strip leading tokens that match set_tokens if we have a year/brand/set anchor
-        # and we are not stripping a standalone parallel modifier without a preceding set prefix.
-        if tok_norm in set_tokens:
-            if is_year or tok_norm not in _SINGLEWORD_MODIFIERS or saw_anchor:
-                saw_anchor = True
-                strip_idx += 1
-                continue
-        break
-
-    if strip_idx > 0 and strip_idx < len(sub_parts):
-        remainder = " ".join(sub_parts[strip_idx:]).strip(" -:")
-        if remainder:
-            return remainder
-    return raw_sub
+    return _cfg.strip_redundant_set_prefix(set_name, subset_name)
 
 
 def build_cross_check_links(card: Mapping[str, Any]) -> list[dict[str, str]]:

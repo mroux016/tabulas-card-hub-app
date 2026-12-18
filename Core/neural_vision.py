@@ -17,7 +17,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -1655,6 +1655,7 @@ def flush_neural_embeddings_if_dirty():
 
 def build_or_update_neural_embedding_index(
     set_filter: Optional[str] = None,
+    set_names: Optional[Sequence[str]] = None,
     batch_size: Optional[int] = None,
     force_rebuild: bool = False,
     upgrade_legacy: bool = True,
@@ -1692,6 +1693,17 @@ def build_or_update_neural_embedding_index(
     if clean_set_f in ("All Sets", "ALL"):
         clean_set_f = ""
     target_sk = canonical_set_key(clean_set_f) if clean_set_f else ""
+    target_sks: set[str] = {target_sk} if target_sk else set()
+    scoped_set_labels: list[str] = [clean_set_f] if clean_set_f else []
+    for sn in (set_names or ()):
+        sn_c = str(sn or "").strip()
+        if not sn_c or sn_c in ("All Sets", "ALL"):
+            continue
+        sn_sk = canonical_set_key(sn_c)
+        if sn_sk:
+            target_sks.add(sn_sk)
+            if sn_c not in scoped_set_labels:
+                scoped_set_labels.append(sn_c)
 
     norm_scope: list[dict] = []
     _is_set_allowed_fn = None
@@ -1750,7 +1762,7 @@ def build_or_update_neural_embedding_index(
                 continue
             dir_set_label = sub_dir.name.replace("_", " ")
             dir_sk = canonical_set_key(dir_set_label)
-            if target_sk and dir_sk != target_sk:
+            if target_sks and dir_sk not in target_sks:
                 continue
             if norm_scope and _is_set_allowed_fn is not None and not _is_set_allowed_fn(dir_set_label, norm_scope):
                 continue

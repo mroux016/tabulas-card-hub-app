@@ -742,7 +742,7 @@ def run_phase2_from_manifest(
             if log_cb:
                 log_cb(f"  [!] Warning: Phase 2 prototype recording skipped: {proto_err}")
 
-    # Refresh visual caches
+    # Refresh visual caches & reference-image cache generation
     visual_refreshed = False
     try:
         from Core.vision_grader import invalidate_all_visual_caches
@@ -756,6 +756,15 @@ def run_phase2_from_manifest(
     except Exception as vis_err:
         if log_cb:
             log_cb(f"  [!] Warning: Phase 2 visual cache refresh skipped: {vis_err}")
+    try:
+        from Core.review_api_helpers import bump_reference_cache_generation
+
+        bump_reference_cache_generation(
+            changed_sets=committed_sets or None,
+            reason="batch_commit",
+        )
+    except Exception:
+        pass
 
     archive_warning_str = "; ".join(w for w in archive_warnings if w)
     archived_ok = bool(move_images and archived_batches_all and not archive_warning_str)

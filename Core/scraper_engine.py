@@ -5033,6 +5033,12 @@ def clean_tcdb_subset_title(raw_title: str, checklist_set_name: str = "", url_sl
                 break
 
     t = _restore_season_years_and_hyphenated_terms(t)
+    if set_full:
+        from Core.config import strip_redundant_set_prefix
+
+        t_stripped = strip_redundant_set_prefix(set_full, t)
+        if t_stripped:
+            t = t_stripped
     if t.upper() in ("BASE", "BASE SET", "MAIN SET"):
         return "Base"
     return "" if t.lower() in _GENERIC_TCDB_NAV_LABELS else t
@@ -6186,12 +6192,88 @@ def _check_or_rename_existing_cid_file(
     return None
 
 
+def notify_post_download_cache_and_visual_sync(
+    downloaded_sets: Optional[Sequence[str]],
+    *,
+    reason: str = "tcdb_download",
+    dispatch_visual_sync: bool = False,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """
+    Immediately bumps the shared reference-image cache generation, notifies any
+    running local Hub HTTP server to clear in-memory reference/directory caches,
+    and optionally triggers set-scoped incremental Visual DB sync.
+    """
+    clean_sets: list[str] = []
+    seen_s: set[str] = set()
+    for s in (downloaded_sets or ()):
+        sv = str(s or "").strip()
+        if sv and sv.lower() not in seen_s:
+            seen_s.add(sv.lower())
+            clean_sets.append(sv)
+
+    gen_payload: dict[str, Any] = {}
+    try:
+        from Core.review_api_helpers import bump_reference_cache_generation
+
+        gen_payload = bump_reference_cache_generation(changed_sets=clean_sets, reason=reason)
+    except Exception:
+        pass
+
+    server_notified = False
+    try:
+        import urllib.request
+
+        port = int(os.environ.get("TABULAS_SERVER_PORT") or os.environ.get("PORT") or 5000)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/internal/invalidate-reference-cache",
+            data=json.dumps({"changed_sets": clean_sets, "reason": reason, "skip_bump": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            server_notified = (200 <= int(getattr(resp, "status", 200)) < 300)
+    except Exception:
+        server_notified = False
+
+    visual_res: Optional[dict[str, Any]] = None
+    if dispatch_visual_sync and clean_sets:
+        try:
+            import cli as _cli_mod
+
+            if hasattr(_cli_mod, "run_incremental_visual_db_sync"):
+                visual_res = _cli_mod.run_incremental_visual_db_sync(
+                    set_names=clean_sets,
+                    reason=reason,
+                    log_cb=log_cb,
+                )
+        except Exception:
+            visual_res = None
+
+    if callable(log_cb) and clean_sets:
+        try:
+            log_cb(
+                f"🔄 [Cache Sync] Reference cache generation={gen_payload.get('generation', '?')} "
+                f"for {len(clean_sets)} set(s) (server_notified={server_notified})"
+            )
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "changed_sets": clean_sets,
+        "generation": gen_payload.get("generation", 0),
+        "server_notified": server_notified,
+        "visual_sync": visual_res,
+    }
+
+
 def _trigger_visual_cache_refresh(
     reason: str,
     changed_sets: Optional[list[str]] = None,
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> None:
-    """Safely invalidates visual pipeline caches after TCDB checklist/reference writes."""
+    """Safely invalidates visual pipeline caches & reference cache generation after TCDB checklist/reference writes."""
     clean_sets: list[str] = []
     seen_s: set[str] = set()
     for s in (changed_sets or []):
@@ -6207,7 +6289,16 @@ def _trigger_visual_cache_refresh(
             changed_sets=clean_sets or None,
             purge_disk_caches=True,
         )
-        msg = f"🔄 Visual pipeline caches refreshed for {clean_sets or ['all sets']}"
+    except Exception:
+        pass
+    try:
+        from Core.review_api_helpers import bump_reference_cache_generation
+
+        bump_reference_cache_generation(changed_sets=clean_sets or None, reason=reason)
+    except Exception:
+        pass
+    msg = f"🔄 Visual pipeline caches refreshed for {clean_sets or ['all sets']}"
+    try:
         if callable(log_fn):
             log_fn(msg)
         else:
@@ -8976,6 +9067,15 @@ def run_tcdb_checklist_pipeline(
                 time.sleep(1.5)
         clear_resume_state()
     finally:
+        if dirty_sets_cb:
+            try:
+                notify_post_download_cache_and_visual_sync(
+                    dirty_sets_cb,
+                    reason="tcdb_checklist_and_images",
+                    log_cb=log_msg,
+                )
+            except Exception:
+                pass
         cleanup_orphaned_drivers()
 
     if dirty_sets:
@@ -9394,6 +9494,13 @@ def mode_download_all_catalog_images(
     total_sets = len(queue_items)
     learner = get_rate_learner()
     cb = circuit_breaker or CloudflareImageCircuitBreaker(stop_check=is_stop_requested)
+    sets_with_new_downloads: list[str] = []
+    seen_dl_sets: set[str] = set()
+
+    def _mark_set_dl(s_title: str) -> None:
+        if s_title and s_title.lower() not in seen_dl_sets:
+            seen_dl_sets.add(s_title.lower())
+            sets_with_new_downloads.append(s_title)
 
     try:
         pre = prescan_queue_card_metrics(req_session, queue_items, mode_key="images_only")
@@ -9711,6 +9818,12 @@ def mode_download_all_catalog_images(
                     save_dead_backs_cache(dead_backs)
                 if dead_fronts_dirty:
                     save_dead_fronts_cache(dead_fronts)
+                if (dl_f + dl_b) > 0:
+                    _mark_set_dl(chk_title)
+                    try:
+                        sync_set_library_download_status(target_set_name=chk_title, rebuild_master_checklist=True)
+                    except Exception:
+                        pass
                 raise
 
             save_catalog(folder_name, catalog)
@@ -9719,6 +9832,7 @@ def mode_download_all_catalog_images(
             if dead_fronts_dirty:
                 save_dead_fronts_cache(dead_fronts)
             if (dl_f + dl_b) > 0:
+                _mark_set_dl(chk_title)
                 sync_set_library_download_status(target_set_name=chk_title, rebuild_master_checklist=True)
             learner.record_set_run_timing(
                 set_key=set_stats_key,
@@ -9738,6 +9852,15 @@ def mode_download_all_catalog_images(
                 f"NoBack/Cached Skipped: {skip_noback:,} | 404 Misses: {miss_f:,}F/{miss_b:,}B"
             )
     finally:
+        if sets_with_new_downloads:
+            try:
+                notify_post_download_cache_and_visual_sync(
+                    sets_with_new_downloads,
+                    reason="tcdb_download_all_images",
+                    log_cb=log_msg,
+                )
+            except Exception:
+                pass
         cleanup_orphaned_drivers()
 
 
@@ -9851,6 +9974,15 @@ def mode_checklist_and_images_card_by_card(
                 time.sleep(max(2, int(cooldown_seconds)))
         clear_resume_state()
     finally:
+        if dirty_sets_cb:
+            try:
+                notify_post_download_cache_and_visual_sync(
+                    dirty_sets_cb,
+                    reason="tcdb_checklist_and_images",
+                    log_cb=log_msg,
+                )
+            except Exception:
+                pass
         cleanup_orphaned_drivers()
 
     if dirty_sets_cb:

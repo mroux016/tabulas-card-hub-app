@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.9";
+const APP_VERSION = "0.30.0-beta.10";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -30918,6 +30918,10 @@ function App() {
   const [planPreview, setPlanPreview] = useState(null);
   const [plansByMode, setPlansByMode] = useState(null);
   const [planPreviewLoading, setPlanPreviewLoading] = useState(false);
+  const [subsetCleanupModal, setSubsetCleanupModal] = useState(null);
+  const [subsetCleanupLoading, setSubsetCleanupLoading] = useState(false);
+  const [subsetCleanupApplying, setSubsetCleanupApplying] = useState(false);
+  const [subsetCleanupSelected, setSubsetCleanupSelected] = useState({});
   const [planPreviewMode, setPlanPreviewMode] = useState('checklist_only');
   const [showMaintenanceWidget, setShowMaintenanceWidget] = useState(false);
   const [devAuditData, setDevAuditData] = useState(null);
@@ -32331,6 +32335,10 @@ function App() {
   });
   const [maintenanceSchedule, setMaintenanceSchedule] = useState(null);
   const [maintenanceWorkerBusy, setMaintenanceWorkerBusy] = useState({ busy: false, reason: '' });
+  const [idleMaintStatus, setIdleMaintStatus] = useState(null);
+  const [savingIdleMaint, setSavingIdleMaint] = useState(false);
+  const [runningIdleTaskId, setRunningIdleTaskId] = useState('');
+  const monitorTerminalRef = useRef(null);
   const [savingMaintSchedule, setSavingMaintSchedule] = useState(false);
   const [runningMaintTask, setRunningMaintTask] = useState('');
   const [computeStatus, setComputeStatus] = useState(null);
@@ -32412,6 +32420,80 @@ function App() {
       .catch(() => {});
   };
 
+  const refreshIdleMaintStatus = () => {
+    fetch(`${NODE_API_BASE}/maintenance/idle-status`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d && d.idle_maintenance) setIdleMaintStatus(d);
+      })
+      .catch(() => {});
+  };
+
+  const saveIdleMaintConfig = () => {
+    const cfg = idleMaintStatus?.idle_maintenance;
+    if (!cfg) return;
+    setSavingIdleMaint(true);
+    fetch(`${NODE_API_BASE}/maintenance/idle-config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idle_maintenance: cfg }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.idle_maintenance) setIdleMaintStatus(res);
+        pushNotification('Idle Maintenance Saved', 'Saved zero-cost idle maintenance settings.', 'Scheduler', 'success', { toastOnly: true });
+      })
+      .catch((e) => pushNotification('Idle Maintenance Save Error', e.message || 'Failed to save idle config', 'Scheduler', 'error'))
+      .finally(() => setSavingIdleMaint(false));
+  };
+
+  const triggerIdleMaintRunNow = (taskId) => {
+    setRunningIdleTaskId(taskId);
+    fetch(`${NODE_API_BASE}/maintenance/idle-run-now`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId }),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok) {
+          pushNotification('Idle Task Started', res.message || `Started [IDLE] ${taskId}.`, 'Scheduler', 'info', { toastOnly: true });
+          setTimeout(refreshIdleMaintStatus, 2000);
+        } else {
+          pushNotification('Idle Task Error', res?.error || res?.message || 'Failed to start idle task', 'Scheduler', 'error');
+        }
+      })
+      .catch((e) => pushNotification('Idle Task Error', e.message || 'Request failed', 'Scheduler', 'error'))
+      .finally(() => setRunningIdleTaskId(''));
+  };
+
+  const launchQueuedTcdbReconDownload = () => {
+    const qSets = idleMaintStatus?.tcdb_recon_queue?.sets || [];
+    if (!qSets.length) {
+      pushNotification('TCDB Recon Queue Empty', 'No missing fronts, backs, or upgrade candidates queued.', 'Checklist', 'info');
+      return;
+    }
+    const targetMap = {};
+    qSets.forEach((s) => {
+      const matched = (trackedSets || []).find(
+        (ts) => String(ts.Folder_Name || '').toLowerCase() === String(s.folder_name || '').toLowerCase()
+          || String(ts.Display_Name || '').toLowerCase() === String(s.set_name || '').toLowerCase()
+      );
+      if (matched && matched.TCDB_URL) {
+        targetMap[matched.TCDB_URL] = matched.Folder_Name || s.folder_name;
+      }
+    });
+    const cnt = Object.keys(targetMap).length;
+    if (!cnt) {
+      pushNotification('No Tracked URLs Matched', 'Open Checklist Builder to verify tracked set URLs for queued sets.', 'Checklist', 'warning');
+      return;
+    }
+    triggerJob('set_scraper', `Queued TCDB Recon Download (${cnt} set(s))`, 'tcdb_download_all_images', {
+      target_queue: targetMap,
+      estimated_total: cnt,
+    });
+  };
+
   const saveMaintenanceScheduleConfig = () => {
     if (!maintenanceSchedule || !maintenanceSchedule.tasks) return;
     setSavingMaintSchedule(true);
@@ -32482,6 +32564,7 @@ function App() {
         pushNotification('Log Digest Complete', detailParts.join(' • '), 'Scheduler', 'success');
         refreshRecentLogDigests();
         refreshMaintenanceSchedule();
+        refreshIdleMaintStatus();
       })
       .catch((e) => pushNotification('Log Digest Error', e?.message || 'Request failed', 'Scheduler', 'error'))
       .finally(() => setRunningLogDigestNow(false));
@@ -32513,6 +32596,7 @@ function App() {
       refreshProxyStatus(false);
       refreshRecentLogDigests();
       refreshMaintenanceSchedule();
+      refreshIdleMaintStatus();
     } else if (activePage === 'general_settings' && settingsCategory === 'updates_backup') {
       refreshSettingsBackups();
     }
@@ -36138,12 +36222,18 @@ function App() {
           const activeSlotKeys = new Set(activeEntries.map(([lk]) => lk));
           const activeInlineIds = new Set();
           const activeInlineTasks = [];
+          const recentInlineTasks = [];
           (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).forEach((t) => {
-            if (!t || (t.status !== 'RUNNING' && t.status !== 'PAUSED')) return;
+            if (!t) return;
             const tid = String(t.task_id || t.run_id || t.job_type || '').trim();
-            if (tid) activeInlineIds.add(tid);
-            activeInlineTasks.push(t);
+            if (t.status === 'RUNNING' || t.status === 'PAUSED') {
+              if (tid) activeInlineIds.add(tid);
+              activeInlineTasks.push(t);
+            } else if (Array.isArray(t.logs) && t.logs.length > 0) {
+              recentInlineTasks.push(t);
+            }
           });
+          recentInlineTasks.sort((a, b) => Number(b.finished_epoch || 0) - Number(a.finished_epoch || 0));
           const liveJobsArr = Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : [];
           liveJobsArr.forEach((jb) => {
             if (!jb) return;
@@ -36269,9 +36359,29 @@ function App() {
                     <span>💤 All 8 parallel workers are idle.</span>
                     <span className="font-mono text-[10px] text-slate-500">0/8 active</span>
                   </div>
-                  {(recentLogEntries.length > 0 || recentLiveJobEntries.length > 0) && (
+                  {(recentLogEntries.length > 0 || recentLiveJobEntries.length > 0 || recentInlineTasks.length > 0) && (
                     <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-slate-800/80">
                       <span className="text-[10px] text-slate-500 mr-1">Recent logs:</span>
+                      {recentInlineTasks.slice(0, 6).map((rt) => {
+                        const rtid = rt.task_id || rt.run_id || rt.job_type;
+                        const isIdleTask = rt.trigger === 'idle' || String(rt.title || '').includes('[IDLE]');
+                        return (
+                          <button
+                            key={rtid}
+                            onClick={() => setSelectedMonitorLane(rtid)}
+                            title={`${rt.title || rt.job_type} (${rt.status}) — ${rt.detail || ''}`}
+                            className={`px-2 py-0.5 rounded-lg border text-[10px] truncate max-w-[200px] ${
+                              selectedMonitorLane === rtid
+                                ? skin.accentActive
+                                : isIdleTask
+                                ? 'bg-indigo-950/60 border-indigo-700/70 text-indigo-200 hover:text-white'
+                                : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {rt.job_icon || '⚙️'} {rt.title || rt.job_type}
+                          </button>
+                        );
+                      })}
                       {recentLiveJobEntries.slice(0, 3).map((jb) => (
                         <button
                           key={jb.job_id}
@@ -36312,9 +36422,29 @@ function App() {
             return (
               <div className="px-4 py-3 rounded-xl bg-slate-950/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 shrink-0">
                 <span>💤 All 8 parallel workers are currently idle and ready for tasks.</span>
-                {(recentLogEntries.length > 0 || recentLiveJobEntries.length > 0) && (
+                {(recentLogEntries.length > 0 || recentLiveJobEntries.length > 0 || recentInlineTasks.length > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[10.5px] text-slate-500">Recent finished logs:</span>
+                    {recentInlineTasks.slice(0, 6).map((rt) => {
+                      const rtid = rt.task_id || rt.run_id || rt.job_type;
+                      const isIdleTask = rt.trigger === 'idle' || String(rt.title || '').includes('[IDLE]');
+                      return (
+                        <button
+                          key={rtid}
+                          onClick={() => setSelectedMonitorLane(rtid)}
+                          title={`${rt.title || rt.job_type} (${rt.status}) — ${rt.detail || ''}`}
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold truncate max-w-[260px] ${
+                            selectedMonitorLane === rtid
+                              ? skin.accentActive
+                              : isIdleTask
+                              ? 'bg-indigo-950/60 border-indigo-700/70 text-indigo-200 hover:text-white'
+                              : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {rt.job_icon || '⚙️'} {rt.title || rt.job_type} ({rt.status})
+                        </button>
+                      );
+                    })}
                     {recentLiveJobEntries.slice(0, 3).map((jb) => (
                       <button
                         key={jb.job_id}
@@ -36432,8 +36562,18 @@ function App() {
           </div>
         )}
 
-        {/* Live Lane Terminal Output (with Proxy / Hardblock / Cloudflare Alert Highlighting) */}
-        <div className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words space-y-0.5 select-text">
+        {/* Live Lane Terminal Output (with Proxy / Hardblock / Cloudflare / [IDLE] Highlighting) */}
+        <div
+          ref={(el) => {
+            monitorTerminalRef.current = el;
+            if (el && !invertTerminalLogs) {
+              try {
+                el.scrollTop = el.scrollHeight;
+              } catch (_) {}
+            }
+          }}
+          className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words space-y-0.5 select-text"
+        >
           {(() => {
             const matchedInline = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
               (t) => t && (t.task_id === selectedMonitorLane || t.run_id === selectedMonitorLane || t.job_type === selectedMonitorLane)
@@ -36468,6 +36608,8 @@ function App() {
                 lineCls = 'text-amber-300 bg-amber-950/50 border-l-2 border-amber-400 pl-1.5 font-bold';
               } else if (s.includes('[Proxy] Active profile:') || s.includes('[PROXY READY]')) {
                 lineCls = 'text-cyan-300 font-semibold';
+              } else if (s.includes('[IDLE]')) {
+                lineCls = 'text-indigo-300 font-semibold';
               }
               return <div key={idx} className={lineCls}>{s}</div>;
             });
@@ -43316,8 +43458,181 @@ function App() {
                         >
                           {planPreviewLoading ? '⏳ Computing Plan...' : '📋 Preview Plan (Dry Run)'}
                         </button>
+                        <button
+                          type="button"
+                          data-testid="cleanup-redundant-subsets-btn"
+                          disabled={subsetCleanupLoading}
+                          onClick={() => {
+                            const selNames = selectedTrackedUrls.length > 0
+                              ? trackedSets.filter((t) => selectedTrackedUrls.includes(t.TCDB_URL)).map((t) => t.Display_Name || formatSetDisplayName(t.Folder_Name)).filter(Boolean)
+                              : null;
+                            setSubsetCleanupLoading(true);
+                            fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ dry_run: true, set_names: selNames }),
+                            })
+                              .then((r) => r.json())
+                              .then((res) => {
+                                if (!res || res.ok === false) {
+                                  pushNotification('Subset Cleanup Preview Error', res?.error || 'Failed to scan checklists.', 'Checklist', 'error');
+                                  return;
+                                }
+                                const initSel = {};
+                                (res.diffs || []).forEach((d) => {
+                                  initSel[`${d.set_name}::${d.old_subset}`] = d.checklist_rows_affected > 0;
+                                });
+                                setSubsetCleanupSelected(initSel);
+                                setSubsetCleanupModal(res);
+                              })
+                              .catch((e) => pushNotification('Subset Cleanup Error', e?.message || 'Request failed.', 'Checklist', 'error'))
+                              .finally(() => setSubsetCleanupLoading(false));
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-fuchsia-800/80 hover:bg-fuchsia-700 disabled:opacity-50 text-white font-bold text-xs border border-fuchsia-500/40"
+                        >
+                          {subsetCleanupLoading ? '⏳ Scanning Subsets...' : '🧹 Clean Redundant Subsets'}
+                        </button>
                       </div>
                     </div>
+                    {subsetCleanupModal && (
+                      <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+                        <div className="w-full max-w-4xl max-h-[85vh] bg-slate-950 border border-fuchsia-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+                          <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-slate-900/90">
+                            <div>
+                              <h3 className="text-sm font-extrabold text-white">🧹 Redundant Subset Prefix Cleanup Preview</h3>
+                              <p className="text-[11px] text-slate-400">
+                                Strips redundant set-name prefixes while protecting retro insert years &amp; skipping collisions.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSubsetCleanupModal(null)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
+                            >
+                              ✕ Close
+                            </button>
+                          </div>
+                          <div className="p-3 border-b border-slate-800 flex flex-wrap items-center gap-2 text-[11px] bg-slate-950">
+                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200 font-semibold">
+                              Sets Affected: {subsetCleanupModal.sets_affected || 0} / {subsetCleanupModal.sets_scanned || 0}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700 text-emerald-300 font-semibold">
+                              Checklist Rows: {subsetCleanupModal.total_checklist_rows || 0}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700 text-sky-300 font-semibold">
+                              Inventory SKUs: {subsetCleanupModal.total_inventory_skus || 0}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-violet-950/70 border border-violet-700 text-violet-300 font-semibold">
+                              Batch Rows: {subsetCleanupModal.total_batch_rows || 0}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700 text-cyan-300 font-semibold">
+                              Ref Images: {subsetCleanupModal.total_ref_images || 0}
+                            </span>
+                            {(subsetCleanupModal.collisions_skipped || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700 text-amber-300 font-semibold">
+                                Collisions Skipped: {subsetCleanupModal.collisions_skipped}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex-1 overflow-y-auto p-3 space-y-1.5 text-xs">
+                            {!(subsetCleanupModal.diffs || []).length ? (
+                              <div className="p-6 text-center text-emerald-300 font-semibold">
+                                ✅ All scanned checklists already have clean subset names!
+                              </div>
+                            ) : (
+                              (subsetCleanupModal.diffs || []).map((d) => {
+                                const dk = `${d.set_name}::${d.old_subset}`;
+                                const checked = !!subsetCleanupSelected[dk];
+                                return (
+                                  <label
+                                    key={dk}
+                                    className="flex items-start gap-2.5 p-2 rounded-xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 cursor-pointer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => setSubsetCleanupSelected((prev) => ({ ...prev, [dk]: e.target.checked }))}
+                                      className="mt-0.5"
+                                    />
+                                    <div className="flex-1 min-w-0">
+                                      <div className="font-bold text-slate-200 truncate">{d.set_name}</div>
+                                      <div className="font-mono text-[11px] flex flex-wrap items-center gap-1.5 mt-0.5">
+                                        <span className="text-rose-300 line-through">{d.old_subset}</span>
+                                        <span className="text-slate-500">→</span>
+                                        <span className="text-emerald-300 font-bold">{d.new_subset}</span>
+                                      </div>
+                                      <div className="text-[10px] text-slate-400 mt-0.5 flex flex-wrap gap-3">
+                                        <span>Checklist: {d.checklist_rows_affected}</span>
+                                        <span>Inventory: {d.inventory_skus_affected}</span>
+                                        <span>Batches: {d.batch_rows_affected}</span>
+                                        <span>Refs: {d.ref_images_affected}</span>
+                                        {d.collisions_skipped > 0 && <span className="text-amber-300">Collisions Skipped: {d.collisions_skipped}</span>}
+                                      </div>
+                                    </div>
+                                  </label>
+                                );
+                              })
+                            )}
+                          </div>
+                          <div className="px-4 py-3 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const allOn = {};
+                                  (subsetCleanupModal.diffs || []).forEach((d) => { allOn[`${d.set_name}::${d.old_subset}`] = true; });
+                                  setSubsetCleanupSelected(allOn);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
+                              >
+                                Select All
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSubsetCleanupSelected({})}
+                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
+                              >
+                                Deselect All
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={subsetCleanupApplying || !(subsetCleanupModal.diffs || []).some((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`])}
+                              onClick={() => {
+                                const pairs = (subsetCleanupModal.diffs || [])
+                                  .filter((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`])
+                                  .map((d) => ({ set_name: d.set_name, old_subset: d.old_subset }));
+                                setSubsetCleanupApplying(true);
+                                fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ dry_run: false, selected_pairs: pairs, sync_inventory_and_refs: true }),
+                                })
+                                  .then((r) => r.json())
+                                  .then((res) => {
+                                    if (!res || res.ok === false) {
+                                      pushNotification('Subset Cleanup Failed', res?.error || 'Apply failed.', 'Checklist', 'error');
+                                      return;
+                                    }
+                                    pushNotification(
+                                      'Subset Prefixes Cleaned',
+                                      `Updated ${res.total_checklist_rows || 0} checklist row(s), ${(res.fixed_skus || []).length} inventory SKU(s), and ${res.renamed_ref_images || 0} ref image(s).`,
+                                      'Checklist',
+                                      'success'
+                                    );
+                                    setSubsetCleanupModal(null);
+                                  })
+                                  .catch((e) => pushNotification('Subset Cleanup Error', e?.message || 'Apply failed.', 'Checklist', 'error'))
+                                  .finally(() => setSubsetCleanupApplying(false));
+                              }}
+                              className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs"
+                            >
+                              {subsetCleanupApplying ? '⏳ Applying Cleanup...' : '✅ Apply Cleanup'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                     {renderReleaseDateSyncAndVintagePanels(targetScraperQueueMap)}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2">
                       <button onClick={() => triggerJob('set_scraper', `Build Checklists Only (${scopeLbl})`, 'tcdb_checklist_scrape', { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) })} className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">
@@ -47208,6 +47523,204 @@ function App() {
                       })()}
                     </div>
 
+                    {/* MODULE 3B: ZERO-COST IDLE-TIME MAINTENANCE ENGINE */}
+                    <div
+                      data-testid="idle-maintenance-card"
+                      className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-extrabold text-indigo-300 flex items-center gap-2">
+                            <span>💤 Idle-Time Maintenance Engine (Zero-Cost, Auto-Yield)</span>
+                            {idleMaintStatus?.is_idle ? (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-600 text-[10px] text-emerald-300">
+                                IDLE ({Math.floor((idleMaintStatus.idle_seconds || 0) / 60)}m)
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] text-slate-300">
+                                Active ({Math.floor((idleMaintStatus?.idle_seconds || 0) / 60)}m / {idleMaintStatus?.idle_maintenance?.idle_threshold_minutes || 20}m)
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-400">
+                            Runs zero-AI, zero-Cloudflare background upkeep sequentially when you step away and yields immediately on return.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={refreshIdleMaintStatus}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200"
+                          >
+                            🔄 Refresh
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingIdleMaint || !idleMaintStatus?.idle_maintenance}
+                            onClick={saveIdleMaintConfig}
+                            className={`px-2.5 py-1 rounded-lg font-bold text-[11px] disabled:opacity-50 ${skin.accentBtn}`}
+                          >
+                            {savingIdleMaint ? 'Saving...' : '💾 Save Idle Config'}
+                          </button>
+                        </div>
+                      </div>
+                      {idleMaintStatus?.idle_maintenance && (() => {
+                        const im = idleMaintStatus.idle_maintenance;
+                        const rq = idleMaintStatus.tcdb_recon_queue || {};
+                        const rqTot = rq.totals || {};
+                        const audSum = idleMaintStatus.audit_summary || {};
+                        const updateIdleCfg = (patch) => setIdleMaintStatus((prev) => ({
+                          ...(prev || {}),
+                          idle_maintenance: { ...((prev && prev.idle_maintenance) || {}), ...patch },
+                        }));
+                        return (
+                          <div className="space-y-3">
+                            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+                              <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-950/70 border border-slate-800 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={!!im.enabled}
+                                  onChange={(e) => updateIdleCfg({ enabled: e.target.checked })}
+                                />
+                                <span className="font-semibold text-slate-200">Enable Idle Engine</span>
+                              </label>
+                              <div className="px-3 py-2 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2">
+                                <span className="text-slate-400">Idle Threshold (min)</span>
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={180}
+                                  value={im.idle_threshold_minutes ?? 20}
+                                  onChange={(e) => updateIdleCfg({ idle_threshold_minutes: Number(e.target.value || 20) })}
+                                  className="w-16 bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-right font-mono text-white"
+                                />
+                              </div>
+                              <div className="px-3 py-2 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2">
+                                <span className="text-slate-400">Max Duration (min)</span>
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={240}
+                                  value={im.max_task_duration_minutes ?? 45}
+                                  onChange={(e) => updateIdleCfg({ max_task_duration_minutes: Number(e.target.value || 45) })}
+                                  className="w-16 bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-right font-mono text-white"
+                                />
+                              </div>
+                              <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-950/70 border border-slate-800 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={!!im.quiet_hours?.enabled}
+                                  onChange={(e) => updateIdleCfg({ quiet_hours: { ...(im.quiet_hours || {}), enabled: e.target.checked } })}
+                                />
+                                <span className="text-slate-300">Quiet Hours ({im.quiet_hours?.start || '02:00'}–{im.quiet_hours?.end || '06:00'})</span>
+                              </label>
+                            </div>
+                            <div className="overflow-auto border border-slate-800 rounded-xl">
+                              <table className="w-full text-left text-xs whitespace-nowrap">
+                                <thead className="bg-slate-950 text-slate-400">
+                                  <tr>
+                                    <th className="p-2">Enabled</th>
+                                    <th className="p-2">Idle Task</th>
+                                    <th className="p-2">Cooldown (h)</th>
+                                    <th className="p-2">Last Run</th>
+                                    <th className="p-2">Status</th>
+                                    <th className="p-2">Action</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-800">
+                                  {Object.values(im.tasks || {}).map((it) => {
+                                    const st = String(it.last_status || 'idle').toLowerCase();
+                                    const stCls = st === 'ok'
+                                      ? 'bg-emerald-950 text-emerald-300 border-emerald-700'
+                                      : st === 'error'
+                                      ? 'bg-rose-950 text-rose-300 border-rose-700'
+                                      : 'bg-slate-900 text-slate-400 border-slate-700';
+                                    return (
+                                      <tr key={it.task_id}>
+                                        <td className="p-2">
+                                          <input
+                                            type="checkbox"
+                                            checked={!!it.enabled}
+                                            onChange={(e) => updateIdleCfg({
+                                              tasks: { ...(im.tasks || {}), [it.task_id]: { ...it, enabled: e.target.checked } },
+                                            })}
+                                          />
+                                        </td>
+                                        <td className="p-2 max-w-[340px]">
+                                          <div className="font-bold text-slate-100 truncate">{it.icon || '💤'} {it.label}</div>
+                                          <div className="text-[10px] text-slate-400 truncate" title={it.last_message || it.description}>
+                                            {it.last_message || it.description}
+                                          </div>
+                                        </td>
+                                        <td className="p-2">
+                                          <input
+                                            type="number"
+                                            step="0.5"
+                                            min={0.5}
+                                            max={168}
+                                            value={it.cooldown_hours ?? 6}
+                                            onChange={(e) => updateIdleCfg({
+                                              tasks: { ...(im.tasks || {}), [it.task_id]: { ...it, cooldown_hours: Number(e.target.value || 6) } },
+                                            })}
+                                            className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-right font-mono text-white"
+                                          />
+                                        </td>
+                                        <td className="p-2 font-mono text-[11px] text-slate-300">{it.last_run || 'Never'}</td>
+                                        <td className="p-2">
+                                          <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${stCls}`}>{st}</span>
+                                        </td>
+                                        <td className="p-2">
+                                          <button
+                                            type="button"
+                                            disabled={runningIdleTaskId === it.task_id}
+                                            onClick={() => triggerIdleMaintRunNow(it.task_id)}
+                                            className="px-2 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-600 text-white font-bold text-[10px] disabled:opacity-50"
+                                          >
+                                            {runningIdleTaskId === it.task_id ? 'Running...' : '▶ Run Now'}
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                            <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                              <div className="space-y-1">
+                                <div className="font-bold text-slate-200">
+                                  📥 Pending TCDB Recon Queue {rq.generated_at ? <span className="text-[10px] font-mono text-slate-400">(scanned {rq.generated_at})</span> : null}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                  <span className="px-2 py-0.5 rounded bg-rose-950/60 border border-rose-700/70 text-rose-300">
+                                    Missing Fronts: {rqTot.missing_fronts || 0}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-700/70 text-amber-300">
+                                    Missing Backs: {rqTot.missing_backs || 0}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-sky-950/60 border border-sky-700/70 text-sky-300">
+                                    Upgrade Candidates: {rqTot.upgrade_candidates || 0}
+                                  </span>
+                                  {(audSum.attribute_mismatches > 0 || audSum.redundant_subset_diffs > 0) && (
+                                    <span className="px-2 py-0.5 rounded bg-fuchsia-950/60 border border-fuchsia-700/70 text-fuchsia-300">
+                                      Audit Badges: {audSum.attribute_mismatches || 0} attr / {audSum.redundant_subset_diffs || 0} subset
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={launchQueuedTcdbReconDownload}
+                                disabled={!(rq.sets && rq.sets.length > 0)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs"
+                              >
+                                ⚡ Launch Queued TCDB Download
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+
                     {/* MODULE 4A: SCRAPER NETWORK & LOCAL PROXY POOL */}
                     <div
                       data-testid="proxy-pool-card"
@@ -47840,6 +48353,7 @@ function App() {
                                           if (res.ui_preferences) applyRestoredUiPreferences(res.ui_preferences);
                                           refreshComputeStatus(true);
                                           refreshMaintenanceSchedule();
+        refreshIdleMaintStatus();
                                           setBackupDiffResult(null);
                                           setBackupImportPayload(null);
                                           pushNotification(

@@ -1481,8 +1481,166 @@ def canonical_set_key(set_name: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", s)
 
 
+_SUBSET_SPORT_TOKENS = {
+    "baseball",
+    "basketball",
+    "football",
+    "hockey",
+    "racing",
+    "soccer",
+    "formula 1",
+    "f1",
+    "wrestling",
+    "mma",
+    "golf",
+}
+
+_SUBSET_TRAILING_SPORT_RE = re.compile(
+    r"\s+(?:Formula\s+1|F1|Baseball|Basketball|Football|Hockey|Racing|Soccer|Wrestling|MMA|Golf)\b\.?$",
+    re.IGNORECASE,
+)
+
+_SUBSET_KNOWN_MANUFACTURERS = (
+    "Upper Deck",
+    "O-Pee-Chee",
+    "Press Pass",
+    "Wild Card",
+    "Topps",
+    "Panini",
+    "Fleer",
+    "Donruss",
+    "Leaf",
+    "Score",
+    "SkyBox",
+    "Playoff",
+    "Pacific",
+    "Pinnacle",
+    "Parkhurst",
+    "Fanatics",
+    "Futera",
+    "Tristar",
+    "Onyx",
+    "Classic",
+    "Sage",
+)
+
+
+def _collapse_ws(val: str) -> str:
+    return re.sub(r"\s+", " ", str(val or "")).strip()
+
+
+def _build_prefix_match_regex(prefix: str) -> Optional[re.Pattern[str]]:
+    clean_p = _collapse_ws(strip_accents(prefix))
+    if not clean_p:
+        return None
+    tokens = [re.escape(tok) for tok in re.split(r"[\s\-/]+", clean_p) if tok]
+    if not tokens:
+        return None
+    body = r"[\s\-/]+".join(tokens)
+    return re.compile(rf"^{body}(?=$|[\s\-–—:/]+)", re.IGNORECASE)
+
+
+def strip_redundant_set_prefix(set_name: str, subset_name: str) -> str:
+    """
+    Deterministically strips redundant leading set/year/brand prefixes from `subset_name`
+    while protecting retro/throwback insert years and never returning empty or bare sport words.
+    """
+    raw_sub = _collapse_ws(str(subset_name or "").replace("_", " ").strip("[] "))
+    if not raw_sub:
+        return ""
+    if raw_sub.lower() in ("base", "base set", "main set"):
+        return "Base" if raw_sub.lower() == "main set" else raw_sub
+
+    raw_set = _collapse_ws(str(set_name or "").replace("_", " "))
+    if not raw_set:
+        return raw_sub
+
+    # Extract set's leading 4-digit year (and optional 2-digit season year, e.g. 2025-26)
+    m_set_yr = re.match(r"^((?:19|20)\d{2})(?:\s*[-/]\s*(\d{2}))?\b", raw_set)
+    set_y4 = m_set_yr.group(1) if m_set_yr else ""
+    set_y2 = m_set_yr.group(2) or "" if m_set_yr else ""
+
+    # Retro/throwback guard: if subset starts with a 4-digit year that differs from set_y4, never strip
+    m_sub_yr = re.match(r"^((?:19|20)\d{2})\b", raw_sub)
+    if m_sub_yr and set_y4 and m_sub_yr.group(1) != set_y4:
+        return raw_sub
+
+    set_no_sport = _collapse_ws(_SUBSET_TRAILING_SPORT_RE.sub("", raw_set)) or raw_set
+
+    # Check strict base-set equality (with or without sport suffix / season separator)
+    def _norm_cmp(s: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", strip_accents(s).lower())
+
+    sub_no_sport = _collapse_ws(_SUBSET_TRAILING_SPORT_RE.sub("", raw_sub))
+    if _norm_cmp(raw_sub) == _norm_cmp(raw_set) or (
+        sub_no_sport and _norm_cmp(sub_no_sport) == _norm_cmp(set_no_sport)
+    ):
+        return "Base"
+
+    candidates: list[str] = []
+
+    def _add_cand(c: str) -> None:
+        c_clean = _collapse_ws(c)
+        if not c_clean:
+            return
+        variants = [c_clean]
+        if "&" in c_clean:
+            variants.append(_collapse_ws(c_clean.replace("&", "and")))
+        elif " and " in c_clean.lower():
+            variants.append(_collapse_ws(re.sub(r"\band\b", "&", c_clean, flags=re.IGNORECASE)))
+        for v in variants:
+            if v and v not in candidates:
+                candidates.append(v)
+
+    # 1. Exact set name & set name without trailing sport
+    _add_cand(raw_set)
+    _add_cand(set_no_sport)
+
+    # 2. Year + manufacturer-omitted brand prefix (e.g. "2025 Topps Stadium Club" -> "2025 Stadium Club")
+    if m_set_yr:
+        yr_full = f"{set_y4}-{set_y2}" if set_y2 else set_y4
+        after_yr = _collapse_ws(set_no_sport[m_set_yr.end() :])
+        for mfg in _SUBSET_KNOWN_MANUFACTURERS:
+            m_mfg = re.match(rf"^{re.escape(mfg)}\b\s+(.+)$", after_yr, re.IGNORECASE)
+            if m_mfg:
+                brand_rest = _collapse_ws(m_mfg.group(1))
+                if brand_rest and brand_rest.lower() not in _SUBSET_SPORT_TOKENS:
+                    _add_cand(f"{yr_full} {brand_rest}")
+                break
+
+    # 3. Multi-token brand prefix without year (>= 2 distinctive tokens)
+    no_yr_no_sport = _collapse_ws(set_no_sport[m_set_yr.end() :] if m_set_yr else set_no_sport)
+    brand_tokens = [t for t in no_yr_no_sport.split() if t.lower() not in _SUBSET_SPORT_TOKENS]
+    if len(brand_tokens) >= 2:
+        _add_cand(no_yr_no_sport)
+
+    # Sort longest-first so most specific prefix matches first; perform AT MOST ONE strip
+    candidates.sort(key=len, reverse=True)
+    sub_ascii = strip_accents(raw_sub)
+
+    for cand in candidates:
+        pat = _build_prefix_match_regex(cand)
+        if pat is None:
+            continue
+        m = pat.match(sub_ascii)
+        if not m:
+            continue
+        remainder = raw_sub[m.end() :].lstrip(" \t-–—:/").strip()
+        remainder = _collapse_ws(remainder)
+        if not remainder or remainder.lower() in _SUBSET_SPORT_TOKENS:
+            return raw_sub
+        if remainder.lower() in ("base", "base set", "main set"):
+            return "Base"
+        return remainder
+
+    return raw_sub
+
+
 def canonical_subset_key(subset_name: str, set_name: str = "") -> str:
-    s = strip_accents(str(subset_name or "Base")).upper().strip()
+    raw_in = str(subset_name or "Base")
+    if set_name:
+        raw_in = strip_redundant_set_prefix(set_name, raw_in) or raw_in
+    s = strip_accents(raw_in).upper().strip()
     s = s.replace("_", " ").replace("-", " ")
     if s in (
         "",

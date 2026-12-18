@@ -3220,6 +3220,130 @@ _SET_LIB_DIR_CACHE_LOCK = threading.RLock()
 _SET_LIB_DIR_CACHE: dict[str, tuple[int, list[tuple[Path, dict[str, Any]]]]] = {}
 
 
+_REF_CACHE_GEN_LOCK = threading.Lock()
+_LAST_SEEN_REF_GEN_SIG: tuple[str, int, int] = ("", -1, -1)
+
+
+def get_reference_cache_generation_path() -> Path:
+    """Returns the cross-process reference-image cache generation file path."""
+    import Core.config as _cfg
+
+    cache_sys = _cfg.resolve_sandbox_write_path(Path(getattr(_cfg, "CACHE_SYSTEM_DIR", Path(_cfg.CACHE_DIR) / "System")))
+    return Path(cache_sys) / "reference_cache_generation.json"
+
+
+def _clear_all_reference_lookup_caches_local() -> None:
+    """Clears all in-memory Set Library & Reference Image lookup caches in the current process."""
+    with _SET_LIB_ROOT_MAP_LOCK:
+        _SET_LIB_ROOT_MAP_CACHE.clear()
+    with _SET_LIB_PARALLEL_IDX_LOCK:
+        _SET_LIB_PARALLEL_IDX_CACHE.clear()
+        _SET_LIB_GROUPED_CARD_CACHE.clear()
+    with _IMG_PIXEL_AREA_LOCK:
+        _IMG_PIXEL_AREA_CACHE.clear()
+    with _SET_LIB_DIR_CACHE_LOCK:
+        _SET_LIB_DIR_CACHE.clear()
+    try:
+        import sys as _sys
+
+        vg = _sys.modules.get("Core.vision_grader")
+        if vg is not None and hasattr(vg, "_REF_SET_DIRS_CACHE"):
+            vg_lock = getattr(vg, "_REF_SET_DIRS_LOCK", None)
+            if vg_lock is not None:
+                with vg_lock:
+                    vg._REF_SET_DIRS_CACHE.clear()
+            else:
+                vg._REF_SET_DIRS_CACHE.clear()
+    except Exception:
+        pass
+
+
+def read_reference_cache_generation(gen_file: Optional[Path | str] = None) -> dict[str, Any]:
+    """Reads the current reference-image cache generation payload."""
+    path = Path(gen_file) if gen_file is not None else get_reference_cache_generation_path()
+    if not path.is_file():
+        return {"generation": 0, "updated_at": "", "reason": "", "changed_sets": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            return {
+                "generation": int(raw.get("generation") or 0),
+                "updated_at": str(raw.get("updated_at") or ""),
+                "reason": str(raw.get("reason") or ""),
+                "changed_sets": list(raw.get("changed_sets") or []),
+            }
+    except Exception:
+        pass
+    return {"generation": 0, "updated_at": "", "reason": "", "changed_sets": []}
+
+
+def bump_reference_cache_generation(
+    *,
+    changed_sets: Optional[Sequence[str]] = None,
+    reason: str = "",
+    gen_file: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Atomically increments the shared reference-image cache generation file so all
+    processes (server + workers) immediately invalidate stale Set Library caches.
+    """
+    import Core.config as _cfg
+
+    path = Path(gen_file) if gen_file is not None else get_reference_cache_generation_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = path.with_suffix(".json.lock")
+    with _cfg.interprocess_file_lock(lock_p):
+        cur = read_reference_cache_generation(path)
+        next_gen = int(cur.get("generation") or 0) + 1
+        payload = {
+            "generation": next_gen,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "reason": str(reason or "cache_invalidated"),
+            "changed_sets": [str(s).strip() for s in (changed_sets or ()) if str(s or "").strip()],
+        }
+        _cfg.atomic_write_text(path, json.dumps(payload, indent=2), encoding="utf-8")
+        try:
+            st = path.stat()
+            sig = (str(path), int(st.st_mtime_ns), int(next_gen))
+        except OSError:
+            sig = (str(path), -1, int(next_gen))
+        global _LAST_SEEN_REF_GEN_SIG
+        with _REF_CACHE_LOCK_SAFE():
+            _LAST_SEEN_REF_GEN_SIG = sig
+    clear_review_api_caches()
+    return payload
+
+
+def _REF_CACHE_LOCK_SAFE():
+    return _REF_CACHE_GEN_LOCK
+
+
+def _sync_reference_caches_if_generation_bumped(gen_file: Optional[Path | str] = None) -> bool:
+    """
+    `<0.05ms` stat check: if another process bumped `reference_cache_generation.json`,
+    clears in-memory Set Library & checklist CID caches before serving reference lookups.
+    """
+    global _LAST_SEEN_REF_GEN_SIG
+    path = Path(gen_file) if gen_file is not None else get_reference_cache_generation_path()
+    if not path.is_file():
+        return False
+    try:
+        mt_ns = int(path.stat().st_mtime_ns)
+    except OSError:
+        return False
+    path_s = str(path)
+    with _REF_CACHE_GEN_LOCK:
+        if _LAST_SEEN_REF_GEN_SIG[0] == path_s and _LAST_SEEN_REF_GEN_SIG[1] == mt_ns:
+            return False
+        gen_num = int(read_reference_cache_generation(path).get("generation") or 0)
+        if _LAST_SEEN_REF_GEN_SIG[0] == path_s and _LAST_SEEN_REF_GEN_SIG[2] == gen_num:
+            _LAST_SEEN_REF_GEN_SIG = (path_s, mt_ns, gen_num)
+            return False
+        _LAST_SEEN_REF_GEN_SIG = (path_s, mt_ns, gen_num)
+    clear_review_api_caches()
+    return True
+
+
 def clear_checklist_ram_index_cache() -> None:
     """Thread-safe invalidation of RAM checklist & per-set CID lookup caches."""
     with _CHECKLIST_RAM_INDEX_LOCK:
@@ -3232,7 +3356,7 @@ def clear_checklist_ram_index_cache() -> None:
 
 
 def clear_review_api_caches() -> None:
-    """Clears all in-memory manifest, inventory, checklist, CID, and guided-options caches."""
+    """Clears all in-memory manifest, inventory, checklist, CID, reference image, and guided-options caches."""
     for lock_obj, cache_attrs in (
         (_MANIFEST_MEM_CACHE_LOCK, (_MANIFEST_MEM_CACHE, _ITEMS_META_MEM_CACHE)),
         (_INV_FAST_MEM_LOCK, (_INV_FAST_MEM_CACHE,)),
@@ -3244,6 +3368,7 @@ def clear_review_api_caches() -> None:
         with lock_obj:
             for c_dict in cache_attrs:
                 c_dict.clear()
+    _clear_all_reference_lookup_caches_local()
     clear_checklist_ram_index_cache()
 
 
@@ -7386,6 +7511,7 @@ def get_set_checklist_cid_index(
 
 def _resolve_set_library_subdir_cached(base_dir: Path, set_clean: str) -> Optional[Path]:
     """Resolves `<Reference_Library>/<Set>` in `<0.2ms` via direct stat + mtime-cached flat scandir (zero `rglob`)."""
+    _sync_reference_caches_if_generation_bumped()
     for direct_name in (sanitize_filename_part(set_clean), set_clean):
         if direct_name:
             cand = base_dir / direct_name
@@ -7428,6 +7554,7 @@ def _resolve_set_library_subdir_cached(base_dir: Path, set_clean: str) -> Option
 
 def _index_set_library_folder_for_preview(base_dir: Path, s_dir: Path) -> list[dict[str, Any]]:
     """Builds/returns an mtime-cached in-memory file index for `s_dir` (zero `rglob`)."""
+    _sync_reference_caches_if_generation_bumped()
     try:
         st_dir = s_dir.stat()
         mt_ns = int(st_dir.st_mtime_ns)
@@ -7846,8 +7973,33 @@ def _resolve_card_parallel_strict(
     cnum_known_in_chk = bool(target_cnum_norm and target_cnum_norm in subsets_by_cnum)
     pair_exists_in_chk = bool(not target_cnum_norm or cid_idx.get("empty") or (target_sub_canon, target_cnum_norm) in has_row_sub_cnum)
 
-    if target_sub_canon == base_canon or (cnum_known_in_chk and not pair_exists_in_chk):
-        has_base = bool(base_f_url or base_b_url)
+    def _build_base_or_cnum_fallback_result() -> dict[str, Any]:
+        cnum_fb_f_url = ""
+        cnum_fb_b_url = ""
+        suggested_sub = ""
+        mismatch_hint = ""
+        if target_cnum_norm:
+            fb_f = None
+            fb_b = None
+            for it in (grouped.get("by_cnum") or {}).get(target_cnum_norm) or []:
+                it_sub = str(it.get("subset") or "Base").strip() or "Base"
+                if canonical_subset_key(it_sub, set_clean) == target_sub_canon:
+                    continue
+                if it["side"] == "F" and (fb_f is None or int(it["byte_size"]) > int(fb_f["byte_size"])):
+                    fb_f = it
+                elif it["side"] == "B" and (fb_b is None or int(it["byte_size"]) > int(fb_b["byte_size"])):
+                    fb_b = it
+            if fb_f is not None or fb_b is not None:
+                cnum_fb_f_url = _to_static_template_url(fb_f["rel_posix"]) if fb_f is not None else ""
+                cnum_fb_b_url = _to_static_template_url(fb_b["rel_posix"]) if fb_b is not None else ""
+                suggested_sub = str((fb_f or fb_b).get("subset") or "").strip()
+                if suggested_sub:
+                    mismatch_hint = f"Reference for #{clean_cn} found under '{suggested_sub}' (requested '{target_sub_clean}')"
+
+        eff_base_f = base_f_url or cnum_fb_f_url
+        eff_base_b = base_b_url or cnum_fb_b_url
+        has_base = bool(eff_base_f or eff_base_b)
+        is_explicit_base_photo = bool(base_f_url or base_b_url)
         return {
             "front_url": "",
             "back_url": "",
@@ -7856,13 +8008,20 @@ def _resolve_card_parallel_strict(
             "cid": "",
             "cid_tag": "",
             "exact_card_match": False,
-            "match_type": "base_fallback" if (has_base and target_sub_canon != base_canon) else "none",
-            "sample_card_number": "",
+            "match_type": "base_fallback" if (has_base and (target_sub_canon != base_canon or bool(cnum_fb_f_url or cnum_fb_b_url))) else "none",
+            "sample_card_number": clean_cn if has_base else "",
             "sample_player": "",
-            "sample_label": "",
-            "base_front_url": base_f_url,
-            "base_back_url": base_b_url,
+            "sample_label": f"Base Photo (#{clean_cn})" if is_explicit_base_photo else (mismatch_hint if has_base else ""),
+            "base_front_url": eff_base_f,
+            "base_back_url": eff_base_b,
+            "card_number_fallback_front_url": cnum_fb_f_url,
+            "card_number_fallback_back_url": cnum_fb_b_url,
+            "suggested_subset": suggested_sub,
+            "mismatch_hint": mismatch_hint,
         }
+
+    if target_sub_canon == base_canon or (cnum_known_in_chk and not pair_exists_in_chk):
+        return _build_base_or_cnum_fallback_result()
 
     by_cid = grouped.get("by_cid") or {}
     sib_candidates: list[tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], str, str, str]] = []
@@ -7953,22 +8112,7 @@ def _resolve_card_parallel_strict(
         }
 
     # Zero images of this parallel exist anywhere in the set -> NEVER return Base unmarked in `front_url`!
-    has_base = bool(base_f_url or base_b_url)
-    return {
-        "front_url": "",
-        "back_url": "",
-        "front_rel": "",
-        "back_rel": "",
-        "cid": "",
-        "cid_tag": "",
-        "exact_card_match": False,
-        "match_type": "base_fallback" if has_base else "none",
-        "sample_card_number": clean_cn if has_base else "",
-        "sample_player": "",
-        "sample_label": f"Base Photo (#{clean_cn})" if has_base else "",
-        "base_front_url": base_f_url,
-        "base_back_url": base_b_url,
-    }
+    return _build_base_or_cnum_fallback_result()
 
 
 def resolve_parallel_preview(
@@ -8036,6 +8180,10 @@ def resolve_parallel_preview(
         "cid_tag": str(res.get("cid_tag") or ""),
         "base_front_url": str(res.get("base_front_url") or ""),
         "base_back_url": str(res.get("base_back_url") or ""),
+        "card_number_fallback_front_url": str(res.get("card_number_fallback_front_url") or ""),
+        "card_number_fallback_back_url": str(res.get("card_number_fallback_back_url") or ""),
+        "suggested_subset": str(res.get("suggested_subset") or ""),
+        "mismatch_hint": str(res.get("mismatch_hint") or ""),
     }
 
 

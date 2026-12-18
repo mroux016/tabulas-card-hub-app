@@ -215,6 +215,7 @@ JOB_TYPE_ICON_MAP = {
     "install_directml": "⚡",
     "download_dinov2_model": "📥",
     "build_neural_index": "🧬",
+    "visual_db_sync": "🧬",
     "commit_batches": "🎉",
     "grading_valuation_sale_prep": "💎",
     "tcdb_scrape": "🕷️",
@@ -571,15 +572,93 @@ def _normalize_hook_set_name(raw_name: str) -> str:
     return re.sub(r"\s+", " ", s.replace("_", " ")).strip()
 
 
+def run_incremental_visual_db_sync(
+    set_names: Optional[Sequence[str]] = None,
+    *,
+    reason: str = "post_download",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """
+    Set-scoped incremental Visual DB sync:
+      1. Bumps `reference_cache_generation.json` & clears in-memory reference caches.
+      2. Runs incremental DINOv2 neural embedding update scoped to `set_names` (if installed).
+      3. Runs incremental prototype composite rebuild scoped to `set_names`.
+    """
+    clean_sets = [str(s).strip() for s in (set_names or ()) if str(s or "").strip()]
+    scope_lbl = ", ".join(clean_sets[:5]) + (f" (+{len(clean_sets) - 5} more)" if len(clean_sets) > 5 else "") if clean_sets else "all sets"
+
+    def _emit(msg: str) -> None:
+        if log_cb:
+            try:
+                log_cb(msg)
+            except Exception:
+                pass
+
+    try:
+        from Core.review_api_helpers import bump_reference_cache_generation
+
+        bump_reference_cache_generation(changed_sets=clean_sets or None, reason=reason)
+    except Exception:
+        pass
+
+    neural_res: dict = {"skipped": False, "newly_embedded": 0, "skipped_cached": 0}
+    try:
+        from Core.neural_vision import build_or_update_neural_embedding_index
+
+        _emit(f"🧬 [Visual DB Sync] Updating incremental DINOv2 embeddings ({scope_lbl})...")
+        n_out = build_or_update_neural_embedding_index(
+            set_names=clean_sets or None,
+            force_rebuild=False,
+            upgrade_legacy=False,
+            log_cb=log_cb,
+        )
+        if isinstance(n_out, dict):
+            neural_res = n_out
+        _emit(
+            f"🧬 [Visual DB Sync] Neural embeddings: newly_embedded={neural_res.get('newly_embedded', 0)}, "
+            f"skipped_cached={neural_res.get('skipped_cached', 0)}"
+        )
+    except RuntimeError as rt_err:
+        if "not installed" in str(rt_err).lower():
+            neural_res = {"skipped": True, "reason": str(rt_err), "newly_embedded": 0}
+            _emit(f"🧬 [Visual DB Sync] DINOv2 ONNX not installed — continuing prototype sync ({rt_err})")
+        else:
+            _emit(f"⚠️ [Visual DB Sync] Neural embedding sync note: {rt_err}")
+            neural_res = {"skipped": True, "reason": str(rt_err), "newly_embedded": 0}
+    except Exception as n_err:
+        _emit(f"⚠️ [Visual DB Sync] Neural embedding sync note: {n_err}")
+        neural_res = {"skipped": True, "reason": str(n_err), "newly_embedded": 0}
+
+    proto_res: dict = {}
+    try:
+        from Core.prototype_composites import rebuild_prototype_composites
+
+        _emit(f"🧬 [Visual DB Sync] Updating incremental prototype composites ({scope_lbl})...")
+        p_out = rebuild_prototype_composites(set_names=clean_sets or None, incremental=True)
+        if isinstance(p_out, dict):
+            proto_res = p_out
+        _emit(f"✅ [Visual DB Sync] Prototypes updated ({scope_lbl}): {proto_res}")
+    except Exception as p_err:
+        _emit(f"⚠️ [Visual DB Sync] Prototype sync note: {p_err}")
+
+    return {
+        "ok": True,
+        "reason": reason,
+        "set_names": clean_sets,
+        "neural": neural_res,
+        "prototypes": proto_res,
+    }
+
+
 def _run_incremental_prototype_hook_after_tcdb_scrape(
     job_type: str,
     payload: Optional[dict],
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Optional[dict]:
     """
-    Incremental Prototype Composite hook invoked automatically after TCDB image download /
-    template scraper jobs finish so newly downloaded Set Library references immediately update
-    `Proto_Card` and `Proto_Finish` caches.
+    Incremental Visual DB & Prototype Composite hook invoked automatically after TCDB image
+    download / template scraper jobs finish so newly downloaded Set Library references immediately
+    update reference caches, DINOv2 embeddings, and `Proto_Card`/`Proto_Finish` caches.
     """
     pl = payload if isinstance(payload, dict) else {}
     raw_tq = pl.get("target_queue") if pl.get("target_queue") is not None else pl.get("selected_tcdb_sets")
@@ -615,18 +694,10 @@ def _run_incremental_prototype_hook_after_tcdb_scrape(
         set_names = extracted
 
     try:
-        from Core.prototype_composites import rebuild_prototype_composites
-
-        if log_cb:
-            scope_lbl = f"{len(set_names)} set(s)" if set_names else "updated sets"
-            log_cb(f"🧬 [Prototype Hook] Updating incremental prototype composites after {job_type} ({scope_lbl})...")
-        res = rebuild_prototype_composites(set_names=set_names, incremental=True)
-        if log_cb:
-            log_cb(f"✅ [Prototype Hook] Incremental prototype update complete: {res}")
-        return res
+        return run_incremental_visual_db_sync(set_names=set_names, reason=job_type, log_cb=log_cb)
     except Exception as exc:
         if log_cb:
-            log_cb(f"⚠️ [Prototype Hook] Skipped incremental prototype update after {job_type}: {exc}")
+            log_cb(f"⚠️ [Visual DB Sync] Skipped incremental visual DB update after {job_type}: {exc}")
         return None
 
 JOB_TYPE_TO_LANE = {k: "slot_1" for k in JOB_TYPE_ICON_MAP}
@@ -4369,6 +4440,16 @@ def execute_valuation_pricing_workflow(
         deduped_q = int(summary_d.get("unique_stacks") or 1)
         if log_cb:
             log_cb(f"💵 Priced {len(selected_cards)} card(s) in batch '{eff_batch_name}' ({deduped_q} unique stack/card queries).")
+            for c_item, raw_pr in zip(selected_cards, priced_list):
+                sk_l = str(c_item.get("SKU") or "-")
+                id_l = f"{c_item.get('Set', '')} #{c_item.get('Card_Number', c_item.get('Card Number', ''))} {c_item.get('Player', '')} [{c_item.get('Subset_Parallel', c_item.get('Subset', 'Base'))}]".strip()
+                st_l = raw_pr.get("sites_queried") or raw_pr.get("Valuation_Sources") or raw_pr.get("sources") or []
+                q_l = raw_pr.get("search_query") or raw_pr.get("query") or ""
+                s_n = raw_pr.get("sold_count", raw_pr.get("Sold_Count", 0))
+                a_n = raw_pr.get("active_count", raw_pr.get("Active_Count", 0))
+                fmv_l = raw_pr.get("Raw_Price") or raw_pr.get("fmv") or raw_pr.get("Market_Value") or "0"
+                el_l = raw_pr.get("elapsed_ms", 0)
+                log_cb(f"  SKU {sk_l} | {id_l} | sites={st_l} | query={q_l!r} | sold={s_n} active={a_n} | FMV=${fmv_l} ({el_l}ms)")
 
         updated_skus: list[str] = []
         final_results: list[dict] = []
@@ -4554,6 +4635,16 @@ def execute_valuation_pricing_workflow(
     deduped_q = int(summary_d.get("unique_stacks") or 1)
     if log_cb:
         log_cb(f"💵 Priced {len(selected_cards):,} inventory SKU(s) via {deduped_q:,} stack-deduplicated comp query/queries.")
+        for c_item, raw_pr in zip(selected_cards, priced_list):
+            sk_l = str(c_item.get("SKU") or "-")
+            id_l = f"{c_item.get('Set', '')} #{c_item.get('Card_Number', c_item.get('Card Number', ''))} {c_item.get('Player', '')} [{c_item.get('Subset_Parallel', c_item.get('Subset', 'Base'))}]".strip()
+            st_l = raw_pr.get("sites_queried") or raw_pr.get("Valuation_Sources") or raw_pr.get("sources") or []
+            q_l = raw_pr.get("search_query") or raw_pr.get("query") or ""
+            s_n = raw_pr.get("sold_count", raw_pr.get("Sold_Count", 0))
+            a_n = raw_pr.get("active_count", raw_pr.get("Active_Count", 0))
+            fmv_l = raw_pr.get("Raw_Price") or raw_pr.get("fmv") or raw_pr.get("Market_Value") or "0"
+            el_l = raw_pr.get("elapsed_ms", 0)
+            log_cb(f"  SKU {sk_l} | {id_l} | sites={st_l} | query={q_l!r} | sold={s_n} active={a_n} | FMV=${fmv_l} ({el_l}ms)")
 
     updated_skus = []
     final_results = []
@@ -6020,6 +6111,7 @@ def run_background_job_from_file(payload_path: Path):
 
             ni_res = build_or_update_neural_embedding_index(
                 set_filter=str(payload.get("set_filter") or "").strip() or None,
+                set_names=payload.get("set_names") if isinstance(payload.get("set_names"), list) else None,
                 batch_size=int(payload.get("batch_size") or get_recommended_neural_batch_size()),
                 force_rebuild=bool(payload.get("force_rebuild", False)),
                 log_cb=_worker_log_cb,
@@ -6402,6 +6494,15 @@ def run_background_job_from_file(payload_path: Path):
             )
             state_tracker["extra_fields"] = dict(proto_res or {})
             _worker_log_cb(f"✅ Prototype composite rebuild complete: {proto_res}")
+        elif job_type == "visual_db_sync":
+            raw_sets = payload.get("set_names")
+            set_names_list = [str(s).strip() for s in raw_sets if str(s or "").strip()] if isinstance(raw_sets, list) else None
+            vs_res = run_incremental_visual_db_sync(
+                set_names=set_names_list,
+                reason=str(payload.get("reason") or "manual_sync"),
+                log_cb=_worker_log_cb,
+            )
+            state_tracker["extra_fields"] = dict(vs_res or {})
         elif job_type == "deduplicate_tracked_sets":
             _worker_log_cb("🧹 Starting Tracked Sets & TCDB Directory Deduplication and Uniform Naming Cleanup...")
             deduplicate_tracked_sets_and_directory()
@@ -6440,11 +6541,13 @@ def run_background_job_from_file(payload_path: Path):
             elif job_type == "tcdb_download_all_images":
                 raw_max = payload.get("max_cards_per_run", DEFAULT_MAX_CARDS_PER_RUN)
                 max_cards = None if raw_max in (None, "", 0, "0") else int(raw_max)
-                mode_download_all_catalog_images(
-                    target_queue=payload.get("target_queue"),
-                    max_cards_per_run=max_cards,
-                )
-                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
+                try:
+                    mode_download_all_catalog_images(
+                        target_queue=payload.get("target_queue"),
+                        max_cards_per_run=max_cards,
+                    )
+                finally:
+                    _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)
             elif job_type == "tcdb_checklist_and_images":
                 from Core.scraper_engine import filter_sets_by_era_guardrail
                 from Core.tcdb_directory import normalize_era_mode
@@ -6465,14 +6568,16 @@ def run_background_job_from_file(payload_path: Path):
                             f"🛡️ Era guardrail ({eff_era}) skipped {len(skipped_era)} set(s) in checklist+images queue."
                         )
                     raw_tq = filtered_tq
-                mode_checklist_and_images_card_by_card(
-                    target_queue=raw_tq,
-                    clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
-                    cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
-                    incremental=bool(payload.get("incremental", True)),
-                    force_refresh=bool(payload.get("force_refresh", False)),
-                )
-                _run_incremental_prototype_hook_after_tcdb_scrape(job_type, {**payload, "target_queue": raw_tq}, _worker_log_cb)
+                try:
+                    mode_checklist_and_images_card_by_card(
+                        target_queue=raw_tq,
+                        clean_slate_reset=bool(payload.get("clean_slate_reset", False)),
+                        cooldown_seconds=int(payload.get("cooldown_seconds", 5)),
+                        incremental=bool(payload.get("incremental", True)),
+                        force_refresh=bool(payload.get("force_refresh", False)),
+                    )
+                finally:
+                    _run_incremental_prototype_hook_after_tcdb_scrape(job_type, {**payload, "target_queue": raw_tq}, _worker_log_cb)
             elif job_type == "tcdb_upgrade":
                 mode_image_update_pipeline(target_queue=payload.get("target_queue"))
                 _run_incremental_prototype_hook_after_tcdb_scrape(job_type, payload, _worker_log_cb)

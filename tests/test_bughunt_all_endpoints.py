@@ -1398,6 +1398,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/sales-data",
         "/api/schedules",
         "/api/maintenance/schedule",
+        "/api/maintenance/idle-status",
         "/api/maintenance/audit-inventory-names",
         "/api/maintenance/release-dates/status",
         "/api/maintenance/release-dates/options",
@@ -1686,6 +1687,9 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/client-error", {"message": "test2"})
 
     hit("POST", "/api/maintenance/schedule", {"enabled": False})
+    hit("POST", "/api/maintenance/idle-config", {"enabled": False})
+    hit("POST", "/api/maintenance/idle-run-now", {"task_id": "idle_attribute_and_subset_audit", "sync": True})
+    hit("POST", "/api/internal/invalidate-reference-cache", {"skip_bump": True})
     hit("POST", "/api/maintenance/release-dates/start", {"scope": "tracked"})
     hit("POST", "/api/maintenance/release-dates/stop", {})
     hit("POST", "/api/maintenance/reconcile-downloads", {"dry_run": True})
@@ -1709,6 +1713,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/values-comps/direct-edit", {"sku": "1000001", "market_value": 5.0, "rec_sale_price": 7.0})
     hit("POST", "/api/checklist/resolve-attributes", {"set": "2026 Topps Baseball", "card_number": "1", "subset": "Base"})
     hit("POST", "/api/inventory/audit-attributes", {"dry_run": True, "apply_fixes": False})
+    hit("POST", "/api/checklists/cleanup-redundant-subsets", {"dry_run": True})
     hit("POST", "/api/devtools/sync-logs-now", {})
     sample_pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").decode("ascii")
     st_po, b_po = hit(

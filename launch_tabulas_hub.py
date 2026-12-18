@@ -2761,12 +2761,20 @@ def _get_cached_directory_records() -> list[dict]:
             base_data_dir = Path(getattr(_cfg_d, "DATA_DIR", Path(_cfg_d.BASE_DIR) / "Data"))
             rel_p = getattr(_cfg_d, "RELEASE_DATES_FILE", base_data_dir / "release_dates_cache.json")
             trk_p = getattr(_cfg_d, "TRACKED_SETS_JSON_FILE", base_data_dir / "tracked_sets.json")
+            ref_gen_mt = 0
+            try:
+                from Core.review_api_helpers import get_reference_cache_generation_path
+
+                ref_gen_mt = _safe_mtime_ns(get_reference_cache_generation_path())
+            except Exception:
+                ref_gen_mt = 0
             return (
                 mt_dir,
                 mt_ov,
                 _safe_mtime_ns(rel_p),
                 _safe_mtime_ns(trk_p),
                 _safe_mtime_ns(SET_CART_JSON_FILE),
+                ref_gen_mt,
             )
 
         sig_enriched = _compute_dir_enriched_sig()
@@ -4360,7 +4368,7 @@ def _get_live_lanes_and_logs() -> dict:
         from Core.maintenance_scheduler import get_active_background_tasks
         raw_bg = _run_lanes_probe_bounded(
             "bg_tasks",
-            lambda: get_active_background_tasks(include_recent_seconds=12.0),
+            lambda: get_active_background_tasks(include_recent_seconds=1800.0),
             [],
         )
         for bt in (raw_bg or []):
@@ -6255,6 +6263,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        try:
+            from Core.maintenance_scheduler import record_user_activity
+
+            record_user_activity(route, source="http")
+        except Exception:
+            pass
         if not _is_public_static_shell_get_route(route):
             if not self._enforce_remote_bearer_auth():
                 return
@@ -7772,6 +7786,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if route == "/api/maintenance/idle-status":
+            from Core.maintenance_scheduler import get_idle_maintenance_status
+
+            self._send_json(get_idle_maintenance_status(), no_cache=True)
+            return
+
         if route == "/api/maintenance/audit-inventory-names":
             self._send_json(_audit_inventory_names_against_checklist())
             return
@@ -8609,6 +8629,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        try:
+            from Core.maintenance_scheduler import record_user_activity
+
+            record_user_activity(route, source="http")
+        except Exception:
+            pass
         if route != "/api/security/mobile-session":
             if not self._enforce_remote_bearer_auth():
                 return
@@ -9380,27 +9406,119 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/inventory/audit-attributes" and isinstance(payload, dict):
             from Core.database import audit_inventory_attributes_against_checklist
+            from Core.maintenance_scheduler import begin_monitored_operation
 
             apply_fixes = bool(payload.get("apply_fixes", False))
             if payload.get("dry_run") is True and "apply_fixes" not in payload:
                 apply_fixes = False
             raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else None
             skus_arg = [str(s).strip() for s in (raw_skus or []) if str(s or "").strip()] or None
-            aud_res = audit_inventory_attributes_against_checklist(
-                skus=skus_arg,
-                apply_fixes=apply_fixes,
-                db_path=_DEFAULT_VALUATION_DB_PATH,
-            )
-            if apply_fixes and aud_res.get("fixed_count"):
-                _log_ui_action_to_file(
-                    "Inventory",
-                    "Checklist Attribute Audit Sync",
-                    f"Synced {aud_res['fixed_count']} SKU(s): {', '.join((aud_res.get('fixed_skus') or [])[:20])}",
+            mode_lbl = "Apply" if apply_fixes else "Dry-Run"
+            with begin_monitored_operation(
+                "inventory_audit_attributes",
+                "audit_attributes",
+                f"🔍 Checklist Attribute Audit ({mode_lbl})",
+                icon="🔍",
+                trigger="manual",
+                detail=f"Scanning inventory against checklists ({mode_lbl})...",
+                log_slug="inventory_audit",
+            ) as op:
+                aud_res = audit_inventory_attributes_against_checklist(
+                    skus=skus_arg,
+                    apply_fixes=apply_fixes,
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
                 )
-                with _MEM_CACHE_LOCK:
-                    _INV_MEM_CACHE["mtime"] = -1.0
-                _bump_revision("inventory")
+                op.log(
+                    f"Scanned {aud_res.get('scanned', 0)} SKU(s); "
+                    f"mismatches={aud_res.get('mismatch_count', 0)}, fixed={aud_res.get('fixed_count', 0)}, "
+                    f"skipped_overridden={aud_res.get('skipped_overridden', 0)}"
+                )
+                for mm in (aud_res.get("mismatches") or [])[:15]:
+                    diff_keys = ", ".join(sorted((mm.get("diffs") or {}).keys()))
+                    op.log(f"  • SKU {mm.get('sku')} ({mm.get('set')} #{mm.get('card_number')}): {diff_keys}")
+                if apply_fixes and aud_res.get("fixed_count"):
+                    _log_ui_action_to_file(
+                        "Inventory",
+                        "Checklist Attribute Audit Sync",
+                        f"Synced {aud_res['fixed_count']} SKU(s): {', '.join((aud_res.get('fixed_skus') or [])[:20])}",
+                    )
+                    with _MEM_CACHE_LOCK:
+                        _INV_MEM_CACHE["mtime"] = -1.0
+                    _bump_revision("inventory")
+                op.finish(
+                    status="COMPLETED",
+                    detail=f"Scanned {aud_res.get('scanned', 0)} SKU(s) -> {aud_res.get('mismatch_count', 0)} mismatch(es), {aud_res.get('fixed_count', 0)} fixed.",
+                )
             self._send_json(aud_res, no_cache=True)
+            return
+
+        if route == "/api/checklists/cleanup-redundant-subsets" and isinstance(payload, dict):
+            from Core.database import cleanup_redundant_set_prefixes_in_checklists
+            from Core.maintenance_scheduler import begin_monitored_operation
+
+            dry_run = bool(payload.get("dry_run", True))
+            raw_sets = payload.get("set_names") if isinstance(payload.get("set_names"), list) else None
+            set_names_arg = [str(s).strip() for s in (raw_sets or []) if str(s or "").strip()] or None
+            sel_pairs = payload.get("selected_pairs") if isinstance(payload.get("selected_pairs"), list) else None
+            sync_inv_refs = bool(payload.get("sync_inventory_and_refs", True))
+            mode_lbl = "Dry-Run" if dry_run else "Apply"
+            with begin_monitored_operation(
+                "cleanup_redundant_subsets",
+                "cleanup_redundant_subsets",
+                f"🧹 Redundant Subset Prefix Cleanup ({mode_lbl})",
+                icon="🧹",
+                trigger="manual",
+                detail=f"Scanning checklists for redundant set prefixes ({mode_lbl})...",
+                log_slug="subset_cleanup",
+            ) as op:
+                res_cln = cleanup_redundant_set_prefixes_in_checklists(
+                    dry_run=dry_run,
+                    set_names=set_names_arg,
+                    selected_pairs=sel_pairs,
+                    sync_inventory_and_refs=sync_inv_refs,
+                    db_path=_DEFAULT_VALUATION_DB_PATH,
+                    log_cb=op.log,
+                )
+                if not dry_run and res_cln.get("total_checklist_rows", 0) > 0:
+                    with _MEM_CACHE_LOCK:
+                        _INV_MEM_CACHE["mtime"] = -1.0
+                        _DIR_MEM_CACHE["mtime"] = -1.0
+                        _DIR_ENRICHED_CACHE["sig"] = None
+                        _DIR_ENRICHED_CACHE["rows"] = []
+                    _invalidate_checklist_ram_cache()
+                    _bump_revision("inventory")
+                    _bump_revision("batches")
+                    _bump_revision("checklist")
+                    _bump_revision("status")
+                    _log_ui_action_to_file(
+                        "ChecklistBuilder",
+                        "Redundant Subset Prefix Cleanup",
+                        f"Cleaned {res_cln.get('total_checklist_rows', 0)} checklist row(s) across {res_cln.get('sets_affected', 0)} set(s), "
+                        f"updated {len(res_cln.get('fixed_skus') or [])} SKU(s), renamed {res_cln.get('renamed_ref_images', 0)} ref image(s).",
+                    )
+                    aff_sets = list(res_cln.get("affected_sets") or [])
+                    if aff_sets and sync_inv_refs:
+                        try:
+                            import cli as _cli_mod
+
+                            _cli_mod.start_or_queue_background_job(
+                                job_type="visual_db_sync",
+                                title=f"🧬 Visual DB Sync ({len(aff_sets)} cleaned set(s))",
+                                payload={"set_names": aff_sets, "reason": "subset_prefix_cleanup"},
+                                lane=None,
+                                execution_mode="queue",
+                            )
+                        except Exception:
+                            pass
+                op.finish(
+                    status="COMPLETED",
+                    detail=(
+                        f"{mode_lbl}: {res_cln.get('total_diffs', 0)} diff(s), "
+                        f"{res_cln.get('total_checklist_rows', 0)} checklist row(s), "
+                        f"{res_cln.get('collisions_skipped', 0)} collision(s) skipped."
+                    ),
+                )
+            self._send_json(res_cln, no_cache=True)
             return
 
         if route == "/api/dev/prototypes/rebuild":
@@ -13415,6 +13533,82 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True, "schedule": saved_ms})
             return
 
+        if route == "/api/maintenance/idle-config" and isinstance(payload, dict):
+            from Core.maintenance_scheduler import get_idle_maintenance_status, update_idle_maintenance_config
+
+            update_idle_maintenance_config(payload)
+            _safe_trigger_settings_snapshot("idle_maintenance_config")
+            self._send_json(get_idle_maintenance_status(), no_cache=True)
+            return
+
+        if route == "/api/maintenance/idle-run-now":
+            from Core.maintenance_scheduler import (
+                IDLE_TASK_DEFINITIONS,
+                load_maintenance_schedule,
+                run_idle_maintenance_task,
+            )
+
+            p_dict = payload if isinstance(payload, dict) else {}
+            req_tid = str(p_dict.get("task_id") or "").strip()
+            sync_flag = bool(p_dict.get("sync", False))
+            if not req_tid:
+                cfg_cur = load_maintenance_schedule()
+                idle_tasks = ((cfg_cur.get("idle_maintenance") or {}).get("tasks")) or {}
+                for cand_tid in IDLE_TASK_DEFINITIONS:
+                    if bool((idle_tasks.get(cand_tid) or {}).get("enabled", True)):
+                        req_tid = cand_tid
+                        break
+            if not req_tid or req_tid not in IDLE_TASK_DEFINITIONS:
+                self._send_json({"ok": False, "success": False, "error": f"Unknown idle task_id: {req_tid}"}, status=400, no_cache=True)
+                return
+            if sync_flag:
+                res_idle = run_idle_maintenance_task(req_tid, manual=True)
+                self._send_json(res_idle, no_cache=True)
+                return
+            threading.Thread(
+                target=run_idle_maintenance_task,
+                args=(req_tid,),
+                kwargs={"manual": True},
+                name=f"tabulas-idle-manual-{req_tid}",
+                daemon=True,
+            ).start()
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "started": True,
+                    "task_id": req_tid,
+                    "message": f"Started [IDLE] {IDLE_TASK_DEFINITIONS[req_tid]['label']}.",
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/internal/invalidate-reference-cache":
+            p_dict = payload if isinstance(payload, dict) else {}
+            skip_bump = bool(p_dict.get("skip_bump", False))
+            changed_sets = p_dict.get("changed_sets") if isinstance(p_dict.get("changed_sets"), list) else None
+            reason_s = str(p_dict.get("reason") or "internal_invalidate")
+            with _MEM_CACHE_LOCK:
+                _DIR_MEM_CACHE["mtime"] = -1.0
+                _DIR_ENRICHED_CACHE["sig"] = None
+                _DIR_ENRICHED_CACHE["rows"] = []
+            _invalidate_checklist_ram_cache()
+            try:
+                from Core.review_api_helpers import bump_reference_cache_generation, clear_review_api_caches
+
+                if skip_bump:
+                    clear_review_api_caches()
+                else:
+                    bump_reference_cache_generation(changed_sets=changed_sets, reason=reason_s)
+            except Exception:
+                pass
+            _bump_revision("directory")
+            _bump_revision("checklist")
+            _bump_revision("status")
+            self._send_json({"ok": True, "success": True, "invalidated": True, "reason": reason_s}, no_cache=True)
+            return
+
         if route == "/api/maintenance/release-dates/start":
             from Core.release_date_sync import (
                 DEFAULT_MIN_YEAR,
@@ -14109,19 +14303,32 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 return
 
         if route == "/api/devtools/sync-logs-now":
+            from Core.maintenance_scheduler import begin_monitored_operation
             from Core.settings_backup import sync_daily_logs_to_gdrive
 
             p_dict = payload if isinstance(payload, dict) else {}
-            sync_res = sync_daily_logs_to_gdrive(
-                date_str=str(p_dict.get("date_str") or p_dict.get("date") or "").strip() or None,
-            )
-            if sync_res.get("already_running"):
-                self._send_json(sync_res, status=409, no_cache=True)
-                return
-            if not sync_res.get("ok"):
-                _log_ui_action_to_file("DevTools", "Sync Logs Now Failed", str(sync_res.get("message") or sync_res.get("error") or ""))
-                self._send_json(sync_res, status=500, no_cache=True)
-                return
+            date_arg = str(p_dict.get("date_str") or p_dict.get("date") or "").strip() or None
+            with begin_monitored_operation(
+                "devtools_sync_logs_now",
+                "sync_logs_now",
+                "☁️ Instant Daily Log Sync",
+                icon="☁️",
+                trigger="manual",
+                detail=f"Syncing daily logs ({date_arg or 'today'}) to Google Drive...",
+                log_slug="log_sync",
+            ) as op:
+                sync_res = sync_daily_logs_to_gdrive(date_str=date_arg)
+                op.log(str(sync_res.get("message") or sync_res.get("error") or "Log sync finished"))
+                if sync_res.get("already_running"):
+                    op.finish(status="DEFERRED", detail="Log sync already running.")
+                    self._send_json(sync_res, status=409, no_cache=True)
+                    return
+                if not sync_res.get("ok"):
+                    op.finish(status="FAILED", detail=str(sync_res.get("message") or sync_res.get("error") or "Failed"))
+                    _log_ui_action_to_file("DevTools", "Sync Logs Now Failed", str(sync_res.get("message") or sync_res.get("error") or ""))
+                    self._send_json(sync_res, status=500, no_cache=True)
+                    return
+                op.finish(status="COMPLETED", detail=str(sync_res.get("message") or "Synced daily logs."))
             _log_ui_action_to_file("DevTools", "Sync Logs Now", str(sync_res.get("message") or ""))
             self._send_json(sync_res, no_cache=True)
             return
@@ -15132,35 +15339,69 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 run_instant = False
 
             if run_instant:
-                wf_res = _cli_mod.execute_valuation_pricing_workflow(
-                    target="batch" if b_name else str(payload.get("target") or "inventory"),
-                    batch_name=b_name,
-                    batches_dir=BATCHES_DIR,
-                    inventory_file=INVENTORY_FILE if INVENTORY_FILE.exists() else None,
-                    meta_sidecar_path=_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
-                    skus=skus_list,
-                    cards=ad_hoc_cards,
-                    unvalued_only=unvalued_only,
-                    set_filter=set_filter,
-                    force_refresh=force_ref,
-                    offline_only=offline_only,
-                    rip_status=rip_status_ovr,
-                    apply_to_stack=apply_to_stack,
-                    persist=persist_flag,
-                    transport=_DEFAULT_VALUATION_TRANSPORT,
-                    db_path=_DEFAULT_VALUATION_DB_PATH,
-                    allow_neon_escalation=allow_neon,
-                    manual_deep_ai=manual_deep_ai,
-                    enable_auction_houses=enable_auction_houses,
-                    enable_thesaurus=enable_thesaurus,
-                    mode=val_mode,
-                    include_all_inventory=include_all_inv,
-                    bypass_ttl_cache=bypass_ttl,
-                    needs_revalue_only=needs_reval_only,
-                )
-                if not wf_res.get("ok", True):
-                    self._send_json(wf_res, status=404, no_cache=True)
-                    return
+                from Core.maintenance_scheduler import begin_monitored_operation
+
+                t_reval_0 = time.monotonic()
+                scope_desc = f"{len(skus_list)} SKU(s)" if skus_list else (f"{len(ad_hoc_cards)} card(s)" if ad_hoc_cards else (set_filter or "Selection"))
+                with begin_monitored_operation(
+                    "valuation_revalue_instant",
+                    "valuation_revalue",
+                    f"💰 Revalue ({scope_desc})",
+                    icon="💰",
+                    trigger="manual",
+                    detail=f"Running valuation refresh ({scope_desc}, force={force_ref})...",
+                    log_slug="valuation_revalue",
+                ) as op:
+                    wf_res = _cli_mod.execute_valuation_pricing_workflow(
+                        target="batch" if b_name else str(payload.get("target") or "inventory"),
+                        batch_name=b_name,
+                        batches_dir=BATCHES_DIR,
+                        inventory_file=INVENTORY_FILE if INVENTORY_FILE.exists() else None,
+                        meta_sidecar_path=_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+                        skus=skus_list,
+                        cards=ad_hoc_cards,
+                        unvalued_only=unvalued_only,
+                        set_filter=set_filter,
+                        force_refresh=force_ref,
+                        offline_only=offline_only,
+                        rip_status=rip_status_ovr,
+                        apply_to_stack=apply_to_stack,
+                        persist=persist_flag,
+                        transport=_DEFAULT_VALUATION_TRANSPORT,
+                        db_path=_DEFAULT_VALUATION_DB_PATH,
+                        allow_neon_escalation=allow_neon,
+                        manual_deep_ai=manual_deep_ai,
+                        enable_auction_houses=enable_auction_houses,
+                        enable_thesaurus=enable_thesaurus,
+                        mode=val_mode,
+                        include_all_inventory=include_all_inv,
+                        bypass_ttl_cache=bypass_ttl,
+                        needs_revalue_only=needs_reval_only,
+                        log_cb=op.log,
+                    )
+                    el_ms = int(round((time.monotonic() - t_reval_0) * 1000))
+                    for r_card in (wf_res.get("results") or []):
+                        if not isinstance(r_card, dict):
+                            continue
+                        sku_s = str(r_card.get("SKU") or r_card.get("sku") or "-")
+                        c_ident = f"{r_card.get('Set', '')} #{r_card.get('Card_Number', r_card.get('Card Number', ''))} {r_card.get('Player', '')} [{r_card.get('Subset_Parallel', r_card.get('Subset', 'Base'))}]".strip()
+                        sites_q = r_card.get("sites_queried") or r_card.get("Valuation_Sources") or r_card.get("sources") or []
+                        q_used = r_card.get("search_query") or r_card.get("query") or ""
+                        sold_n = r_card.get("sold_count", r_card.get("Sold_Count", 0))
+                        act_n = r_card.get("active_count", r_card.get("Active_Count", 0))
+                        fmv_v = r_card.get("Raw_Price") or r_card.get("fmv") or r_card.get("Market_Value") or "0"
+                        op.log(
+                            f"SKU {sku_s} | {c_ident} | sites={sites_q} | query={q_used!r} | "
+                            f"sold={sold_n} active={act_n} | FMV=${fmv_v} ({el_ms}ms)"
+                        )
+                    if not wf_res.get("ok", True):
+                        op.finish(status="FAILED", detail=str(wf_res.get("error") or "Revalue failed"))
+                        self._send_json(wf_res, status=404, no_cache=True)
+                        return
+                    op.finish(
+                        status="COMPLETED",
+                        detail=f"Revalued {len(wf_res.get('results') or [])} card(s) in {el_ms}ms.",
+                    )
                 if persist_flag and wf_res.get("updated_skus"):
                     with _MEM_CACHE_LOCK:
                         _INV_MEM_CACHE["mtime"] = -1.0
@@ -16196,6 +16437,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        try:
+            from Core.maintenance_scheduler import record_user_activity
+
+            record_user_activity(route, source="http")
+        except Exception:
+            pass
         payload = {}
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
@@ -16306,6 +16553,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = unquote(parsed.path)
         query = parse_qs(parsed.query)
+        try:
+            from Core.maintenance_scheduler import record_user_activity
+
+            record_user_activity(route, source="http")
+        except Exception:
+            pass
         if route == "/api/security/mobile-session":
             from Core.secret_vault import delete_mobile_session_ticket
 
