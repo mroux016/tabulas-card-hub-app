@@ -153,6 +153,8 @@ def isolated_comc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(cfg, "SETTINGS_BACKUP_DIR", backup_dir)
     monkeypatch.setattr(cfg, "CACHE_DIR", base / "Cache")
     monkeypatch.setattr(cfg, "CACHE_SYSTEM_DIR", cache_sys)
+    monkeypatch.setattr(cfg, "SCRAPER_SETTINGS_FILE", cache_sys / "scraper_settings.json")
+    monkeypatch.setattr(cfg, "COMPUTE_SETTINGS_FILE", cache_sys / "compute_settings.json")
     monkeypatch.setattr(cfg, "LOGS_DIR", cache_sys)
     monkeypatch.setattr(cfg, "MAINTENANCE_SCHEDULE_FILE", data / "maintenance_schedule.json")
     monkeypatch.setattr(cfg, "ensure_directories", lambda: None)

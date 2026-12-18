@@ -173,6 +173,8 @@ def _append_text_with_retry(
     """
     if not payload:
         return True
+    from Core.config import assert_pytest_prod_write_blocked
+    assert_pytest_prod_write_blocked(target_path, operation="master_logger_append")
     try:
         from Core.secret_vault import scrub_secrets_from_text
 
@@ -248,7 +250,9 @@ def log_master_event(
         if _append_text_with_retry(log_path, line, fsync_file=False):
             return log_path
         return None
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 
@@ -308,7 +312,9 @@ def log_http_access(
             source="http",
             logs_root=logs_root,
         )
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 
@@ -329,7 +335,9 @@ def log_ui_action(
             source="ui",
             logs_root=logs_root,
         )
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 
@@ -378,7 +386,9 @@ def log_worker_event(
             source="worker",
             logs_root=logs_root,
         )
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 
@@ -415,7 +425,9 @@ def log_worker_line(
             source="worker",
             logs_root=logs_root,
         )
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 
@@ -465,7 +477,9 @@ def log_client_error(
             source="frontend",
             logs_root=logs_root,
         )
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 
@@ -500,7 +514,9 @@ def log_backend_exception(
             source="backend",
             logs_root=logs_root,
         )
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         return None
 
 

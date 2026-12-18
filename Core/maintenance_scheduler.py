@@ -131,6 +131,7 @@ _BG_TASKS_REV: int = 0
 _BG_TASK_MAX_LOGS = 200
 _BG_TASK_MAX_FINISHED = 100
 _BG_TASK_RETENTION_SECONDS = 3600.0
+_ACTIVE_BG_STATUSES: frozenset[str] = frozenset({"RUNNING", "STARTING", "QUEUED", "PAUSED"})
 
 
 def get_background_tasks_revision() -> int:
@@ -153,7 +154,7 @@ def _prune_finished_bg_tasks_locked(now_ep: float) -> None:
     finished_keys = [
         (float(rec.get("finished_epoch") or 0.0), rk)
         for rk, rec in _BG_TASKS.items()
-        if rec.get("status") != "RUNNING"
+        if str(rec.get("status") or "").upper() not in _ACTIVE_BG_STATUSES
     ]
     for fin_ep, rk in finished_keys:
         if fin_ep > 0 and (now_ep - fin_ep) > _BG_TASK_RETENTION_SECONDS:
@@ -162,7 +163,7 @@ def _prune_finished_bg_tasks_locked(now_ep: float) -> None:
         (
             (float(rec.get("finished_epoch") or 0.0), rk)
             for rk, rec in _BG_TASKS.items()
-            if rec.get("status") != "RUNNING"
+            if str(rec.get("status") or "").upper() not in _ACTIVE_BG_STATUSES
         ),
         key=lambda x: x[0],
     )
@@ -314,8 +315,8 @@ def finish_background_task(
 
 def get_active_background_tasks(include_recent_seconds: float = 0.0) -> list[dict[str, Any]]:
     """
-    Returns snapshots of all currently RUNNING background tasks, plus recently
-    finished tasks completed within `include_recent_seconds` (> 0).
+    Returns snapshots of all currently active (`RUNNING`, `STARTING`, `QUEUED`, `PAUSED`)
+    background tasks, plus recently finished tasks completed within `include_recent_seconds` (> 0).
     """
     now_ep = time.time()
     recent_window = max(0.0, float(include_recent_seconds or 0.0))
@@ -325,7 +326,7 @@ def get_active_background_tasks(include_recent_seconds: float = 0.0) -> list[dic
         _prune_finished_bg_tasks_locked(now_ep)
         for rec in _BG_TASKS.values():
             st = str(rec.get("status") or "").upper()
-            if st == "RUNNING":
+            if st in _ACTIVE_BG_STATUSES:
                 snap = dict(rec)
                 snap["logs"] = list(rec.get("logs") or [])
                 snap["elapsed_seconds"] = max(0, int(now_ep - float(rec.get("start_epoch") or now_ep)))
@@ -341,6 +342,33 @@ def get_active_background_tasks(include_recent_seconds: float = 0.0) -> list[dic
     running_out.sort(key=lambda x: float(x.get("start_epoch") or 0.0))
     recent_out.sort(key=lambda x: float(x.get("finished_epoch") or 0.0), reverse=True)
     return running_out + recent_out
+
+
+def get_recent_background_tasks(recent_seconds: float = 1800.0) -> list[dict[str, Any]]:
+    """
+    Returns snapshots of non-active finished background tasks (`COMPLETED`, `FAILED`,
+    `DEFERRED`, etc.) completed within `recent_seconds` (default 1800s = 30 minutes),
+    sorted newest-finished first for the Live Monitor drawer history.
+    """
+    now_ep = time.time()
+    recent_window = max(0.0, float(recent_seconds or 0.0))
+    if recent_window <= 0.0:
+        return []
+    recent_out: list[dict[str, Any]] = []
+    with _BG_TASKS_LOCK:
+        _prune_finished_bg_tasks_locked(now_ep)
+        for rec in _BG_TASKS.values():
+            st = str(rec.get("status") or "").upper()
+            if st in _ACTIVE_BG_STATUSES:
+                continue
+            fin_ep = float(rec.get("finished_epoch") or 0.0)
+            if fin_ep > 0.0 and (now_ep - fin_ep) <= recent_window:
+                snap = dict(rec)
+                snap["logs"] = list(rec.get("logs") or [])
+                snap["is_background"] = True
+                recent_out.append(snap)
+    recent_out.sort(key=lambda x: float(x.get("finished_epoch") or 0.0), reverse=True)
+    return recent_out
 
 
 def clear_background_task_registry() -> None:

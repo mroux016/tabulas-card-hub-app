@@ -2,6 +2,17 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.11] — 2026-12-17 — Ironclad Pytest Prod-Write Firewall, Catastrophic Inventory Shrink Guard & Rolling Auto-Backup, and Top-Bar Monitor Pills Dismissal Fix
+
+### Security & Data Protection
+- **Ironclad Pytest Prod-Write Firewall (`Core/config.py`, `Core/secret_vault.py`, `Core/master_logger.py`, `launch_tabulas_hub.py`, `tests/conftest.py`, `tests/test_v030_beta9_valuation_audit_and_checklist_attrs.py`)**: Froze `_IMMUTABLE_PROD_ROOTS` at import time and enforced `assert_pytest_prod_write_blocked()` across `atomic_write_bytes()`, `assert_sandbox_write_allowed()`, `save_inventory_df()`, `set_secret()`/`delete_secret()`, `master_logger._append_text_with_retry()`, and `_log_ui_action_to_file()`, raising `RuntimeError("PYTEST PROD WRITE BLOCKED: ...")` on any write to live Prod paths even under `APP_MODE=prod TABULAS_DEV_SANDBOX=0`, backed by an `autouse` global isolation fixture in `tests/conftest.py`.
+- **Catastrophic Inventory Shrink Guard & Rolling Auto-Backup (`Core/database.py`, `Core/config.py`)**: Fixed `get_live_inventory_csv_path()` and `get_live_inventory_file()` to honor monkeypatches on either `Core.database.INVENTORY_FILE` or `Core.config.INVENTORY_FILE`; blocked `save_inventory_df()` from overwriting a `>= 50`-row `Inventory.csv` with `< 50%` row count unless `allow_mass_delete=True`; and added rate-limited (30-min) rolling `Data/Backups/Inventory_auto_*.csv` snapshots keeping the last 10 backups.
+
+### Bug Fixes
+- **Top-Bar Monitor Pills Stuck After Completion (`Core/maintenance_scheduler.py`, `Core/health_checks.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Separated active tasks (`RUNNING`, `STARTING`, `QUEUED`, `PAUSED`) in `background_tasks` / `inline_tasks` from 30-minute completed history in `recent_background_tasks` for the Live Monitor drawer, filtered `App.jsx` top-bar pills strictly to active statuses, and added `×` manual dismissal on non-running top-bar pills.
+
+---
+
 ## [v0.30.0-beta.10] — 2026-12-17 — Redundant Set-Prefix Subset Cleanup, Zero-Cost Idle-Time Maintenance Engine, Post-Download Visual DB & Reference Cache Sync, and Unified Verbose Live Monitor Logging
 
 ### Features & Improvements

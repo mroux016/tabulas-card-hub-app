@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.10";
+const APP_VERSION = "0.30.0-beta.11";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -29543,6 +29543,30 @@ function App() {
   const [liveLanes, setLiveLanes] = useState({});
   const [liveLogs, setLiveLogs] = useState({});
   const [liveInlineTasks, setLiveInlineTasks] = useState([]);
+  const [recentBackgroundTasks, setRecentBackgroundTasks] = useState([]);
+  const [dismissedTopBarPillKeys, setDismissedTopBarPillKeys] = useState({});
+  const TOP_BAR_ACTIVE_STATUSES = useMemo(() => new Set(['RUNNING', 'STARTING', 'QUEUED', 'PAUSED']), []);
+  const TOP_BAR_TERMINAL_STATUSES = useMemo(
+    () => new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'STOPPED', 'INTERRUPTED', 'DEFERRED', 'IDLE', '']),
+    []
+  );
+  const isTopBarPillActive = useCallback((obj) => {
+    if (!obj || typeof obj !== 'object') return false;
+    const stU = String(obj.status || '').trim().toUpperCase();
+    if (TOP_BAR_ACTIVE_STATUSES.has(stU)) return true;
+    if (Boolean(obj.cloudflare_captcha_needed) && !TOP_BAR_TERMINAL_STATUSES.has(stU)) return true;
+    return false;
+  }, [TOP_BAR_ACTIVE_STATUSES, TOP_BAR_TERMINAL_STATUSES]);
+  const getTopBarPillSig = useCallback((obj) => (
+    `${String(obj?.status || '').toUpperCase()}:${obj?.start_epoch || ''}:${obj?.finished_epoch || obj?.updated_at || ''}`
+  ), []);
+  const isTopBarPillDismissed = useCallback((key, obj) => (
+    Boolean(key && dismissedTopBarPillKeys[key] && dismissedTopBarPillKeys[key] === getTopBarPillSig(obj))
+  ), [dismissedTopBarPillKeys, getTopBarPillSig]);
+  const dismissTopBarPill = useCallback((key, obj) => {
+    if (!key) return;
+    setDismissedTopBarPillKeys((prev) => ({ ...prev, [key]: getTopBarPillSig(obj) }));
+  }, [getTopBarPillSig]);
   const [resumableCheckpoints, setResumableCheckpoints] = useState([]);
   const [lanePendingAction, setLanePendingAction] = useState({});
   const [pendingActionKeys, setPendingActionKeys] = useState({});
@@ -29703,6 +29727,7 @@ function App() {
     if (lanesData.lanes) setLiveLanes(lanesData.lanes);
     if (lanesData.logs) setLiveLogs(lanesData.logs);
     if (Array.isArray(lanesData.inline_tasks)) setLiveInlineTasks(lanesData.inline_tasks);
+    if (Array.isArray(lanesData.recent_background_tasks)) setRecentBackgroundTasks(lanesData.recent_background_tasks);
     if (Array.isArray(lanesData.resumable_checkpoints)) {
       setResumableCheckpoints(
         filterCheckpointsByActiveLanes(
@@ -33381,6 +33406,7 @@ function App() {
           setLiveLanes(d.lanes);
           setLiveLogs(d.logs || {});
           setLiveInlineTasks(Array.isArray(d.inline_tasks) ? d.inline_tasks : []);
+          setRecentBackgroundTasks(Array.isArray(d.recent_background_tasks) ? d.recent_background_tasks : []);
           if (Array.isArray(d.resumable_checkpoints)) {
             setResumableCheckpoints(filterDismissedCheckpoints(d.resumable_checkpoints));
           }
@@ -36221,17 +36247,26 @@ function App() {
 
           const activeSlotKeys = new Set(activeEntries.map(([lk]) => lk));
           const activeInlineIds = new Set();
+          const recentInlineIds = new Set();
           const activeInlineTasks = [];
           const recentInlineTasks = [];
           (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).forEach((t) => {
             if (!t) return;
             const tid = String(t.task_id || t.run_id || t.job_type || '').trim();
-            if (t.status === 'RUNNING' || t.status === 'PAUSED') {
+            if (isTopBarPillActive(t)) {
               if (tid) activeInlineIds.add(tid);
               activeInlineTasks.push(t);
-            } else if (Array.isArray(t.logs) && t.logs.length > 0) {
+            } else if ((Array.isArray(t.logs) && t.logs.length > 0) || !isTopBarPillActive(t)) {
+              if (tid) recentInlineIds.add(tid);
               recentInlineTasks.push(t);
             }
+          });
+          (Array.isArray(recentBackgroundTasks) ? recentBackgroundTasks : []).forEach((rt) => {
+            if (!rt) return;
+            const rtid = String(rt.task_id || rt.run_id || rt.job_type || '').trim();
+            if (rtid && (activeInlineIds.has(rtid) || recentInlineIds.has(rtid))) return;
+            if (rtid) recentInlineIds.add(rtid);
+            recentInlineTasks.push(rt);
           });
           recentInlineTasks.sort((a, b) => Number(b.finished_epoch || 0) - Number(a.finished_epoch || 0));
           const liveJobsArr = Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : [];
@@ -36575,14 +36610,18 @@ function App() {
           className="flex-1 min-h-0 bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-y-auto whitespace-pre-wrap break-words space-y-0.5 select-text"
         >
           {(() => {
-            const matchedInline = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
+            const allMonitorInlinePool = [
+              ...(Array.isArray(liveInlineTasks) ? liveInlineTasks : []),
+              ...(Array.isArray(recentBackgroundTasks) ? recentBackgroundTasks : []),
+            ];
+            const matchedInline = allMonitorInlinePool.find(
               (t) => t && (t.task_id === selectedMonitorLane || t.run_id === selectedMonitorLane || t.job_type === selectedMonitorLane)
             );
             const matchedLiveJob = (Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : []).find(
               (j) => j && (j.job_id === selectedMonitorLane || j.lane === selectedMonitorLane) && Array.isArray(j.recent_logs) && j.recent_logs.length > 0
             );
             const fallbackInline = !matchedInline && !matchedLiveJob && !liveLogs[selectedMonitorLane]
-              ? (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find((t) => t && Array.isArray(t.logs) && t.logs.length > 0)
+              ? allMonitorInlinePool.find((t) => t && Array.isArray(t.logs) && t.logs.length > 0)
               : null;
             const fallbackLiveJob = !matchedInline && !matchedLiveJob && !fallbackInline && !liveLogs[selectedMonitorLane]
               ? (Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : []).find(
@@ -36646,8 +36685,8 @@ function App() {
           ? `${healthWarnCount} ${healthWarnCount === 1 ? 'Warning' : 'Warnings'}`
           : 'System Healthy';
   const liveJobsList = Array.isArray(liveJobsState?.jobs) ? liveJobsState.jobs : [];
-  const activeLiveJob = liveJobsList.find((j) => j && j.job_id === liveJobsState?.active_job_id)
-    || liveJobsList.find((j) => j && ['running', 'paused', 'queued'].includes(String(j.status || '').toLowerCase()))
+  const activeLiveJob = liveJobsList.find((j) => j && j.job_id === liveJobsState?.active_job_id && isTopBarPillActive(j) && !isTopBarPillDismissed(`live:${j.job_id}`, j))
+    || liveJobsList.find((j) => j && isTopBarPillActive(j) && !isTopBarPillDismissed(`live:${j.job_id}`, j))
     || null;
   const drawerLiveJob = liveJobsList.find((j) => j && j.job_id === selectedLiveJobId) || activeLiveJob || liveJobsList[0] || null;
 
@@ -37273,6 +37312,19 @@ function App() {
                   >
                     📋 Logs {showLiveLogDrawer ? '▲' : '▼'}
                   </button>
+                  {!isJobRunning && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        dismissTopBarPill(`live:${activeLiveJob.job_id}`, activeLiveJob);
+                      }}
+                      title="Dismiss pill from top bar"
+                      className="px-1.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-rose-800/90 text-slate-300 hover:text-white text-[10px] font-bold shrink-0"
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>
               );
             })()}
@@ -37303,7 +37355,9 @@ function App() {
                 const runningTopBar = ordered.filter(([lk]) => {
                   if (primaryLiveLane && lk === primaryLiveLane) return false;
                   const st = liveLanes[lk] || {};
-                  return st.status === 'RUNNING' || st.status === 'PAUSED';
+                  if (!isTopBarPillActive(st)) return false;
+                  if (isTopBarPillDismissed(`lane:${lk}`, st)) return false;
+                  return true;
                 });
                 const totalQueuedCount = ordered.reduce((acc, [lk]) => {
                   const qArr = liveLanes[lk]?.queued_jobs;
@@ -37341,10 +37395,11 @@ function App() {
                   }));
                 const mergedInlineTasks = [];
                 [...liveInlineTasks, ...localActiveTasks, ...extraLiveBgTasks].forEach((t) => {
-                  if (!t) return;
+                  if (!t || !isTopBarPillActive(t)) return;
                   const tid = String(t.task_id || '').trim();
                   if ((primaryLiveJobId && tid === primaryLiveJobId) || (primaryLiveLane && tid === primaryLiveLane)) return;
-                  const jt = String(t.task_id || t.job_type || '');
+                  const jt = String(t.task_id || t.run_id || t.job_type || '');
+                  if (jt && isTopBarPillDismissed(`inline:${jt}`, t)) return;
                   if (jt && seenInlineTypes.has(jt)) return;
                   if (jt) seenInlineTypes.add(jt);
                   mergedInlineTasks.push(t);
@@ -37353,83 +37408,122 @@ function App() {
                 return (
                   <React.Fragment>
                     {mergedInlineTasks.map((t, idx) => {
-                      const isPausedInlineTop = t.status === 'PAUSED';
+                      const pillKey = String(t.task_id || t.run_id || t.job_type || `inline_${idx}`);
+                      const stU = String(t.status || '').trim().toUpperCase();
+                      const isPausedInlineTop = stU === 'PAUSED';
+                      const isRunningInlineTop = stU === 'RUNNING' || stU === 'STARTING';
                       const elapsedSec = getLaneElapsedSec(t);
                       const tot = safeNum(t.total, 0);
                       const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
                       const pct = t.percent != null ? safeNum(t.percent, 0) : (tot > 0 ? Math.min(100, Math.round((proc / tot) * 100)) : 0);
                       return (
-                        <button
-                          type="button"
-                          key={t.task_id || `${t.job_type}_${idx}`}
-                          onClick={() => openMonitorPage(t.task_id || t.job_type || 'slot_1')}
-                          title={`${t.title || 'Active Task'}${t.detail ? `: ${t.detail}` : ''} — Click to open Live Task Monitor`}
-                          className={`rounded-xl border px-2.5 py-1 shadow-md flex items-center gap-1.5 shrink-0 transition ${
+                        <div
+                          key={pillKey}
+                          className={`rounded-xl border shadow-md flex items-center gap-1 shrink-0 transition ${
                             isPausedInlineTop
                               ? 'bg-amber-950/60 hover:bg-amber-900/70 border-amber-500/60 text-amber-200'
                               : 'bg-cyan-950/75 hover:bg-cyan-900/80 border-cyan-500/60 text-cyan-100'
                           }`}
                         >
-                          {isPausedInlineTop ? (
-                            <span className="text-xs shrink-0">⏸️</span>
-                          ) : (
-                            <span className="inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full animate-spin shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => openMonitorPage(t.task_id || t.job_type || 'slot_1')}
+                            title={`${t.title || 'Active Task'}${t.detail ? `: ${t.detail}` : ''} — Click to open Live Task Monitor`}
+                            className="px-2.5 py-1 flex items-center gap-1.5 min-w-0 text-left"
+                          >
+                            {isPausedInlineTop ? (
+                              <span className="text-xs shrink-0">⏸️</span>
+                            ) : (
+                              <span className="inline-block w-3 h-3 border-2 border-cyan-300 border-t-transparent rounded-full animate-spin shrink-0" />
+                            )}
+                            <span className="text-xs shrink-0">{t.job_icon || '⚙️'}</span>
+                            <span className="font-bold text-[10.5px] text-white max-w-[240px] min-w-0 truncate" title={t.title || 'Running...'}>{t.title || 'Running...'}</span>
+                            {isPausedInlineTop ? (
+                              <span className="font-mono font-extrabold text-[10px] text-amber-300 shrink-0">PAUSED</span>
+                            ) : (
+                              tot > 0 && (
+                                <span className="font-mono font-extrabold text-[10px] text-emerald-300 shrink-0">{pct}%</span>
+                              )
+                            )}
+                            <LiveElapsedTimer
+                              st={t}
+                              hideWhenZero={true}
+                              className={`font-mono text-[10px] shrink-0 ${isPausedInlineTop ? 'text-slate-300' : 'text-cyan-300'}`}
+                            />
+                          </button>
+                          {!isRunningInlineTop && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                dismissTopBarPill(`inline:${pillKey}`, t);
+                              }}
+                              title="Dismiss pill from top bar"
+                              className="pr-2 pl-0.5 py-1 text-slate-300 hover:text-white text-xs font-bold shrink-0"
+                            >
+                              ×
+                            </button>
                           )}
-                          <span className="text-xs shrink-0">{t.job_icon || '⚙️'}</span>
-                          <span className="font-bold text-[10.5px] text-white max-w-[240px] min-w-0 truncate" title={t.title || 'Running...'}>{t.title || 'Running...'}</span>
-                          {isPausedInlineTop ? (
-                            <span className="font-mono font-extrabold text-[10px] text-amber-300 shrink-0">PAUSED</span>
-                          ) : (
-                            tot > 0 && (
-                              <span className="font-mono font-extrabold text-[10px] text-emerald-300 shrink-0">{pct}%</span>
-                            )
-                          )}
-                          <LiveElapsedTimer
-                            st={t}
-                            hideWhenZero={true}
-                            className={`font-mono text-[10px] shrink-0 ${isPausedInlineTop ? 'text-slate-300' : 'text-cyan-300'}`}
-                          />
-                        </button>
+                        </div>
                       );
                     })}
                     {visibleTopWorkers.map(([lk, meta]) => {
                   const st = liveLanes[lk] || {};
-                  const isRun = st.status === 'RUNNING';
-                  const isPausedTop = st.status === 'PAUSED';
+                  const stU = String(st.status || '').trim().toUpperCase();
+                  const isRun = stU === 'RUNNING' || stU === 'STARTING';
+                  const isPausedTop = stU === 'PAUSED';
                   const isPrim = isRun && lk === primaryRunningKey;
                   const bIcon = isPausedTop ? '⏸️' : (st.job_icon || meta.icon);
                   const bTitle = st.process_name || st.title || meta.shortName;
                   const tip = `${bTitle}: ${isPausedTop ? 'PAUSED' : `${st.percent || 0}%`}${safeNum(st.total_cards, 0) > 0 ? ` (${Number(st.completed_cards || 0).toLocaleString()}/${Number(st.total_cards).toLocaleString()} Cards)` : ''}${st.sub_name ? ` | ${st.sub_name} (${Number(st.sub_current || 0).toLocaleString()}/${Number(st.sub_total).toLocaleString()})` : ''} | Elapsed ${fmtEta(getLaneElapsedSec(st))} | ETA ${fmtEta(st.eta_seconds)}`;
                   return (
-                    <button
+                    <div
                       key={lk}
-                      title={`${tip} — Click to open Full-Page Monitor`}
-                      onClick={() => openMonitorPage(lk)}
-                      className={`rounded-xl border transition-all flex items-center gap-1.5 shrink-0 ${
+                      className={`rounded-xl border transition-all flex items-center gap-1 shrink-0 ${
                         isPausedTop
-                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-200 px-2 py-1'
+                          ? 'bg-amber-950/60 border-amber-500/60 text-amber-200'
                           : isPrim
-                          ? `${skin.accentActive} px-2 py-1 shadow-md`
-                          : 'bg-emerald-950/60 border-emerald-600/60 text-emerald-200 px-2 py-1'
+                          ? `${skin.accentActive} shadow-md`
+                          : 'bg-emerald-950/60 border-emerald-600/60 text-emerald-200'
                       }`}
                     >
-                      <span className="text-xs shrink-0">{bIcon}</span>
-                      <div className="flex items-center gap-1.5 text-[10.5px] min-w-0">
-                        <span className={`font-bold text-white truncate min-w-0 ${isCompactTopBar ? 'max-w-[165px]' : 'max-w-[220px]'}`} title={bTitle}>{bTitle}</span>
-                        <span className={`font-mono font-extrabold ${isPausedTop ? 'text-amber-300' : 'text-emerald-300'}`}>{isPausedTop ? 'PAUSED' : `${st.percent || 0}%`}</span>
-                        {!isCompactTopBar && (
-                          <div className="w-10 h-1.5 bg-slate-900 rounded-full overflow-hidden hidden xl:block">
-                            <div className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400" style={{ width: `${st.percent || 0}%` }} />
-                          </div>
-                        )}
-                        {!isCompactTopBar && (
-                          <LiveElapsedTimer st={st} className="font-mono text-[10px] text-slate-300 shrink-0" />
-                        )}
-                        <span className="font-mono text-[10px] text-cyan-300 font-bold shrink-0">
-                          ETA {fmtEta(st.eta_seconds)}
-                        </span>
-                      </div>
-                    </button>
+                      <button
+                        type="button"
+                        title={`${tip} — Click to open Full-Page Monitor`}
+                        onClick={() => openMonitorPage(lk)}
+                        className="px-2 py-1 flex items-center gap-1.5 min-w-0 text-left"
+                      >
+                        <span className="text-xs shrink-0">{bIcon}</span>
+                        <div className="flex items-center gap-1.5 text-[10.5px] min-w-0">
+                          <span className={`font-bold text-white truncate min-w-0 ${isCompactTopBar ? 'max-w-[165px]' : 'max-w-[220px]'}`} title={bTitle}>{bTitle}</span>
+                          <span className={`font-mono font-extrabold ${isPausedTop ? 'text-amber-300' : 'text-emerald-300'}`}>{isPausedTop ? 'PAUSED' : `${st.percent || 0}%`}</span>
+                          {!isCompactTopBar && (
+                            <div className="w-10 h-1.5 bg-slate-900 rounded-full overflow-hidden hidden xl:block">
+                              <div className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400" style={{ width: `${st.percent || 0}%` }} />
+                            </div>
+                          )}
+                          {!isCompactTopBar && (
+                            <LiveElapsedTimer st={st} className="font-mono text-[10px] text-slate-300 shrink-0" />
+                          )}
+                          <span className="font-mono text-[10px] text-cyan-300 font-bold shrink-0">
+                            ETA {fmtEta(st.eta_seconds)}
+                          </span>
+                        </div>
+                      </button>
+                      {!isRun && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            dismissTopBarPill(`lane:${lk}`, st);
+                          }}
+                          title="Dismiss pill from top bar"
+                          className="pr-2 pl-0.5 py-1 text-slate-300 hover:text-white text-xs font-bold shrink-0"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
                     {hiddenActiveCount > 0 && (

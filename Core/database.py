@@ -2,10 +2,12 @@ from __future__ import annotations
 # ==============================================================================
 # Core/database.py - 1-CARD-PER-ROW INVENTORY, 7-DIGIT SKU & CHECKLIST ENGINE
 # ==============================================================================
+import csv
 import gc
 import inspect
 import io
 import json
+import logging
 import os
 import pickle
 import re
@@ -89,6 +91,13 @@ ACTIVE_JOB_STATE_FILE = LOGS_DIR / "job_state_ingest_inventory.json"
 ACTIVE_JOB_LOG_FILE = LOGS_DIR / "job_log_ingest_inventory.log"
 LEGACY_JOB_LOG_FILE = LOGS_DIR / "active_job_terminal.log"
 
+_INITIAL_INVENTORY_FILE: Path = Path(INVENTORY_FILE)
+_INITIAL_ACTIVE_JOB_STATE_FILE: Path = Path(ACTIVE_JOB_STATE_FILE)
+_INITIAL_ACTIVE_JOB_LOG_FILE: Path = Path(ACTIVE_JOB_LOG_FILE)
+_INITIAL_LEGACY_JOB_LOG_FILE: Path = Path(LEGACY_JOB_LOG_FILE)
+_INVENTORY_AUTO_BACKUP_INTERVAL_SEC: float = 1800.0
+_INVENTORY_AUTO_BACKUP_MAX_KEEP: int = 10
+
 
 # ==============================================================================
 # 0. VERBOSE CONSOLE & LIVE MONITOR ACTION LOGGER + ONEDRIVE-SAFE FILE OPS
@@ -119,18 +128,28 @@ def log_action_detail(
         pass
 
     ascii_line = clean_msg.encode("ascii", "ignore").decode("ascii")
-    for log_f in (ACTIVE_JOB_LOG_FILE, LEGACY_JOB_LOG_FILE):
+    from Core.config import assert_pytest_prod_write_blocked
+    cur_sys_dir = Path(getattr(_cfg, "CACHE_SYSTEM_DIR", LOGS_DIR))
+    eff_act_log = Path(ACTIVE_JOB_LOG_FILE) if Path(ACTIVE_JOB_LOG_FILE) != _INITIAL_ACTIVE_JOB_LOG_FILE else (cur_sys_dir / "job_log_ingest_inventory.log")
+    eff_leg_log = Path(LEGACY_JOB_LOG_FILE) if Path(LEGACY_JOB_LOG_FILE) != _INITIAL_LEGACY_JOB_LOG_FILE else (cur_sys_dir / "active_job_terminal.log")
+    eff_state_file = Path(ACTIVE_JOB_STATE_FILE) if Path(ACTIVE_JOB_STATE_FILE) != _INITIAL_ACTIVE_JOB_STATE_FILE else (cur_sys_dir / "job_state_ingest_inventory.json")
+    for log_f in (eff_act_log, eff_leg_log):
         try:
+            assert_pytest_prod_write_blocked(log_f, operation="log_action_detail")
+            log_f.parent.mkdir(parents=True, exist_ok=True)
             with open(log_f, "a", encoding="utf-8") as f:
                 f.write(f"[{ts}] {ascii_line}\n")
-        except Exception:
+        except Exception as exc:
+            if "PYTEST PROD WRITE BLOCKED" in str(exc):
+                raise
             pass
 
     if monitor_title:
         try:
+            assert_pytest_prod_write_blocked(eff_state_file, operation="log_action_detail_state")
             running_bg = False
-            if ACTIVE_JOB_STATE_FILE.exists():
-                with open(ACTIVE_JOB_STATE_FILE, "r", encoding="utf-8") as fr:
+            if eff_state_file.exists():
+                with open(eff_state_file, "r", encoding="utf-8") as fr:
                     cur_state = json.load(fr)
                 if cur_state.get("status") == "RUNNING" and int(cur_state.get("pid", 0)) > 0:
                     running_bg = True
@@ -154,9 +173,12 @@ def log_action_detail(
                     "pid": 0,
                     "error_msg": "",
                 }
-                with open(ACTIVE_JOB_STATE_FILE, "w", encoding="utf-8") as fw:
+                eff_state_file.parent.mkdir(parents=True, exist_ok=True)
+                with open(eff_state_file, "w", encoding="utf-8") as fw:
                     json.dump(new_state, fw, indent=2)
-        except Exception:
+        except Exception as exc:
+            if "PYTEST PROD WRITE BLOCKED" in str(exc):
+                raise
             pass
 
 
@@ -1874,11 +1896,104 @@ def load_inventory_df(copy_on_write_prod: bool = True) -> pd.DataFrame:
     return df[ordered_cols]
 
 
-def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Saves Inventory/Inventory.csv safely with all standard, graded, and preserved extra columns."""
+def _count_csv_data_rows(csv_path: Path) -> int:
+    """Counts non-empty data rows (excluding header and blank lines) in an existing CSV file."""
+    if not csv_path.is_file():
+        return 0
+    try:
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.reader(fh)
+            total = sum(1 for row in reader if any(str(cell).strip() for cell in row))
+        return max(0, total - 1)
+    except Exception:
+        return 0
+
+
+def _resolve_inventory_backup_dir(inv_file: Path) -> Path:
+    """Resolves `Data/Backups` relative to the target `Inventory.csv` path."""
+    p = Path(inv_file)
+    if p.parent.name.lower() == "inventory_management" and p.parent.parent.name.lower() == "data":
+        return p.parent.parent / "Backups"
+    if p.parent.name.lower() == "data":
+        return p.parent / "Backups"
+    return p.parent / "Data" / "Backups"
+
+
+def _maybe_create_inventory_auto_backup(
+    inv_file: Path,
+    *,
+    min_interval_seconds: Optional[float] = None,
+    max_backups: Optional[int] = None,
+) -> Optional[Path]:
+    """
+    Creates a rate-limited rolling snapshot (`Data/Backups/Inventory_auto_<YYYYMMDD_HHMMSS>.csv`)
+    before overwriting an existing non-empty `Inventory.csv`, keeping the last `max_backups` files.
+    """
+    from Core.config import assert_pytest_prod_write_blocked
+
+    inv_p = Path(inv_file)
+    if not inv_p.is_file():
+        return None
+    try:
+        if inv_p.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+
+    interval = _INVENTORY_AUTO_BACKUP_INTERVAL_SEC if min_interval_seconds is None else max(0.0, float(min_interval_seconds))
+    keep_n = _INVENTORY_AUTO_BACKUP_MAX_KEEP if max_backups is None else max(1, int(max_backups))
+    backups_dir = _resolve_inventory_backup_dir(inv_p)
+    assert_pytest_prod_write_blocked(backups_dir / "Inventory_auto_probe.csv", operation="inventory_auto_backup")
+
+    existing: list[Path] = []
+    if backups_dir.is_dir():
+        existing = sorted(
+            (p for p in backups_dir.glob("Inventory_auto_*.csv") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+    if interval > 0.0 and existing:
+        try:
+            if (time.time() - existing[0].stat().st_mtime) < interval:
+                return None
+        except OSError:
+            pass
+
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    snap_path = backups_dir / f"Inventory_auto_{ts_str}.csv"
+    idx = 1
+    while snap_path.exists():
+        snap_path = backups_dir / f"Inventory_auto_{ts_str}_{idx}.csv"
+        idx += 1
+
+    atomic_write_bytes(snap_path, lambda tmp_p: shutil.copyfile(str(inv_p), str(tmp_p)))
+
+    all_snaps = sorted(
+        (p for p in backups_dir.glob("Inventory_auto_*.csv") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
+    for stale in all_snaps[keep_n:]:
+        if stale == snap_path:
+            continue
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    return snap_path
+
+
+def save_inventory_df(df: pd.DataFrame, *, allow_mass_delete: bool = False) -> pd.DataFrame:
+    """
+    Saves Inventory/Inventory.csv safely with all standard, graded, and preserved extra columns.
+    Includes a Catastrophic Inventory Shrink Guard (>= 50 existing rows -> < 50% new rows blocked
+    unless `allow_mass_delete=True`) and rate-limited rolling `Data/Backups/Inventory_auto_*.csv`.
+    """
     ensure_directories()
-    from Core.config import assert_sandbox_write_allowed
-    inv_file = assert_sandbox_write_allowed(get_live_inventory_csv_path())
+    from Core.config import assert_pytest_prod_write_blocked, assert_sandbox_write_allowed
+    inv_file = assert_pytest_prod_write_blocked(get_live_inventory_csv_path(), operation="save_inventory_df")
+    inv_file = assert_sandbox_write_allowed(inv_file)
     out = sanitize_inventory_csv_columns(df.fillna("").copy())
     for col in out.columns:
         out[col] = out[col].map(
@@ -1913,6 +2028,27 @@ def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     out = out[ordered_cols]
     inv_lock = inv_file.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock):
+        if inv_file.is_file() and not allow_mass_delete:
+            existing_rows = _count_csv_data_rows(inv_file)
+            new_rows = len(out)
+            if existing_rows >= 50 and new_rows < (existing_rows * 0.5):
+                warn_msg = (
+                    f"Catastrophic inventory shrink blocked: refusing to overwrite {inv_file} "
+                    f"({existing_rows} rows) with {new_rows} rows (< 50% threshold). "
+                    "Pass allow_mass_delete=True to override."
+                )
+                logging.getLogger(__name__).critical(warn_msg)
+                try:
+                    from Core.master_logger import log_master_event
+                    log_master_event("INVENTORY", warn_msg, level="CRITICAL")
+                except Exception:
+                    pass
+                raise ValueError(warn_msg)
+        try:
+            _maybe_create_inventory_auto_backup(inv_file)
+        except Exception as exc:
+            if "PYTEST PROD WRITE BLOCKED" in str(exc):
+                raise
         atomic_write_bytes(
             inv_file,
             lambda tmp_p: out.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
@@ -1923,19 +2059,22 @@ def save_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
 def update_inventory_df_atomic(
     mutator_fn: Callable[[pd.DataFrame], pd.DataFrame],
     timeout: float = 30.0,
+    *,
+    allow_mass_delete: bool = False,
 ) -> pd.DataFrame:
     """
     Executes a read-modify-write on Inventory.csv under an interprocess file lock so concurrent
     HTTP requests and background workers never overwrite each other's commits or edits.
     """
     ensure_directories()
-    from Core.config import assert_sandbox_write_allowed
-    inv_file = assert_sandbox_write_allowed(get_live_inventory_csv_path())
+    from Core.config import assert_pytest_prod_write_blocked, assert_sandbox_write_allowed
+    inv_file = assert_pytest_prod_write_blocked(get_live_inventory_csv_path(), operation="update_inventory_df_atomic")
+    inv_file = assert_sandbox_write_allowed(inv_file)
     inv_lock = inv_file.with_suffix(".csv.lock")
     with interprocess_file_lock(inv_lock, timeout=timeout):
         current_df = load_inventory_df()
         updated_df = mutator_fn(current_df.copy())
-        return save_inventory_df(current_df if updated_df is None else updated_df)
+        return save_inventory_df(current_df if updated_df is None else updated_df, allow_mass_delete=allow_mass_delete)
 
 
 def merge_inventory_updates_by_sku(
@@ -3114,16 +3253,20 @@ def _resolve_live_reviewed_cards_dir_db() -> Path:
 
 
 def get_live_inventory_csv_path() -> Path:
-    """Returns the canonical live `Inventory.csv` path, honoring both monkeypatches and `CARDS_BASE_DIR` overrides."""
+    """Returns the canonical live `Inventory.csv` path, honoring monkeypatches on `Core.database.INVENTORY_FILE` or `Core.config.INVENTORY_FILE` and `CARDS_BASE_DIR` overrides."""
     import Core.config as _cfg_live_db
 
-    init_v24_inv = getattr(_cfg_live_db, "_INITIAL_BASE_DIR", Path("__none__")) / "Data" / "Inventory_Management" / "Inventory.csv"
-    init_leg_inv = getattr(_cfg_live_db, "_INITIAL_BASE_DIR", Path("__none__")) / "Inventory" / "Inventory.csv"
-    if Path(INVENTORY_FILE) not in (init_v24_inv, init_leg_inv):
-        return Path(INVENTORY_FILE)
+    db_cur = Path(INVENTORY_FILE)
+    db_init = Path(_INITIAL_INVENTORY_FILE)
+    if db_cur != db_init:
+        return db_cur
+    cfg_cur = Path(getattr(_cfg_live_db, "INVENTORY_FILE", db_cur))
+    cfg_init = Path(getattr(_cfg_live_db, "_INITIAL_INVENTORY_FILE", db_init))
+    if cfg_cur != cfg_init:
+        return cfg_cur
     if hasattr(_cfg_live_db, "get_live_inventory_file"):
         return Path(_cfg_live_db.get_live_inventory_file())
-    return Path(INVENTORY_FILE)
+    return db_cur
 
 
 def get_existing_copy_counts_batch() -> dict[tuple[str, str, str, str], int]:

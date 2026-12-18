@@ -690,16 +690,22 @@ def _write_ui_action_sync(ui_log: Path, line_str: str, category: str, title: str
     except Exception:
         pass
     try:
+        from Core.config import assert_pytest_prod_write_blocked
+        assert_pytest_prod_write_blocked(ui_log, operation="log_ui_action")
         ui_log.parent.mkdir(parents=True, exist_ok=True)
         with open(ui_log, "a", encoding="utf-8") as f:
             f.write(line_str)
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         pass
     try:
         from Core.master_logger import log_ui_action
 
         log_ui_action(f"{category}: {title}", details={"message": message} if message else None, logs_root=logs_root)
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         pass
 
 
@@ -713,10 +719,13 @@ def _log_ui_action_to_file(category: str, title: str, message: str = ""):
         day_dir = get_daily_log_dir()
         now_dt = datetime.now()
         ui_log = day_dir / f"{now_dt.strftime('%Y%m%d')}_ui_actions.log"
+        _cfg.assert_pytest_prod_write_blocked(ui_log, operation="log_ui_action")
         line_str = f"[{now_dt.strftime('%Y-%m-%d %H:%M:%S')}] [{category}] {title} — {message}\n"
         logs_root = Path(getattr(_cfg, "DAILY_LOGS_ROOT", DAILY_LOGS_ROOT))
         enqueue_async_log_call(_write_ui_action_sync, ui_log, line_str, category, title, message, logs_root)
-    except Exception:
+    except Exception as exc:
+        if "PYTEST PROD WRITE BLOCKED" in str(exc):
+            raise
         pass
 
 
@@ -4356,30 +4365,55 @@ def _sync_server_visual_caches_for_completed_lanes(safe_states: dict) -> list[st
     return triggered
 
 
+_ACTIVE_MONITOR_STATUSES: frozenset[str] = frozenset({"RUNNING", "STARTING", "QUEUED", "PAUSED"})
+
+
 def _get_live_lanes_and_logs() -> dict:
     inline_tasks = []
     for t in _get_active_inline_tasks():
         cp = dict(t)
         cp.setdefault("is_background", False)
-        inline_tasks.append(cp)
+        if str(cp.get("status") or "").strip().upper() in _ACTIVE_MONITOR_STATUSES:
+            inline_tasks.append(cp)
 
     bg_tasks: list[dict] = []
+    recent_bg_tasks: list[dict] = []
     try:
-        from Core.maintenance_scheduler import get_active_background_tasks
+        from Core.maintenance_scheduler import get_active_background_tasks, get_recent_background_tasks
         raw_bg = _run_lanes_probe_bounded(
             "bg_tasks",
-            lambda: get_active_background_tasks(include_recent_seconds=1800.0),
+            lambda: get_active_background_tasks(include_recent_seconds=0.0),
             [],
         )
         for bt in (raw_bg or []):
             if isinstance(bt, dict):
+                st_u = str(bt.get("status") or "").strip().upper()
+                if st_u not in _ACTIVE_MONITOR_STATUSES:
+                    continue
                 bcp = dict(bt)
                 bcp["is_background"] = True
                 if not bcp.get("task_id"):
                     bcp["task_id"] = str(bcp.get("run_id") or bcp.get("job_type") or "bg_task")
                 bg_tasks.append(bcp)
+
+        raw_recent_bg = _run_lanes_probe_bounded(
+            "recent_bg_tasks",
+            lambda: get_recent_background_tasks(recent_seconds=1800.0),
+            [],
+        )
+        for bt in (raw_recent_bg or []):
+            if isinstance(bt, dict):
+                st_u = str(bt.get("status") or "").strip().upper()
+                if st_u in _ACTIVE_MONITOR_STATUSES:
+                    continue
+                bcp = dict(bt)
+                bcp["is_background"] = True
+                if not bcp.get("task_id"):
+                    bcp["task_id"] = str(bcp.get("run_id") or bcp.get("job_type") or "bg_task")
+                recent_bg_tasks.append(bcp)
     except Exception:
         bg_tasks = []
+        recent_bg_tasks = []
 
     seen_ids = {str(t.get("task_id") or "") for t in inline_tasks}
     seen_staging_jobs = {
@@ -4714,6 +4748,7 @@ def _get_live_lanes_and_logs() -> dict:
             "logs": logs_by_lane,
             "inline_tasks": merged_inline,
             "background_tasks": bg_tasks,
+            "recent_background_tasks": recent_bg_tasks,
             "active_processes": active_processes,
             "resumable_checkpoints": resumable_cps,
             "cloudflare_alert": cloudflare_alert,
@@ -4733,6 +4768,7 @@ def _get_live_lanes_and_logs() -> dict:
             "logs": {},
             "inline_tasks": merged_inline,
             "background_tasks": bg_tasks,
+            "recent_background_tasks": recent_bg_tasks,
             "active_processes": active_processes,
             "resumable_checkpoints": resumable_cps_err,
             "cloudflare_alert": cloudflare_alert,
@@ -4798,6 +4834,7 @@ def _build_empty_lanes_snapshot() -> dict:
         "logs": {},
         "inline_tasks": [],
         "background_tasks": [],
+        "recent_background_tasks": [],
         "active_processes": [],
         "resumable_checkpoints": [],
         "cloudflare_alert": {
@@ -4830,10 +4867,15 @@ def _build_fast_initial_live_jobs_snapshot() -> dict:
 
     jobs: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    bg_active: list[dict[str, Any]] = []
+    recent_bg: list[dict[str, Any]] = []
     try:
         ms_mod = _sys.modules.get("Core.maintenance_scheduler")
         if ms_mod is not None and hasattr(ms_mod, "get_active_background_tasks"):
-            for bg in ms_mod.get_active_background_tasks(include_recent_seconds=60.0) or []:
+            bg_active = list(ms_mod.get_active_background_tasks(include_recent_seconds=0.0) or [])
+            if hasattr(ms_mod, "get_recent_background_tasks"):
+                recent_bg = list(ms_mod.get_recent_background_tasks(recent_seconds=1800.0) or [])
+            for bg in bg_active + recent_bg[:10]:
                 if not isinstance(bg, dict):
                     continue
                 rid = str(bg.get("run_id") or bg.get("task_id") or "")
@@ -4905,6 +4947,8 @@ def _build_fast_initial_live_jobs_snapshot() -> dict:
         "revision": f"fast-{len(jobs)}-{active_id or 'idle'}",
         "active_job_id": active_id,
         "jobs": jobs,
+        "background_tasks": bg_active,
+        "recent_background_tasks": recent_bg,
     }
 
 
@@ -5019,6 +5063,9 @@ def _collect_live_lanes_snapshot_once() -> tuple[str, dict]:
         for bg in data.get("background_tasks") or []:
             if isinstance(bg, dict):
                 h_rev.update(f"|bg:{bg.get('run_id')}:{bg.get('status')}:{bg.get('current')}:{len(bg.get('logs') or [])}".encode("utf-8"))
+        for rbg in data.get("recent_background_tasks") or []:
+            if isinstance(rbg, dict):
+                h_rev.update(f"|rbg:{rbg.get('run_id')}:{rbg.get('status')}:{rbg.get('finished_epoch')}".encode("utf-8"))
         for ln_k, ln_arr in sorted((data.get("logs") or {}).items()):
             if isinstance(ln_arr, list):
                 last_l = ln_arr[-1] if ln_arr else ""

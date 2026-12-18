@@ -3,6 +3,24 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.11",
+      "date": "2026-12-17",
+      "title": "Ironclad Pytest Prod-Write Firewall, Catastrophic Inventory Shrink Guard & Rolling Auto-Backup, and Top-Bar Monitor Pills Dismissal Fix",
+      "summary": "Hotfixes a critical pytest Prod-write leak in Core/database.py and tests by adding an ironclad global pytest Prod-write firewall, a Catastrophic Inventory Shrink Guard with rate-limited rolling Data/Backups/Inventory_auto_*.csv snapshots, and strict separation of active top-bar Monitor pills from 30-minute recent completed history with manual dismissal.",
+      "sections": {
+        "Security & Data Protection": [
+          "Ironclad Pytest Prod-Write Firewall (`Core/config.py`, `Core/secret_vault.py`, `Core/master_logger.py`, `launch_tabulas_hub.py`, `tests/conftest.py`, `tests/test_v030_beta9_valuation_audit_and_checklist_attrs.py`): Froze `_IMMUTABLE_PROD_ROOTS` at import time and added `assert_pytest_prod_write_blocked()` inside `assert_sandbox_write_allowed()`, `atomic_write_bytes()`, `save_inventory_df()`, `set_secret()`/`delete_secret()`, `master_logger._append_text_with_retry()`, and `_log_ui_action_to_file()` so ANY write targeting real `C:\\Tabulas Card Hub\\Data`, `Cache`, `Logs`, DPAPI Vault, or `D:\\Tabulas Set Library` during `PYTEST_CURRENT_TEST` raises `RuntimeError(\"PYTEST PROD WRITE BLOCKED: ...\")` immediately even under `APP_MODE=prod TABULAS_DEV_SANDBOX=0`; added an `autouse` global isolation fixture in `tests/conftest.py` and isolated `test_v030_beta9_valuation_audit_and_checklist_attrs.py` strictly under `tmp_path`.",
+          "Catastrophic Inventory Shrink Guard & Rolling Auto-Backup (`Core/database.py`, `Core/config.py`): Fixed `get_live_inventory_csv_path()` and `get_live_inventory_file()` to honor monkeypatches on `Core.database.INVENTORY_FILE` or `Core.config.INVENTORY_FILE` (both `str` and `Path`); added a shrink guard in `save_inventory_df()` refusing overwrites of `>= 50`-row `Inventory.csv` files with `< 50%` row count unless `allow_mass_delete=True`; and added rate-limited (30-min) rolling `Data/Backups/Inventory_auto_<YYYYMMDD_HHMMSS>.csv` snapshots keeping the last 10 backups."
+        ],
+        "Bug Fixes": [
+          "Top-Bar Monitor Pills Stuck After Completion (`Core/maintenance_scheduler.py`, `Core/health_checks.py`, `launch_tabulas_hub.py`, `App.jsx`): Separated active tasks (`RUNNING`, `STARTING`, `QUEUED`, `PAUSED`) returned in `background_tasks` / `inline_tasks` from 30-minute completed history (`recent_background_tasks` via `get_recent_background_tasks(recent_seconds=1800.0)`) for the Live Monitor drawer, filtered `App.jsx` top-bar header pills strictly via `isTopBarPillActive()`, and added `×` manual dismissal on non-running top-bar pills."
+        ],
+        "Tests": [
+          "Beta.11 Prod-Write Firewall, Shrink Guard & Monitor Pills Suite (`tests/test_v030_beta11_prod_write_firewall_and_monitor_pills.py`): Verified `PYTEST PROD WRITE BLOCKED` across all write paths, catastrophic shrink refusal + `allow_mass_delete=True` override + rolling `Inventory_auto_*.csv` snapshots, `get_live_inventory_csv_path()` monkeypatch fidelity, and active vs `recent_background_tasks` separation."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.10",
       "date": "2026-12-17",
       "title": "Redundant Set-Prefix Subset Cleanup, Zero-Cost Idle-Time Maintenance Engine, Post-Download Visual DB & Reference Cache Sync, and Unified Verbose Live Monitor Logging",

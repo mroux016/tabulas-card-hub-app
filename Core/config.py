@@ -330,6 +330,95 @@ except Exception:
     pass
 
 
+def _build_immutable_prod_roots() -> tuple[Path, ...]:
+    """
+    Freezes canonical live Prod roots at import time for the pytest prod-write firewall.
+    Never mutated by `conftest.py` or `monkeypatch` on `BASE_DIR`/`DATA_DIR`.
+    """
+    raw_cands: list[Path] = [
+        Path(r"C:\Tabulas Card Hub\Data"),
+        Path(r"C:\Tabulas Card Hub\Cache"),
+        Path(r"C:\Tabulas Card Hub\Logs"),
+        Path(r"C:\Tabulas Card Hub\Inventory"),
+        Path(r"C:\Tabulas Card Hub\Checklists"),
+        Path(r"C:\Tabulas Card Hub\Updates"),
+        Path(r"D:\Tabulas Set Library"),
+        Path(r"D:\Tabulas Archive"),
+        Path(r"F:\Tabulas Archive"),
+    ]
+    for b_root in (_INITIAL_BASE_DIR,):
+        if not _is_temp_override_path(b_root):
+            for sub in ("Data", "Cache", "Logs", "Inventory", "Checklists", "Incoming_Scans", "Raw_Scans", "_Cards", "Updates"):
+                raw_cands.append(b_root / sub)
+    if not _is_temp_override_path(_INITIAL_SET_LIBRARY_ROOT):
+        raw_cands.append(_INITIAL_SET_LIBRARY_ROOT)
+    if not _is_temp_override_path(_INITIAL_ARCHIVE_DIR):
+        raw_cands.append(_INITIAL_ARCHIVE_DIR)
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for cand in raw_cands:
+        try:
+            abs_p = Path(os.path.abspath(str(cand)))
+        except Exception:
+            abs_p = Path(cand)
+        for p_var in (abs_p,):
+            nc = os.path.normcase(str(p_var)).rstrip("\\/")
+            if nc and nc not in seen:
+                seen.add(nc)
+                out.append(p_var)
+        try:
+            res_p = abs_p.resolve()
+            nc_r = os.path.normcase(str(res_p)).rstrip("\\/")
+            if nc_r and nc_r not in seen:
+                seen.add(nc_r)
+                out.append(res_p)
+        except Exception:
+            pass
+    return tuple(out)
+
+
+_IMMUTABLE_PROD_ROOTS: tuple[Path, ...] = _build_immutable_prod_roots()
+
+
+def assert_pytest_prod_write_blocked(target_path: Path | str, *, operation: str = "write") -> Path:
+    """
+    Hard pytest prod-write firewall: when running under pytest (`PYTEST_CURRENT_TEST` or
+    `TABULAS_PYTEST_FIREWALL=1`), blocks ANY write targeting real Prod directories even if
+    `APP_MODE=prod` and `TABULAS_DEV_SANDBOX=0`.
+    """
+    p = Path(os.path.abspath(str(target_path)))
+    is_pytest = bool(
+        str(os.environ.get("PYTEST_CURRENT_TEST") or "").strip()
+        or str(os.environ.get("TABULAS_PYTEST_FIREWALL") or "").strip() == "1"
+    )
+    if not is_pytest:
+        return p
+
+    try:
+        p_res = p.resolve()
+    except Exception:
+        p_res = p
+
+    if _is_temp_override_path(p) or _is_temp_override_path(p_res):
+        return p
+
+    p_nc = os.path.normcase(str(p)).rstrip("\\/")
+    p_res_nc = os.path.normcase(str(p_res)).rstrip("\\/")
+    for prot in _IMMUTABLE_PROD_ROOTS:
+        prot_nc = os.path.normcase(str(prot)).rstrip("\\/")
+        if (
+            p_nc == prot_nc
+            or p_nc.startswith(prot_nc + os.sep)
+            or p_nc.startswith(prot_nc + "/")
+            or p_res_nc == prot_nc
+            or p_res_nc.startswith(prot_nc + os.sep)
+            or p_res_nc.startswith(prot_nc + "/")
+        ):
+            raise RuntimeError(f"PYTEST PROD WRITE BLOCKED: {operation} attempted on live Prod path: {p}")
+    return p
+
+
 def get_live_archive_dir() -> Path:
     """Returns active `TABULAS_ARCHIVE_DIR` root dynamically at call time."""
     if ARCHIVE_DIR != _INITIAL_ARCHIVE_DIR:
@@ -471,10 +560,10 @@ def get_live_reviewed_cards_dir() -> Path:
 
 def get_live_inventory_file() -> Path:
     """Returns active `INVENTORY_FILE` (`<BASE_DIR>/Data/Inventory_Management/Inventory.csv`) dynamically at call time."""
-    init_v24_inv = _INITIAL_BASE_DIR / "Data" / "Inventory_Management" / "Inventory.csv"
-    init_leg_inv = _INITIAL_BASE_DIR / "Inventory" / "Inventory.csv"
-    if INVENTORY_FILE not in (init_v24_inv, init_leg_inv):
-        return Path(INVENTORY_FILE)
+    cur_inv = Path(INVENTORY_FILE)
+    init_inv = Path(globals().get("_INITIAL_INVENTORY_FILE") or (_INITIAL_BASE_DIR / "Data" / "Inventory_Management" / "Inventory.csv"))
+    if cur_inv != init_inv:
+        return cur_inv
     live_b = get_live_base_dir()
     v24_cand = live_b / "Data" / "Inventory_Management" / "Inventory.csv"
     leg_cand = live_b / "Inventory" / "Inventory.csv"
@@ -526,6 +615,7 @@ if IS_REORGANIZED_V24:
 
     INVENTORY_DIR = DATA_DIR / "Inventory_Management"
     INVENTORY_FILE = INVENTORY_DIR / "Inventory.csv"
+    _INITIAL_INVENTORY_FILE: Path = Path(INVENTORY_FILE)
     LABELS_OUTPUT_DIR = INVENTORY_DIR / "Labels"
 
     CHECKLIST_DIR = DATA_DIR / "Checklists_and_Resources"
@@ -764,8 +854,9 @@ def assert_sandbox_write_allowed(target_path: Path | str) -> Path:
     Hard write-guard: when the running process is in sandbox mode (`SANDBOX_ACTIVE_AT_IMPORT`,
     `APP_MODE=sandbox`, or `is_dev_sandbox_overlay()`), refuses any write targeting a live Prod
     directory unless the path is inside `SANDBOX_DATA_DIR` or `APP_MODE_FILE`.
+    Also enforces the pytest prod-write firewall even when `APP_MODE=prod`.
     """
-    p = Path(os.path.abspath(str(target_path)))
+    p = assert_pytest_prod_write_blocked(target_path, operation="sandbox_write_guard")
     is_active_sb = (
         bool(globals().get("SANDBOX_ACTIVE_AT_IMPORT"))
         or str(os.environ.get("APP_MODE") or "").strip().lower() == "sandbox"
@@ -2184,6 +2275,7 @@ def atomic_write_bytes(
     with short retry backoff for Windows transient file-lock/AV contention (`WinError 5`/`WinError 32`)
     and guaranteed `.tmp` cleanup.
     """
+    assert_pytest_prod_write_blocked(target_path, operation="atomic_write_bytes")
     target = assert_sandbox_write_allowed(target_path)
     parent_s = str(target.parent)
     if parent_s and not os.path.isdir(parent_s):
@@ -3201,3 +3293,4 @@ try:
         SANDBOX_ACTIVE_AT_IMPORT = True
 except Exception:
     SANDBOX_ACTIVE_AT_IMPORT = False
+_INITIAL_INVENTORY_FILE = Path(INVENTORY_FILE)

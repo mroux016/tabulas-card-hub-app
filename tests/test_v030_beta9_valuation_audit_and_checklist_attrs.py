@@ -24,9 +24,23 @@ import launch_tabulas_hub as hub
 
 @pytest.fixture(autouse=True)
 def _isolated_vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    base_dir = tmp_path / "Hub"
+    data_dir = base_dir / "Data"
+    inv_dir = data_dir / "Inventory_Management"
+    cache_sys = base_dir / "Cache" / "System"
+    logs_root = base_dir / "Logs"
     vault_dir = tmp_path / "vault"
-    vault_dir.mkdir(parents=True, exist_ok=True)
+    for d in (inv_dir, cache_sys, logs_root, vault_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    inv_file = inv_dir / "Inventory.csv"
+    monkeypatch.setenv("CARDS_BASE_DIR", str(base_dir))
     monkeypatch.setenv("TABULAS_TEST_VAULT_DIR", str(vault_dir))
+    monkeypatch.setattr(core_config, "BASE_DIR", base_dir)
+    monkeypatch.setattr(core_config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(core_config, "CACHE_SYSTEM_DIR", cache_sys)
+    monkeypatch.setattr(core_config, "DAILY_LOGS_ROOT", logs_root)
+    monkeypatch.setattr(core_config, "INVENTORY_FILE", inv_file)
+    monkeypatch.setattr(core_database, "INVENTORY_FILE", inv_file)
     return vault_dir
 
 
@@ -303,7 +317,20 @@ def test_2_manual_attribute_deviation_trap_and_audit_skips_overridden(tmp_path: 
         if col not in inv_df.columns:
             inv_df[col] = ""
 
-    inv_csv_p = tmp_path / "Inventory.csv"
+    base_dir = tmp_path / "t2_hub"
+    data_dir = base_dir / "Data"
+    cache_sys = base_dir / "Cache" / "System"
+    logs_root = base_dir / "Logs"
+    vault_dir = tmp_path / "t2_vault"
+    for d in (data_dir / "Inventory_Management", cache_sys, logs_root, vault_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    inv_csv_p = data_dir / "Inventory_Management" / "Inventory.csv"
+    monkeypatch.setenv("CARDS_BASE_DIR", str(base_dir))
+    monkeypatch.setenv("TABULAS_TEST_VAULT_DIR", str(vault_dir))
+    monkeypatch.setattr(core_config, "BASE_DIR", base_dir)
+    monkeypatch.setattr(core_config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(core_config, "CACHE_SYSTEM_DIR", cache_sys)
+    monkeypatch.setattr(core_config, "DAILY_LOGS_ROOT", logs_root)
     monkeypatch.setattr(core_config, "INVENTORY_FILE", str(inv_csv_p))
     monkeypatch.setattr(core_database, "INVENTORY_FILE", str(inv_csv_p))
     inv_df.to_csv(inv_csv_p, index=False)

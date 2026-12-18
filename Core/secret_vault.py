@@ -514,6 +514,7 @@ class IsolatedFileVaultBackend:
         return {}
 
     def _save(self, store: Mapping[str, str]) -> None:
+        _cfg.assert_pytest_prod_write_blocked(self.vault_file, operation="secret_vault_save")
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         _cfg.atomic_write_text(self.vault_file, json.dumps(dict(store), indent=2))
 
@@ -575,6 +576,10 @@ def set_secret(key_name: str, raw_value: str) -> dict[str, Any]:
 
     register_secret_for_redaction(cleaned_val)
     backend = get_active_vault_backend()
+    if str(os.environ.get("PYTEST_CURRENT_TEST") or "").strip() and getattr(backend, "backend_name", "") != "isolated_test_vault":
+        raise RuntimeError(
+            f"PYTEST PROD WRITE BLOCKED: secret vault mutation ({canon_key}) attempted without TABULAS_TEST_VAULT_DIR"
+        )
     backend.set_secret(canon_key, cleaned_val)
     sv = SecretValue(cleaned_val, key_name=canon_key)
     return {
@@ -622,6 +627,10 @@ def delete_secret(key_name: str) -> bool:
     """Deletes a secret from the active Vault. Returns True if an entry existed and was deleted."""
     canon_key = canonicalize_secret_key(key_name)
     backend = get_active_vault_backend()
+    if str(os.environ.get("PYTEST_CURRENT_TEST") or "").strip() and getattr(backend, "backend_name", "") != "isolated_test_vault":
+        raise RuntimeError(
+            f"PYTEST PROD WRITE BLOCKED: secret vault delete ({canon_key}) attempted without TABULAS_TEST_VAULT_DIR"
+        )
     return backend.delete_secret(canon_key)
 
 

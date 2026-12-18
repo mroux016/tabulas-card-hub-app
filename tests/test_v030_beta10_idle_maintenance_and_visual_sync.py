@@ -369,7 +369,11 @@ def test_unified_verbose_monitor_logging_surfaced_in_lanes():
 
     snap = hub._get_live_lanes_and_logs()
     inline = snap.get("inline_tasks") or []
-    matched = [t for t in inline if t.get("job_type") == "valuation_revalue"]
-    assert matched, "Monitored operation should be surfaced in /api/lanes inline_tasks"
+    bg_active = snap.get("background_tasks") or []
+    recent_bg = snap.get("recent_background_tasks") or []
+    assert not any(t.get("job_type") == "valuation_revalue" for t in inline), "Completed task must not stay in active inline_tasks"
+    assert not any(t.get("job_type") == "valuation_revalue" for t in bg_active), "Completed task must not stay in active background_tasks"
+    matched = [t for t in recent_bg if t.get("job_type") == "valuation_revalue"]
+    assert matched, "Completed monitored operation should be surfaced in recent_background_tasks"
     logs = matched[0].get("logs") or []
     assert any("FMV=$14.50" in ln for ln in logs)

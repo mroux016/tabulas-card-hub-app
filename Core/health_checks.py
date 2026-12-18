@@ -914,10 +914,14 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
 
     # Merge registered background tasks (_BG_TASKS)
     seen_job_ids: set[str] = {str(j.get("job_id") or "") for j in jobs}
+    bg_active: list[dict[str, Any]] = []
+    recent_bg: list[dict[str, Any]] = []
     try:
-        from Core.maintenance_scheduler import get_active_background_tasks
+        from Core.maintenance_scheduler import get_active_background_tasks, get_recent_background_tasks
 
-        for bg in get_active_background_tasks(include_recent_seconds=60.0) or []:
+        bg_active = list(get_active_background_tasks(include_recent_seconds=0.0) or [])
+        recent_bg = list(get_recent_background_tasks(recent_seconds=1800.0) or [])
+        for bg in bg_active + recent_bg[:10]:
             if not isinstance(bg, dict):
                 continue
             rid = str(bg.get("run_id") or bg.get("task_id") or "")
@@ -1050,6 +1054,8 @@ def build_live_jobs(cli_mod: Any = None) -> dict[str, Any]:
         "revision": hashlib.sha1(rev_src.encode("utf-8")).hexdigest()[:16],
         "active_job_id": active_id,
         "jobs": ordered,
+        "background_tasks": bg_active,
+        "recent_background_tasks": recent_bg,
     }
 
 

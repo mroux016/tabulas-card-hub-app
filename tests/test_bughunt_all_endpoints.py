@@ -1485,7 +1485,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
 
     # Inventory & Batch routes (non-destructive / dry-run / isolated temp copies)
     cur_inv = core_database.load_inventory_df().to_dict(orient="records")
-    hit("POST", "/api/inventory", cur_inv[:5])
+    hit("POST", "/api/inventory", cur_inv)
     hit("POST", "/api/inventory/delete", {"skus": ["NON_EXISTENT_SKU"], "deleteCardImages": False})
     hit("POST", "/api/inventory/backfill-stage2", {})
     hit("POST", "/api/inventory/reprocess", {"skus": ["1000001"]})
