@@ -286,14 +286,14 @@ def test_duplicate_job_guard_returns_409_and_writes_starting_state(tmp_path: Pat
 
     lane_state = cli.get_active_job_state(lane=res1["lane"])
     assert lane_state["status"] == "STARTING"
-    assert lane_state["target_signature"] == "singleton:refresh_market_valuations"
+    assert lane_state["target_signature"].startswith("singleton:refresh_market_valuations")
     assert lane_state["job_id"] == res1["job_id"]
 
-    # 2. Second launch while STARTING returns already_running and does NOT spawn another worker
+    # 2. Second launch of identical mode/scope while STARTING returns already_running and does NOT spawn another worker
     res2 = cli.start_or_queue_background_job(
         job_type="refresh_market_valuations",
-        title="Refresh Existing Values",
-        payload={"force_refresh": True},
+        title="Value Unvalued Cards Again",
+        payload={"unvalued_only": True},
     )
     assert res2["already_running"] is True
     assert res2["existing_lane"] == res1["lane"]

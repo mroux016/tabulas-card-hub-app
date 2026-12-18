@@ -745,7 +745,7 @@ def evaluate_comp_candidate(
         return _reject("Vetoed: Invalid Price")
 
     # 1. Junk / Multi-card / Lot / Break / Digital / Reprint Veto
-    if re.search(r"\b(?:you\s+pick|u\s+pick|pick\s+your|choose\s+your)\b", title, re.I):
+    if re.search(r"\b(?:you\s+pick|u\s+pick|pick\s+your|pick\s+a\s+card|choose\s+your)\b", title, re.I):
         return _reject("Vetoed: Pick Your Card")
     if re.search(r"\b(?:complete\s+your\s+set|finish\s+your\s+set|build\s+your\s+set)\b", title, re.I):
         return _reject("Vetoed: Complete Your Set")
@@ -1182,15 +1182,76 @@ def build_cross_check_links(card: Mapping[str, Any]) -> list[dict[str, str]]:
     pr = extract_print_run_int(norm_card)
     if pr:
         parts.append("1/1" if pr == 1 else f"/{pr}")
-    q = " ".join(p for p in parts if p).strip()
-    q_enc = quote_plus(q)
+    concise_q = " ".join(p for p in parts if p).strip()
+    q_enc = quote_plus(concise_q)
+
+    ebay_excl = [
+        '-"you pick"',
+        '-"complete your set"',
+        '-"finish your set"',
+        '-"pick your"',
+        '-"pick a card"',
+        '-"lot"',
+        '-"bundle"',
+    ]
+    def _flag_on(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        return str(v or "").strip().lower() in ("true", "1", "yes", "y")
+
+    is_base_card = (
+        (not dedup_sub or dedup_sub.lower() in ("base", "base set"))
+        and not _flag_on(norm_card.get("Is_Auto"))
+        and not _flag_on(norm_card.get("Is_Relic"))
+        and not pr
+        and not is_card_graded(norm_card)
+    )
+    if is_base_card:
+        ebay_excl.extend(
+            [
+                '-"parallel"',
+                '-"refractor"',
+                '-"foil"',
+                '-"auto"',
+                '-"autograph"',
+                '-"relic"',
+                '-"/25"',
+                '-"/50"',
+                '-"/99"',
+                '-"/10"',
+                '-"/5"',
+                '-"1/1"',
+                '-"PSA"',
+                '-"BGS"',
+                '-"SGC"',
+                '-"CGC"',
+            ]
+        )
+    ebay_q = " ".join([concise_q, *ebay_excl]).strip()
+    ebay_q_enc = quote_plus(ebay_q)
     return [
-        {"id": "130point", "label": "130point", "url": f"https://130point.com/sales/?search={q_enc}", "query": q},
-        {"id": "ebay_sold", "label": "eBay Sold", "url": f"https://www.ebay.com/sch/i.html?_nkw={q_enc}&LH_Sold=1&LH_Complete=1", "query": q},
-        {"id": "ebay_active", "label": "eBay Active", "url": f"https://www.ebay.com/sch/i.html?_nkw={q_enc}&LH_BIN=1&_sop=15", "query": q},
-        {"id": "comc", "label": "COMC", "url": f"https://www.comc.com/Cards,sr,i100,={q_enc}", "query": q},
-        {"id": "card_ladder", "label": "Card Ladder", "url": f"https://www.cardladder.com/sales-history?q={q_enc}", "query": q},
-        {"id": "sportscardspro", "label": "SportsCardsPro", "url": f"https://www.sportscardspro.com/search-products?q={q_enc}&type=prices", "query": q},
+        {
+            "id": "130point",
+            "label": "130point",
+            "url": "https://130point.com/sales/",
+            "query": concise_q,
+            "cross_check_query": concise_q,
+        },
+        {
+            "id": "ebay_sold",
+            "label": "eBay Sold",
+            "url": f"https://www.ebay.com/sch/i.html?_nkw={ebay_q_enc}&_sacat=212&LH_Sold=1&LH_Complete=1&rt=nc&_sop=13",
+            "query": ebay_q,
+        },
+        {
+            "id": "ebay_active",
+            "label": "eBay Active",
+            "url": f"https://www.ebay.com/sch/i.html?_nkw={ebay_q_enc}&_sacat=212&LH_BIN=1&rt=nc&_sop=15",
+            "query": ebay_q,
+        },
+        {"id": "comc", "label": "COMC", "url": f"https://www.comc.com/Cards,sr,i100,={q_enc}", "query": concise_q},
+        {"id": "card_ladder", "label": "Card Ladder", "url": f"https://www.cardladder.com/sales-history?q={q_enc}", "query": concise_q},
+        {"id": "sportscardspro", "label": "SportsCardsPro", "url": f"https://www.sportscardspro.com/search-products?q={q_enc}&type=prices", "query": concise_q},
     ]
 
 
@@ -1533,8 +1594,12 @@ def _select_proxy_dict() -> Optional[dict[str, str]]:
 
 
 def _is_isolated_no_network_mode(transport: Optional[Callable[..., Any]]) -> bool:
-    """Blocks live external HTTP requests when running inside an isolated test vault without a mock transport."""
-    return transport is None and bool(str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip())
+    """Blocks live external HTTP requests when running inside an isolated test vault without a mock transport or monkeypatched requests."""
+    if transport is not None:
+        return False
+    if not str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return False
+    return (requests.get is _ORIG_REQUESTS_GET) and (requests.post is _ORIG_REQUESTS_POST)
 
 
 def _log_valuation_event(
@@ -1564,6 +1629,194 @@ def _log_valuation_event(
         pass
 
 
+_TIER1_CIRCUIT_LOCK = threading.Lock()
+_TIER1_CIRCUIT_THRESHOLD = 3
+_TIER1_CIRCUIT_COOLDOWN_S = 600.0
+_TIER1_CIRCUIT_STATE: dict[str, dict[str, Any]] = {
+    "130point": {"consecutive_blocks": 0, "cooldown_until": 0.0, "last_reason": ""},
+    "ebay_sold": {"consecutive_blocks": 0, "cooldown_until": 0.0, "last_reason": ""},
+}
+
+
+def reset_tier1_circuit_breakers() -> None:
+    """Resets Tier-1 per-batch 403 circuit breakers (intended for tests and post-CF-clearance)."""
+    with _TIER1_CIRCUIT_LOCK:
+        for src_k in ("130point", "ebay_sold"):
+            _TIER1_CIRCUIT_STATE[src_k] = {
+                "consecutive_blocks": 0,
+                "cooldown_until": 0.0,
+                "last_reason": "",
+            }
+
+
+def get_tier1_circuit_status() -> dict[str, dict[str, Any]]:
+    now_ep = time.time()
+    out: dict[str, dict[str, Any]] = {}
+    with _TIER1_CIRCUIT_LOCK:
+        for src_k, st in _TIER1_CIRCUIT_STATE.items():
+            cd_until = float(st.get("cooldown_until") or 0.0)
+            out[src_k] = {
+                "consecutive_blocks": int(st.get("consecutive_blocks") or 0),
+                "cooldown_active": cd_until > now_ep,
+                "cooldown_remaining_s": max(0, int(round(cd_until - now_ep))) if cd_until > now_ep else 0,
+                "last_reason": str(st.get("last_reason") or ""),
+            }
+    return out
+
+
+def _record_tier1_block(source_key: str, reason: str) -> bool:
+    """Records a consecutive block; returns True if the 10-minute cooldown just opened."""
+    with _TIER1_CIRCUIT_LOCK:
+        st = _TIER1_CIRCUIT_STATE.setdefault(
+            source_key, {"consecutive_blocks": 0, "cooldown_until": 0.0, "last_reason": ""}
+        )
+        st["consecutive_blocks"] = int(st.get("consecutive_blocks") or 0) + 1
+        st["last_reason"] = str(reason or "")
+        if st["consecutive_blocks"] >= _TIER1_CIRCUIT_THRESHOLD:
+            st["cooldown_until"] = time.time() + _TIER1_CIRCUIT_COOLDOWN_S
+            return True
+    return False
+
+
+def _record_tier1_success(source_key: str) -> None:
+    with _TIER1_CIRCUIT_LOCK:
+        _TIER1_CIRCUIT_STATE[source_key] = {
+            "consecutive_blocks": 0,
+            "cooldown_until": 0.0,
+            "last_reason": "",
+        }
+
+
+def _is_tier1_in_cooldown(source_key: str) -> tuple[bool, str]:
+    now_ep = time.time()
+    with _TIER1_CIRCUIT_LOCK:
+        st = _TIER1_CIRCUIT_STATE.get(source_key) or {}
+        if float(st.get("cooldown_until") or 0.0) > now_ep:
+            return True, str(st.get("last_reason") or f"{source_key} cooldown")
+    return False, ""
+
+
+def get_130point_cf_cookie_path(cookie_path: Optional[Path | str] = None) -> Path:
+    if cookie_path is not None:
+        return Path(cookie_path)
+    return Path(_cfg.CACHE_SYSTEM_DIR) / "cf_cookies_130point.json"
+
+
+def load_130point_cf_cookies(cookie_path: Optional[Path | str] = None) -> dict[str, Any]:
+    path = get_130point_cf_cookie_path(cookie_path)
+    if not path.is_file():
+        return {"cookies": {}, "user_agent": "", "has_cf_clearance": False}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            return {"cookies": {}, "user_agent": "", "has_cf_clearance": False}
+        cookies = raw.get("cookies") if isinstance(raw.get("cookies"), dict) else {}
+        clean_c = {str(k): str(v) for k, v in cookies.items() if str(k).strip() and v is not None}
+        ua = str(raw.get("user_agent") or "").strip()
+        return {
+            "cookies": clean_c,
+            "user_agent": ua,
+            "saved_at_utc": str(raw.get("saved_at_utc") or ""),
+            "has_cf_clearance": bool(clean_c.get("cf_clearance")),
+        }
+    except Exception:
+        return {"cookies": {}, "user_agent": "", "has_cf_clearance": False}
+
+
+def save_130point_cf_cookies(
+    cookies: Mapping[str, Any],
+    user_agent: str = "",
+    *,
+    cookie_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    path = get_130point_cf_cookie_path(cookie_path)
+    clean_c = {str(k): str(v) for k, v in (cookies or {}).items() if str(k).strip() and v is not None}
+    payload = {
+        "cookies": clean_c,
+        "user_agent": str(user_agent or "").strip(),
+        "saved_at_utc": _now_iso(),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _cfg.atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    if clean_c.get("cf_clearance"):
+        _record_tier1_success("130point")
+    return {
+        "ok": True,
+        "has_cf_clearance": bool(clean_c.get("cf_clearance")),
+        "saved_at_utc": payload["saved_at_utc"],
+        "path": str(path),
+    }
+
+
+def launch_130point_cf_clearance_browser(
+    *,
+    timeout_seconds: int = 120,
+    cookie_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Opens 130point.com/sales/ in SeleniumBase UC mode so the user can clear Cloudflare once,
+    then persists `cf_clearance` + `User-Agent` to `Cache/System/cf_cookies_130point.json`.
+    """
+    try:
+        from seleniumbase import SB
+        from Core.scraper_engine import build_stealth_browser_chromium_args
+    except Exception as exc:
+        return {"ok": False, "error": f"Stealth browser unavailable: {exc}"}
+
+    chrome_args = build_stealth_browser_chromium_args()
+    profile_dir = Path(_cfg.CACHE_SYSTEM_DIR) / "sb_profile_130point"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(15, int(timeout_seconds))
+    try:
+        with SB(uc=True, headless=False, user_data_dir=str(profile_dir), chromium_arg=chrome_args) as sb:
+            sb.open("https://130point.com/sales/")
+            captured: dict[str, str] = {}
+            ua_val = ""
+            while time.monotonic() < deadline:
+                try:
+                    raw_cookies = sb.driver.get_cookies() or []
+                    c_map = {str(c.get("name")): str(c.get("value")) for c in raw_cookies if c.get("name")}
+                    if c_map.get("cf_clearance"):
+                        captured = c_map
+                        try:
+                            ua_val = str(sb.driver.execute_script("return navigator.userAgent;") or "")
+                        except Exception:
+                            ua_val = ""
+                        break
+                except Exception:
+                    pass
+                time.sleep(1.0)
+            if not captured.get("cf_clearance"):
+                return {"ok": False, "error": "Timed out waiting for 130point cf_clearance cookie."}
+            res_save = save_130point_cf_cookies(captured, ua_val, cookie_path=cookie_path)
+            return {"ok": True, **res_save}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _is_cf_challenge_response(resp: Any, status_code: int) -> bool:
+    if status_code not in (403, 503):
+        return False
+    hdrs = getattr(resp, "headers", None) or {}
+    try:
+        cf_mit = str(hdrs.get("cf-mitigated") or hdrs.get("CF-Mitigated") or "").strip().lower()
+        if "challenge" in cf_mit:
+            return True
+    except Exception:
+        pass
+    txt = str(getattr(resp, "text", "") or "")[:4000].lower()
+    if any(tok in txt for tok in ("just a moment", "attention required", "challenge-platform", "cf-browser-verification")):
+        return True
+    return status_code == 403
+
+
+def _is_ebay_bot_challenge_response(resp: Any, status_code: int) -> bool:
+    if status_code in (403, 429):
+        return True
+    txt = str(getattr(resp, "text", "") or "")[:4000].lower()
+    return any(tok in txt for tok in ("pardon our interruption", "splash page", "security measure", "verify yourself"))
+
+
 def fetch_tier1_sold_listings(
     card: Mapping[str, Any],
     *,
@@ -1573,8 +1826,8 @@ def fetch_tier1_sold_listings(
 ) -> list[dict[str, Any]]:
     """
     Tier 1: 130point / eBay Sold completed listings fetcher with `curl_cffi` browser TLS
-    impersonation, cookie warmup & proxy fallback on HTTP 403, injectable `transport`,
-    progressive query relaxation on `accepted == 0`, and structured `provenance_sink`.
+    impersonation, Direct-first routing (proxy fallback on 403), saved 130point `cf_clearance`
+    cookie reuse, 3-strike per-batch 403 circuit breakers, and structured `provenance_sink`.
     """
     if _is_isolated_no_network_mode(transport):
         return []
@@ -1652,15 +1905,17 @@ def fetch_tier1_sold_listings(
                 t130_acc_cnt += len(s_acc)
                 t130_vet_cnt += len(s_vet)
                 if s_acc:
-                    _record_prov("130point", "200", t130_queries, len(t130_cands), t130_acc_cnt, t130_vet_cnt, f"https://130point.com/sales/?search={quote_plus(query_130)}")
+                    _record_prov("130point", "200", t130_queries, len(t130_cands), t130_acc_cnt, t130_vet_cnt, "https://130point.com/sales/")
                     return t130_cands
-        _record_prov("130point", "200" if t130_cands else "0_hits", t130_queries, len(t130_cands), t130_acc_cnt, t130_vet_cnt, f"https://130point.com/sales/?search={quote_plus(query_130)}")
+        _record_prov("130point", "200" if t130_cands else "0_hits", t130_queries, len(t130_cands), t130_acc_cnt, t130_vet_cnt, "https://130point.com/sales/")
         return t130_cands
 
-    proxies = _select_proxy_dict()
     use_monkeypatched_requests = (requests.post is not _ORIG_REQUESTS_POST) or (requests.get is not _ORIG_REQUESTS_GET)
+    cf_130_info = load_130point_cf_cookies()
+    cf_130_cookies = cf_130_info.get("cookies") or {}
+    eff_ua = cf_130_info.get("user_agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     base_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent": eff_ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Sec-Fetch-Dest": "empty",
@@ -1668,15 +1923,25 @@ def fetch_tier1_sold_listings(
         "Sec-Fetch-Site": "same-site",
     }
 
-    def _open_session(proxy_dict: Optional[dict[str, str]]):
+    def _open_session(proxy_dict: Optional[dict[str, str]], cookies_map: Optional[dict[str, str]] = None):
         if not use_monkeypatched_requests and _curl_requests is not None:
             sess = _curl_requests.Session(impersonate="chrome")
             if proxy_dict:
                 sess.proxies = proxy_dict
+            if cookies_map:
+                try:
+                    sess.cookies.update(cookies_map)
+                except Exception:
+                    pass
             return sess, True
         sess_r = requests.Session()
         if proxy_dict:
             sess_r.proxies.update(proxy_dict)
+        if cookies_map:
+            try:
+                sess_r.cookies.update(cookies_map)
+            except Exception:
+                pass
         return sess_r, False
 
     def _do_post_130(sess_obj: Any, is_curl: bool, q_try: str, proxy_dict: Optional[dict[str, str]]):
@@ -1691,6 +1956,7 @@ def fetch_tier1_sold_listings(
                 "https://back.130point.com/sales/",
                 data={"query": q_try, "type": "2", "subcat": "-1"},
                 headers=post_hdrs,
+                cookies=cf_130_cookies or None,
                 proxies=proxy_dict,
                 timeout=10.0,
             )
@@ -1714,7 +1980,19 @@ def fetch_tier1_sold_listings(
             kw["proxies"] = proxy_dict
         return sess_obj.get(url_s, **kw)
 
-    # 130point loop (curl_cffi + cookie warmup + 1 proxy/direct fallback on 403 + relax on accepted==0)
+    def _pick_primary_tier1_proxies() -> Optional[dict[str, str]]:
+        if use_monkeypatched_requests:
+            return _select_proxy_dict()
+        try:
+            from Core.proxy_manager import load_proxy_rotation_settings
+
+            if not bool(load_proxy_rotation_settings().get("include_direct_in_rotation", True)):
+                return _select_proxy_dict()
+        except Exception:
+            pass
+        return None
+
+    # 130point loop (Direct residential IP first, curl_cffi TLS + saved cf_clearance cookies, proxy fallback on 403)
     all_130_cands: list[dict[str, Any]] = []
     seen_130: set[str] = set()
     queries_130_used: list[str] = []
@@ -1722,89 +2000,122 @@ def fetch_tier1_sold_listings(
     last_130_status: Any = 0
     acc_130_cnt = 0
     vet_130_cnt = 0
-    sess_130, is_curl_130 = _open_session(proxies)
-    warmed_130 = False
-    try:
-        for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
-            queries_130_used.append(q_try)
-            try:
-                r = _do_post_130(sess_130, is_curl_130, q_try, proxies)
-                last_130_status = getattr(r, "status_code", 0)
-                if last_130_status == 403 and not use_monkeypatched_requests:
-                    if not warmed_130:
-                        warmed_130 = True
-                        fallback_notes_130.append("cookie_warmup")
-                        try:
-                            sess_130.get("https://130point.com/sales/", headers=base_headers, timeout=8.0)
-                        except Exception:
-                            pass
-                        r = _do_post_130(sess_130, is_curl_130, q_try, proxies)
-                        last_130_status = getattr(r, "status_code", 0)
-                    if last_130_status == 403:
-                        alt_proxies = _select_proxy_dict()
-                        if alt_proxies != proxies or proxies is not None:
-                            use_p = alt_proxies if alt_proxies != proxies else None
-                            fallback_notes_130.append("direct_fallback" if use_p is None else "proxy_rotation")
-                            alt_sess, alt_curl = _open_session(use_p)
-                            try:
-                                r = _do_post_130(alt_sess, alt_curl, q_try, use_p)
-                                last_130_status = getattr(r, "status_code", 0)
-                            finally:
-                                try:
-                                    alt_sess.close()
-                                except Exception:
-                                    pass
-
-                parsed = _parse_sold_html_snippets(r.text) if (last_130_status == 200 and getattr(r, "text", "")) else []
-                for it in parsed:
-                    it.setdefault("source", "130point")
-                s_acc, s_vet = filter_and_trim_comps(norm_card, parsed) if parsed else ([], [])
-                acc_130_cnt += len(s_acc)
-                vet_130_cnt += len(s_vet)
-                _dedup_append(all_130_cands, seen_130, parsed)
-                _log_valuation_event(
-                    f"Tier1 130point POST status={last_130_status} raw_candidates={len(parsed)} accepted={len(s_acc)} vetoed={len(s_vet)} relax_stage={stage_idx} query={q_try!r}",
-                    level="INFO" if last_130_status == 200 else "WARN",
-                )
-                if s_acc:
-                    _record_prov(
-                        "130point",
-                        last_130_status,
-                        queries_130_used,
-                        len(all_130_cands),
-                        acc_130_cnt,
-                        vet_130_cnt,
-                        f"https://130point.com/sales/?search={quote_plus(query_130)}",
-                        {"fallback_attempts": fallback_notes_130} if fallback_notes_130 else None,
-                    )
-                    return all_130_cands
-                if last_130_status != 200:
-                    break
-            except Exception as exc:
-                last_130_status = f"error:{type(exc).__name__}"
-                _log_valuation_event(
-                    f"Tier1 130point POST error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
-                    level="WARN",
-                )
-                break
-    finally:
+    cd_130, cd_130_reason = _is_tier1_in_cooldown("130point")
+    if cd_130:
+        _record_prov(
+            "130point",
+            f"{cd_130_reason} [10m cooldown]",
+            [query_130],
+            0,
+            0,
+            0,
+            "https://130point.com/sales/",
+            {"skipped_cooldown": True},
+        )
+    else:
+        primary_proxies = _pick_primary_tier1_proxies()
+        sess_130, is_curl_130 = _open_session(primary_proxies, cf_130_cookies)
+        transport_130 = "curl_cffi" if is_curl_130 else "requests"
+        route_130 = "proxy" if primary_proxies else "direct"
+        warmed_130 = False
         try:
-            sess_130.close()
-        except Exception:
-            pass
+            for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
+                queries_130_used.append(q_try)
+                try:
+                    r = _do_post_130(sess_130, is_curl_130, q_try, primary_proxies)
+                    last_130_status = getattr(r, "status_code", 0)
+                    if last_130_status == 403 and not use_monkeypatched_requests:
+                        if not warmed_130:
+                            warmed_130 = True
+                            fallback_notes_130.append("cookie_warmup")
+                            try:
+                                sess_130.get("https://130point.com/sales/", headers=base_headers, timeout=8.0)
+                            except Exception:
+                                pass
+                            r = _do_post_130(sess_130, is_curl_130, q_try, primary_proxies)
+                            last_130_status = getattr(r, "status_code", 0)
+                        if last_130_status == 403:
+                            alt_proxies = _select_proxy_dict()
+                            if alt_proxies:
+                                route_130 = "proxy_fallback"
+                                fallback_notes_130.append("proxy_fallback")
+                                alt_sess, alt_curl = _open_session(alt_proxies, cf_130_cookies)
+                                try:
+                                    r = _do_post_130(alt_sess, alt_curl, q_try, alt_proxies)
+                                    last_130_status = getattr(r, "status_code", 0)
+                                finally:
+                                    try:
+                                        alt_sess.close()
+                                    except Exception:
+                                        pass
 
-    _record_prov(
-        "130point",
-        last_130_status,
-        queries_130_used,
-        len(all_130_cands),
-        acc_130_cnt,
-        vet_130_cnt,
-        f"https://130point.com/sales/?search={quote_plus(query_130)}",
-        {"fallback_attempts": fallback_notes_130} if fallback_notes_130 else None,
-    )
+                    is_cf_blk = _is_cf_challenge_response(r, last_130_status)
+                    if is_cf_blk:
+                        status_disp_130: Any = "403 (Cloudflare challenge — click Clear 130point CF)"
+                        _record_tier1_block("130point", status_disp_130)
+                        last_130_status = status_disp_130
+                    elif last_130_status == 200:
+                        _record_tier1_success("130point")
 
-    # eBay Sold loop (curl_cffi + proxy/direct fallback on 403 + relax on accepted==0)
+                    parsed = _parse_sold_html_snippets(r.text) if (last_130_status == 200 and getattr(r, "text", "")) else []
+                    for it in parsed:
+                        it.setdefault("source", "130point")
+                    s_acc, s_vet = filter_and_trim_comps(norm_card, parsed) if parsed else ([], [])
+                    acc_130_cnt += len(s_acc)
+                    vet_130_cnt += len(s_vet)
+                    _dedup_append(all_130_cands, seen_130, parsed)
+                    _log_valuation_event(
+                        f"Tier1 130point POST transport={transport_130} route={route_130} cf_cookie={bool(cf_130_cookies.get('cf_clearance'))} "
+                        f"status={last_130_status} raw_candidates={len(parsed)} accepted={len(s_acc)} vetoed={len(s_vet)} relax_stage={stage_idx} query={q_try!r}",
+                        level="INFO" if last_130_status == 200 else "WARN",
+                    )
+                    if s_acc:
+                        _record_prov(
+                            "130point",
+                            last_130_status,
+                            queries_130_used,
+                            len(all_130_cands),
+                            acc_130_cnt,
+                            vet_130_cnt,
+                            "https://130point.com/sales/",
+                            {
+                                "transport": transport_130,
+                                "route": route_130,
+                                **({"fallback_attempts": fallback_notes_130} if fallback_notes_130 else {}),
+                            },
+                        )
+                        return all_130_cands
+                    if last_130_status != 200:
+                        break
+                except Exception as exc:
+                    last_130_status = f"error:{type(exc).__name__}"
+                    _log_valuation_event(
+                        f"Tier1 130point POST transport={transport_130} route={route_130} error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
+                        level="WARN",
+                    )
+                    break
+        finally:
+            try:
+                sess_130.close()
+            except Exception:
+                pass
+
+        _record_prov(
+            "130point",
+            last_130_status,
+            queries_130_used,
+            len(all_130_cands),
+            acc_130_cnt,
+            vet_130_cnt,
+            "https://130point.com/sales/",
+            {
+                "transport": transport_130,
+                "route": route_130,
+                **({"fallback_attempts": fallback_notes_130} if fallback_notes_130 else {}),
+            },
+        )
+
+    # eBay Sold loop (Direct residential IP first, curl_cffi TLS, proxy fallback on 403, 3-strike circuit breaker)
     all_ebay_cands: list[dict[str, Any]] = []
     seen_ebay: set[str] = set()
     queries_ebay_used: list[str] = []
@@ -1812,22 +2123,39 @@ def fetch_tier1_sold_listings(
     last_ebay_status: Any = 0
     acc_ebay_cnt = 0
     vet_ebay_cnt = 0
-    sess_eb, is_curl_eb = _open_session(proxies)
+    cd_eb, cd_eb_reason = _is_tier1_in_cooldown("ebay_sold")
+    if cd_eb:
+        _record_prov(
+            "eBay Sold",
+            f"{cd_eb_reason} [10m cooldown]",
+            [query_ebay],
+            0,
+            0,
+            0,
+            f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query_ebay)}&_sacat=212&LH_Sold=1&LH_Complete=1&rt=nc&_sop=13",
+            {"skipped_cooldown": True},
+        )
+        return all_130_cands
+
+    primary_eb_proxies = _pick_primary_tier1_proxies()
+    sess_eb, is_curl_eb = _open_session(primary_eb_proxies)
+    transport_eb = "curl_cffi" if is_curl_eb else "requests"
+    route_eb = "proxy" if primary_eb_proxies else "direct"
     try:
         for stage_idx, q_try in enumerate([query_ebay, *relaxed_ebay]):
             queries_ebay_used.append(q_try)
-            ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(q_try)}&LH_Sold=1&LH_Complete=1&_ipg=60"
+            ebay_url = f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(q_try)}&_sacat=212&LH_Sold=1&LH_Complete=1&rt=nc&_sop=13&_ipg=60"
             try:
-                r2 = _do_get_ebay(sess_eb, is_curl_eb, ebay_url, proxies)
+                r2 = _do_get_ebay(sess_eb, is_curl_eb, ebay_url, primary_eb_proxies)
                 last_ebay_status = getattr(r2, "status_code", 0)
                 if last_ebay_status == 403 and not use_monkeypatched_requests:
                     alt_proxies = _select_proxy_dict()
-                    if alt_proxies != proxies or proxies is not None:
-                        use_p = alt_proxies if alt_proxies != proxies else None
-                        fallback_notes_ebay.append("direct_fallback" if use_p is None else "proxy_rotation")
-                        alt_sess, alt_curl = _open_session(use_p)
+                    if alt_proxies:
+                        route_eb = "proxy_fallback"
+                        fallback_notes_ebay.append("proxy_fallback")
+                        alt_sess, alt_curl = _open_session(alt_proxies)
                         try:
-                            r2 = _do_get_ebay(alt_sess, alt_curl, ebay_url, use_p)
+                            r2 = _do_get_ebay(alt_sess, alt_curl, ebay_url, alt_proxies)
                             last_ebay_status = getattr(r2, "status_code", 0)
                         finally:
                             try:
@@ -1835,7 +2163,17 @@ def fetch_tier1_sold_listings(
                             except Exception:
                                 pass
 
-                parsed_ebay = _parse_sold_html_snippets(r2.text) if (last_ebay_status == 200 and getattr(r2, "text", "")) else []
+                is_eb_bot = _is_ebay_bot_challenge_response(r2, last_ebay_status)
+                if is_eb_bot:
+                    status_disp_eb: Any = "403 (eBay bot challenge)"
+                    _record_tier1_block("ebay_sold", status_disp_eb)
+                    last_ebay_status = status_disp_eb
+                    parsed_ebay = []
+                else:
+                    if last_ebay_status == 200:
+                        _record_tier1_success("ebay_sold")
+                    parsed_ebay = _parse_sold_html_snippets(r2.text) if (last_ebay_status == 200 and getattr(r2, "text", "")) else []
+
                 for it in parsed_ebay:
                     it.setdefault("source", "ebay_sold")
                 s_acc, s_vet = filter_and_trim_comps(norm_card, parsed_ebay) if parsed_ebay else ([], [])
@@ -1843,7 +2181,8 @@ def fetch_tier1_sold_listings(
                 vet_ebay_cnt += len(s_vet)
                 _dedup_append(all_ebay_cands, seen_ebay, parsed_ebay)
                 _log_valuation_event(
-                    f"Tier1 eBay Sold GET status={last_ebay_status} raw_candidates={len(parsed_ebay)} accepted={len(s_acc)} vetoed={len(s_vet)} relax_stage={stage_idx} query={q_try!r}",
+                    f"Tier1 eBay Sold GET transport={transport_eb} route={route_eb} status={last_ebay_status} "
+                    f"raw_candidates={len(parsed_ebay)} accepted={len(s_acc)} vetoed={len(s_vet)} relax_stage={stage_idx} query={q_try!r}",
                     level="INFO" if last_ebay_status == 200 else "WARN",
                 )
                 if s_acc:
@@ -1855,7 +2194,11 @@ def fetch_tier1_sold_listings(
                         acc_ebay_cnt,
                         vet_ebay_cnt,
                         ebay_url,
-                        {"fallback_attempts": fallback_notes_ebay} if fallback_notes_ebay else None,
+                        {
+                            "transport": transport_eb,
+                            "route": route_eb,
+                            **({"fallback_attempts": fallback_notes_ebay} if fallback_notes_ebay else {}),
+                        },
                     )
                     return all_ebay_cands
                 if last_ebay_status != 200:
@@ -1863,7 +2206,7 @@ def fetch_tier1_sold_listings(
             except Exception as exc:
                 last_ebay_status = f"error:{type(exc).__name__}"
                 _log_valuation_event(
-                    f"Tier1 eBay Sold GET error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
+                    f"Tier1 eBay Sold GET transport={transport_eb} route={route_eb} error={type(exc).__name__}: {exc} relax_stage={stage_idx} query={q_try!r}",
                     level="WARN",
                 )
                 break
@@ -1880,8 +2223,12 @@ def fetch_tier1_sold_listings(
         len(all_ebay_cands),
         acc_ebay_cnt,
         vet_ebay_cnt,
-        f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query_ebay)}&LH_Sold=1&LH_Complete=1&_ipg=60",
-        {"fallback_attempts": fallback_notes_ebay} if fallback_notes_ebay else None,
+        f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(query_ebay)}&_sacat=212&LH_Sold=1&LH_Complete=1&rt=nc&_sop=13&_ipg=60",
+        {
+            "transport": transport_eb,
+            "route": route_eb,
+            **({"fallback_attempts": fallback_notes_ebay} if fallback_notes_ebay else {}),
+        },
     )
     return all_130_cands + all_ebay_cands
 
@@ -1893,6 +2240,8 @@ def fetch_tier2_ebay_browse_floor(
     checklist_subsets: Optional[Sequence[str]] = None,
     allow_relaxation: bool = True,
     provenance_sink: Optional[list[dict[str, Any]]] = None,
+    is_background: bool = False,
+    safety_reserve: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Tier 2: Official eBay Browse API (`OAuth2 client_credentials`) active BIN floor,
@@ -1912,6 +2261,40 @@ def fetch_tier2_ebay_browse_floor(
         checklist_subsets=checklist_subsets,
         for_ebay_browse=True,
     )
+    norm_card = normalize_card_input(card)
+    now_iso = _now_iso()
+
+    if transport is None:
+        blk, blk_reason, _ = _market_engine.is_ebay_browse_quota_blocked(
+            is_background=is_background,
+            reserve=safety_reserve,
+        )
+        if blk:
+            _log_valuation_event(f"Tier2 eBay Browse skipped: {blk_reason}", level="WARN")
+            if provenance_sink is not None:
+                provenance_sink.append({
+                    "site": "eBay Browse Active",
+                    "status": blk_reason,
+                    "http_status": 429,
+                    "error_detail": blk_reason,
+                    "quota_exhausted": True,
+                    "queries_used": [strict_query],
+                    "raw_count": 0,
+                    "accepted_count": 0,
+                    "vetoed_count": 0,
+                    "url": f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(strict_query)}&_sacat=212&LH_BIN=1&rt=nc&_sop=15",
+                    "fetched_at": now_iso,
+                })
+            return {
+                "configured": True,
+                "active_bin_floor": None,
+                "active_bin_count": 0,
+                "active_listings": [],
+                "vetoed_listings": [],
+                "quota_exhausted": True,
+                "error_detail": blk_reason,
+            }
+
     queries_to_try = [strict_query]
     if allow_relaxation:
         queries_to_try.extend(
@@ -1923,9 +2306,11 @@ def fetch_tier2_ebay_browse_floor(
             )
         )
 
-    norm_card = normalize_card_input(card)
-    now_iso = _now_iso()
     http_status: Any = 200
+    status_disp: str = "200"
+    error_detail: Optional[str] = None
+    auth_error = False
+    quota_exhausted = False
     accepted: list[dict[str, Any]] = []
     all_vetoed: list[dict[str, Any]] = []
     seen_vetoed: set[str] = set()
@@ -1983,12 +2368,34 @@ def fetch_tier2_ebay_browse_floor(
                 }
             )
             stage_cands, http_status = _normalize_transport_items(resp)
+            status_disp = str(http_status)
+            if str(http_status) == "429":
+                quota_exhausted = True
+                q_429 = _market_engine.record_ebay_browse_429()
+                error_detail = q_429["reason"]
+                status_disp = error_detail
+                break
+            if str(http_status) == "401":
+                auth_error = True
+                error_detail = "401 (OAuth/API Key Invalid — check Settings -> API Keys)"
+                status_disp = error_detail
+                break
         else:
-            br = _market_engine.search_ebay_browse_active(q_try, limit=50, sort="price")
-            http_status = br.get("status_code") or (200 if br.get("ok") else "err")
+            br = _market_engine.search_ebay_browse_active(
+                q_try,
+                limit=50,
+                sort="price",
+                is_background=is_background,
+                safety_reserve=safety_reserve,
+            )
+            http_status = br.get("status_code") if br.get("status_code") is not None else (200 if br.get("ok") else 0)
+            error_detail = br.get("error_detail") or br.get("error")
+            auth_error = bool(br.get("auth_error") or http_status == 401)
+            quota_exhausted = bool(br.get("quota_exhausted") or http_status == 429)
+            status_disp = str(error_detail or http_status) if not br.get("ok") else "200"
             if not br.get("ok"):
                 _log_valuation_event(
-                    f"Tier2 eBay Browse status={http_status} raw=0 accepted=0 vetoed=0 relax_stage={stage_idx} error={br.get('error') or 'failed'}",
+                    f"Tier2 eBay Browse status={status_disp} raw=0 accepted=0 vetoed=0 relax_stage={stage_idx} error={error_detail or 'failed'}",
                     level="WARN",
                 )
                 break
@@ -2008,7 +2415,13 @@ def fetch_tier2_ebay_browse_floor(
             if stage_cands:
                 s_acc_chk, _ = filter_and_trim_comps(card, stage_cands)
                 if not s_acc_chk and stage_idx == 0:
-                    br_rel = _market_engine.search_ebay_browse_active(q_try, limit=50, sort="")
+                    br_rel = _market_engine.search_ebay_browse_active(
+                        q_try,
+                        limit=50,
+                        sort="",
+                        is_background=is_background,
+                        safety_reserve=safety_reserve,
+                    )
                     if br_rel.get("ok") and br_rel.get("items"):
                         stage_cands.extend(
                             {
@@ -2039,20 +2452,28 @@ def fetch_tier2_ebay_browse_floor(
                 break
 
     _log_valuation_event(
-        f"Tier2 eBay Browse status={http_status} raw={total_raw} accepted={len(accepted)} vetoed={len(all_vetoed)} relax_stage={used_stage} query={used_query!r}",
-        level="INFO" if (accepted or total_raw == 0) else "WARN",
+        f"Tier2 eBay Browse status={status_disp} raw={total_raw} accepted={len(accepted)} vetoed={len(all_vetoed)} relax_stage={used_stage} query={used_query!r}",
+        level="INFO" if (accepted or (total_raw == 0 and not error_detail)) else "WARN",
     )
     if provenance_sink is not None:
-        provenance_sink.append({
+        prov_entry: dict[str, Any] = {
             "site": "eBay Browse Active",
-            "status": str(http_status),
+            "status": status_disp,
+            "http_status": http_status,
             "queries_used": queries_used,
             "raw_count": int(total_raw),
             "accepted_count": int(len(accepted)),
             "vetoed_count": int(len(all_vetoed)),
-            "url": f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(strict_query)}&LH_BIN=1&_sop=15",
+            "url": f"https://www.ebay.com/sch/i.html?_nkw={quote_plus(strict_query)}&_sacat=212&LH_BIN=1&rt=nc&_sop=15",
             "fetched_at": now_iso,
-        })
+        }
+        if error_detail:
+            prov_entry["error_detail"] = error_detail
+        if auth_error:
+            prov_entry["auth_error"] = True
+        if quota_exhausted:
+            prov_entry["quota_exhausted"] = True
+        provenance_sink.append(prov_entry)
 
     if not accepted:
         return {
@@ -2061,6 +2482,10 @@ def fetch_tier2_ebay_browse_floor(
             "active_bin_count": 0,
             "active_listings": [],
             "vetoed_listings": all_vetoed,
+            "http_status": http_status,
+            "error_detail": error_detail,
+            "auth_error": auth_error,
+            "quota_exhausted": quota_exhausted,
         }
     active_listings = [
         {
@@ -2078,6 +2503,10 @@ def fetch_tier2_ebay_browse_floor(
         "active_bin_count": len(active_listings),
         "active_listings": active_listings,
         "vetoed_listings": all_vetoed,
+        "http_status": http_status,
+        "error_detail": None,
+        "auth_error": False,
+        "quota_exhausted": False,
     }
 
 
@@ -3179,6 +3608,7 @@ def price_single_card(
     overrides_path: Optional[Path | str] = None,
     comc_fast_path: bool = False,
     allow_on_demand_comc_enrich: bool = True,
+    is_background: bool = False,
 ) -> dict[str, Any]:
     """
     Unified v2 Valuation Pass:
@@ -3371,6 +3801,7 @@ def price_single_card(
             transport=transport,
             checklist_subsets=checklist_subsets,
             provenance_sink=sites_queried,
+            is_background=is_background,
         )
         active_bin_floor = browse_info.get("active_bin_floor")
         active_bin_count = int(browse_info.get("active_bin_count") or 0)
@@ -3747,9 +4178,13 @@ def price_single_card(
     })
 
     cross_links = build_cross_check_links(norm_card)
+    cc_query = cross_links[0].get("query") if cross_links else primary_query
+    ebay_auth_err = any(bool(s.get("auth_error")) for s in sites_queried if isinstance(s, Mapping))
+    ebay_quota_exh = any(bool(s.get("quota_exhausted")) for s in sites_queried if isinstance(s, Mapping))
     search_provenance = {
         "priced_at_utc": now_run_iso,
         "card_query_primary": primary_query,
+        "cross_check_query": cc_query,
         "sites_queried": sites_queried,
         "cross_check_links": cross_links,
     }
@@ -3772,6 +4207,9 @@ def price_single_card(
         "audit_notes": audit_notes,
         "search_provenance": search_provenance,
         "cross_check_links": cross_links,
+        "cross_check_query": cc_query,
+        "ebay_auth_error": ebay_auth_err,
+        "ebay_quota_exhausted": ebay_quota_exh,
         "priced_at_utc": now_run_iso,
     }
     if fallback_anchor_info is not None:
@@ -4273,6 +4711,7 @@ def price_card_batch(
             overrides_path=overrides_path,
             comc_fast_path=comc_fast_path,
             allow_on_demand_comc_enrich=False,
+            is_background=len(ordered_groups) > 5,
         )
         if progress_cb is not None:
             try:

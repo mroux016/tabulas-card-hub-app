@@ -184,6 +184,47 @@ def _normalize_history_payload(raw: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _parse_iso_dt_utc(ts_str: Any) -> Optional[datetime]:
+    raw = _clean_str(ts_str)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _history_price_source_sig(entry: Mapping[str, Any]) -> tuple[Optional[float], Optional[float], str]:
+    raw_v = _to_float_or_none(entry.get("raw_value"))
+    act_v = _to_float_or_none(entry.get("active_value"))
+    if act_v is None:
+        act_v = raw_v
+    src_s = _clean_str(entry.get("source")).lower()
+    return (
+        round(raw_v, 2) if raw_v is not None else None,
+        round(act_v, 2) if act_v is not None else None,
+        src_s,
+    )
+
+
+def _is_duplicate_history_within_window(
+    existing: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    window_seconds: float = 60.0,
+) -> bool:
+    if _history_price_source_sig(existing) != _history_price_source_sig(candidate):
+        return False
+    dt_a = _parse_iso_dt_utc(existing.get("timestamp"))
+    dt_b = _parse_iso_dt_utc(candidate.get("timestamp"))
+    if dt_a is not None and dt_b is not None:
+        return abs((dt_b - dt_a).total_seconds()) <= float(window_seconds)
+    return _clean_str(existing.get("timestamp")) == _clean_str(candidate.get("timestamp"))
+
+
 def _collect_history_entries(
     store: Mapping[str, Any],
     sku_clean: str,
@@ -206,6 +247,7 @@ def _collect_history_entries(
                 if isinstance(e, Mapping) and _clean_str(e.get("card_key")) == card_key_clean:
                     collected.append(dict(e))
 
+    collected.sort(key=lambda item: _clean_str(item.get("timestamp")))
     deduped: list[dict[str, Any]] = []
     seen: set[tuple[str, Optional[float], str]] = set()
     for e in collected:
@@ -216,10 +258,11 @@ def _collect_history_entries(
         )
         if key in seen:
             continue
+        if any(_is_duplicate_history_within_window(prev_e, e, window_seconds=60.0) for prev_e in deduped[-5:]):
+            continue
         seen.add(key)
         deduped.append(e)
 
-    deduped.sort(key=lambda item: _clean_str(item.get("timestamp")))
     return deduped
 
 
@@ -287,14 +330,19 @@ def record_valuation_snapshot(
     with _cfg.interprocess_file_lock(lock_path):
         store = _normalize_history_payload(_read_json_dict(target))
         entries = store["skus"].setdefault(sku_clean, [])
-        if not force and entries:
-            last_entry = entries[-1]
-            if _snapshot_dedup_key(last_entry) == _snapshot_dedup_key(entry):
-                return dict(last_entry)
+        if entries:
+            for prev_entry in reversed(entries[-10:]):
+                if _is_duplicate_history_within_window(prev_entry, entry, window_seconds=60.0):
+                    return dict(prev_entry)
+                if not force and _snapshot_dedup_key(prev_entry) == _snapshot_dedup_key(entry):
+                    return dict(prev_entry)
         entries.append(entry)
         entries.sort(key=lambda item: _clean_str(item.get("timestamp")))
         _write_json_dict(target, store)
     return dict(entry)
+
+
+append_valuation_history = record_valuation_snapshot
 
 
 def get_valuation_history(

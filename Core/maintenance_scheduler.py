@@ -127,6 +127,7 @@ _TASK_ICONS: dict[str, str] = {
 # ==============================================================================
 _BG_TASKS_LOCK = threading.Lock()
 _BG_TASKS: dict[str, dict[str, Any]] = {}
+_BG_TASK_CANCEL_EVENTS: dict[str, threading.Event] = {}
 _BG_TASKS_REV: int = 0
 _BG_TASK_MAX_LOGS = 200
 _BG_TASK_MAX_FINISHED = 100
@@ -179,6 +180,8 @@ def register_background_task(
     icon: str = "🛠️",
     trigger: str = "background",
     detail: str = "",
+    cancellable: bool = False,
+    mutating: bool = False,
 ) -> str:
     """
     Registers a running background/maintenance task in the thread-safe shared
@@ -206,6 +209,9 @@ def register_background_task(
         "job_icon": str(icon or "🛠️"),
         "status": "RUNNING",
         "is_background": True,
+        "cancellable": bool(cancellable),
+        "stoppable": bool(cancellable),
+        "mutating": bool(mutating),
         "trigger": clean_trigger,
         "detail": str(detail or ""),
         "error_msg": "",
@@ -222,8 +228,100 @@ def register_background_task(
         global _BG_TASKS_REV
         _prune_finished_bg_tasks_locked(now_ep)
         _BG_TASKS[run_id] = rec
+        _BG_TASK_CANCEL_EVENTS[run_id] = threading.Event()
         _BG_TASKS_REV += 1
     return run_id
+
+
+def get_background_task_cancel_event(run_id_or_task_id: str) -> Optional[threading.Event]:
+    key = str(run_id_or_task_id or "").strip()
+    if not key:
+        return None
+    with _BG_TASKS_LOCK:
+        if key in _BG_TASK_CANCEL_EVENTS:
+            return _BG_TASK_CANCEL_EVENTS[key]
+        for rk, rec in _BG_TASKS.items():
+            if rec.get("task_id") == key and str(rec.get("status") or "").upper() in _ACTIVE_BG_STATUSES:
+                return _BG_TASK_CANCEL_EVENTS.get(rk)
+    return None
+
+
+def find_active_background_task(
+    *,
+    task_id: Optional[str] = None,
+    job_type: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    tid_clean = str(task_id or "").strip()
+    jt_clean = str(job_type or "").strip()
+    with _BG_TASKS_LOCK:
+        for rec in _BG_TASKS.values():
+            if str(rec.get("status") or "").upper() not in _ACTIVE_BG_STATUSES:
+                continue
+            if tid_clean and rec.get("task_id") != tid_clean and rec.get("run_id") != tid_clean:
+                continue
+            if jt_clean and rec.get("job_type") != jt_clean:
+                continue
+            snap = dict(rec)
+            snap["logs"] = list(rec.get("logs") or [])
+            return snap
+    return None
+
+
+def has_active_mutating_background_task() -> Optional[dict[str, Any]]:
+    """
+    Returns an active mutating background task (e.g. `apply_fixes` or `cleanup` apply),
+    or None. Read-only dry-run audits NEVER block valuation jobs.
+    """
+    with _BG_TASKS_LOCK:
+        for rec in _BG_TASKS.values():
+            if str(rec.get("status") or "").upper() not in _ACTIVE_BG_STATUSES:
+                continue
+            if rec.get("mutating"):
+                snap = dict(rec)
+                snap["logs"] = list(rec.get("logs") or [])
+                return snap
+    return None
+
+
+def cancel_background_task(task_id_or_run_id: str) -> dict[str, Any]:
+    key = str(task_id_or_run_id or "").strip()
+    if not key:
+        return {"ok": False, "cancelled": False, "error": "Missing task_id"}
+    now_ep = time.time()
+    with _BG_TASKS_LOCK:
+        global _BG_TASKS_REV
+        target_rk = key if key in _BG_TASKS else None
+        if target_rk is None:
+            for rk, rec in _BG_TASKS.items():
+                if (rec.get("task_id") == key or rec.get("job_type") == key) and str(rec.get("status") or "").upper() in _ACTIVE_BG_STATUSES:
+                    target_rk = rk
+                    break
+        if target_rk is None:
+            return {"ok": False, "cancelled": False, "error": f"Active background task '{key}' not found"}
+        rec = _BG_TASKS[target_rk]
+        ev = _BG_TASK_CANCEL_EVENTS.get(target_rk)
+        if ev is not None:
+            ev.set()
+        rec["status"] = "CANCELLED"
+        rec["finished_epoch"] = now_ep
+        rec["elapsed_seconds"] = max(0, int(now_ep - float(rec.get("start_epoch") or now_ep)))
+        rec["detail"] = "⏹ Cancelled by user."
+        rec["updated_at"] = datetime.now().isoformat()
+        formatted = _format_bg_log_line("⏹ Cancellation requested by user.")
+        if formatted:
+            logs = rec.setdefault("logs", [])
+            logs.append(formatted)
+            if len(logs) > _BG_TASK_MAX_LOGS:
+                del logs[: len(logs) - _BG_TASK_MAX_LOGS]
+        _BG_TASKS_REV += 1
+        return {
+            "ok": True,
+            "success": True,
+            "cancelled": True,
+            "run_id": target_rk,
+            "task_id": rec.get("task_id"),
+            "job_type": rec.get("job_type"),
+        }
 
 
 def update_background_task(run_id: str, **updates: Any) -> None:
@@ -278,11 +376,12 @@ def finish_background_task(
     if not run_id:
         return
     norm_status = str(status or "COMPLETED").strip().upper()
-    if norm_status not in ("COMPLETED", "FAILED", "DEFERRED"):
+    if norm_status not in ("COMPLETED", "FAILED", "DEFERRED", "CANCELLED"):
         norm_status = "COMPLETED"
     now_ep = time.time()
     with _BG_TASKS_LOCK:
         global _BG_TASKS_REV
+        _BG_TASK_CANCEL_EVENTS.pop(run_id, None)
         rec = _BG_TASKS.get(run_id)
         if rec is None:
             return
@@ -376,6 +475,7 @@ def clear_background_task_registry() -> None:
     with _BG_TASKS_LOCK:
         global _BG_TASKS_REV
         _BG_TASKS.clear()
+        _BG_TASK_CANCEL_EVENTS.clear()
         _BG_TASKS_REV += 1
 
 
@@ -395,6 +495,8 @@ class MonitoredOperation:
         trigger: str = "manual",
         detail: str = "",
         log_slug: Optional[str] = None,
+        cancellable: bool = False,
+        mutating: bool = False,
     ) -> None:
         self.task_id = str(task_id or "operation")
         self.job_type = str(job_type or self.task_id)
@@ -408,9 +510,15 @@ class MonitoredOperation:
             icon=icon,
             trigger=self.trigger,
             detail=detail or f"Starting {self.title}...",
+            cancellable=cancellable,
+            mutating=mutating,
         )
+        self.cancel_event = get_background_task_cancel_event(self.run_id) or threading.Event()
         self._finished = False
         self._emit_to_files(detail or f"Started {self.title}", level="INFO")
+
+    def is_cancelled(self) -> bool:
+        return bool(self.cancel_event.is_set())
 
     def _emit_to_files(self, message: str, *, level: str = "INFO") -> None:
         clean_m = str(message or "").strip()
@@ -483,6 +591,8 @@ def begin_monitored_operation(
     trigger: str = "manual",
     detail: str = "",
     log_slug: Optional[str] = None,
+    cancellable: bool = False,
+    mutating: bool = False,
 ) -> MonitoredOperation:
     return MonitoredOperation(
         task_id,
@@ -492,6 +602,8 @@ def begin_monitored_operation(
         trigger=trigger,
         detail=detail,
         log_slug=log_slug,
+        cancellable=cancellable,
+        mutating=mutating,
     )
 
 

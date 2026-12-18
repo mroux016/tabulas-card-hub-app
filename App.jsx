@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.11";
+const APP_VERSION = "0.30.0-beta.12";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -397,42 +397,57 @@ const BATCH_REVIEW_AUTOFIT_SPECS = Object.freeze([
   { key: 'actions', width: 148, minWidth: 120, maxWidth: 220 },
 ]);
 
+const DEFAULT_INV_STACK_COL_WIDTHS = Object.freeze({
+  sel: 38,
+  qty: 64,
+  set: 225,
+  subset: 180,
+  card_num: 70,
+  player: 170,
+  team: 145,
+  sku_range: 120,
+  grade: 145,
+  status: 225,
+  pricing: 300,
+  actions: 205,
+});
+
 const INV_STACK_AUTOFIT_SPECS = Object.freeze([
-  { key: 'sel', width: 34, minWidth: 32, maxWidth: 40 },
-  { key: 'qty', width: 58, minWidth: 54, maxWidth: 72 },
-  { key: 'set', flex: 1.35, minWidth: 105, maxWidth: 235 },
-  { key: 'subset', flex: 1.25, minWidth: 98, maxWidth: 215 },
-  { key: 'card_num', width: 60, minWidth: 52, maxWidth: 78 },
-  { key: 'player', flex: 1.2, minWidth: 96, maxWidth: 215 },
-  { key: 'team', flex: 0.85, minWidth: 72, maxWidth: 150 },
-  { key: 'sku_range', width: 108, minWidth: 94, maxWidth: 140 },
-  { key: 'grade', width: 124, minWidth: 112, maxWidth: 150 },
-  { key: 'status', width: 182, minWidth: 165, maxWidth: 225 },
-  { key: 'pricing', width: 276, minWidth: 256, maxWidth: 330 },
-  { key: 'actions', width: 164, minWidth: 150, maxWidth: 200 },
+  { key: 'sel', width: 38, minWidth: 34, maxWidth: 48 },
+  { key: 'qty', width: 64, minWidth: 56, maxWidth: 80 },
+  { key: 'set', flex: 1.35, minWidth: 210, maxWidth: 320 },
+  { key: 'subset', flex: 1.2, minWidth: 165, maxWidth: 260 },
+  { key: 'card_num', width: 70, minWidth: 60, maxWidth: 92 },
+  { key: 'player', flex: 1.2, minWidth: 155, maxWidth: 250 },
+  { key: 'team', flex: 0.9, minWidth: 135, maxWidth: 200 },
+  { key: 'sku_range', width: 120, minWidth: 105, maxWidth: 160 },
+  { key: 'grade', width: 145, minWidth: 130, maxWidth: 185 },
+  { key: 'status', width: 225, minWidth: 200, maxWidth: 270 },
+  { key: 'pricing', width: 300, minWidth: 265, maxWidth: 380 },
+  { key: 'actions', width: 205, minWidth: 190, maxWidth: 245 },
 ]);
 
 const INV_FLAT_AUTOFIT_SPECS = Object.freeze([
   { key: 'sel', width: 42, minWidth: 38, maxWidth: 52 },
   { key: 'sku', width: 148, minWidth: 125, maxWidth: 185 },
-  { key: 'status', width: 96, minWidth: 84, maxWidth: 115 },
-  { key: 'hold', width: 124, minWidth: 105, maxWidth: 150 },
-  { key: 'set', flex: 1.35, minWidth: 105, maxWidth: 220 },
-  { key: 'subset', flex: 1.2, minWidth: 95, maxWidth: 195 },
-  { key: 'card_num', width: 64, minWidth: 54, maxWidth: 80 },
-  { key: 'player', flex: 1.2, minWidth: 95, maxWidth: 205 },
-  { key: 'team', flex: 0.85, minWidth: 74, maxWidth: 145 },
-  { key: 'print_run', width: 66, minWidth: 56, maxWidth: 82 },
-  { key: 'attrs', width: 96, minWidth: 78, maxWidth: 130 },
-  { key: 'copy', width: 56, minWidth: 48, maxWidth: 68 },
-  { key: 'centering', width: 84, minWidth: 72, maxWidth: 100 },
-  { key: 'grade', width: 105, minWidth: 90, maxWidth: 125 },
-  { key: 'raw', width: 74, minWidth: 64, maxWidth: 88 },
-  { key: 'min', width: 74, minWidth: 64, maxWidth: 88 },
-  { key: 'sale', width: 112, minWidth: 96, maxWidth: 132 },
-  { key: 'mailing', width: 86, minWidth: 74, maxWidth: 112 },
-  { key: 'action', width: 132, minWidth: 110, maxWidth: 175 },
-  { key: 'print_label', width: 82, minWidth: 72, maxWidth: 102 },
+  { key: 'status', width: 102, minWidth: 90, maxWidth: 125 },
+  { key: 'hold', width: 132, minWidth: 115, maxWidth: 165 },
+  { key: 'set', flex: 1.35, minWidth: 210, maxWidth: 320 },
+  { key: 'subset', flex: 1.2, minWidth: 165, maxWidth: 260 },
+  { key: 'card_num', width: 70, minWidth: 60, maxWidth: 90 },
+  { key: 'player', flex: 1.2, minWidth: 155, maxWidth: 250 },
+  { key: 'team', flex: 0.9, minWidth: 135, maxWidth: 200 },
+  { key: 'print_run', width: 72, minWidth: 62, maxWidth: 90 },
+  { key: 'attrs', width: 110, minWidth: 92, maxWidth: 145 },
+  { key: 'copy', width: 58, minWidth: 50, maxWidth: 72 },
+  { key: 'centering', width: 92, minWidth: 80, maxWidth: 115 },
+  { key: 'grade', width: 112, minWidth: 98, maxWidth: 140 },
+  { key: 'raw', width: 84, minWidth: 72, maxWidth: 100 },
+  { key: 'min', width: 84, minWidth: 72, maxWidth: 100 },
+  { key: 'sale', width: 118, minWidth: 102, maxWidth: 145 },
+  { key: 'mailing', width: 96, minWidth: 84, maxWidth: 120 },
+  { key: 'action', width: 195, minWidth: 170, maxWidth: 240 },
+  { key: 'print_label', width: 90, minWidth: 78, maxWidth: 112 },
 ]);
 
 function sanitizeColWidths(raw, defaultCols) {
@@ -678,7 +693,12 @@ function useResizableColumns(storageKey, defaultCols, autoFitSpecs = null) {
     return fresh;
   }, [containerWidth, persistWidths]);
 
-  return { widths, colWidths: widths, setColWidths, startResize, resetColumn, resetAllColumns, containerRef };
+  const totalWidth = useMemo(
+    () => Object.values(widths || {}).reduce((acc, w) => acc + (Number(w) || 0), 0),
+    [widths]
+  );
+
+  return { widths, colWidths: widths, totalWidth, setColWidths, startResize, resetColumn, resetAllColumns, containerRef };
 }
 
 function ResizableTh({ colKey, widths, onStartResize, onResetCol, className = '', title, children }) {
@@ -1590,6 +1610,12 @@ function renderRichChangelogBlock(markdownText, fallbackLines = [], sections = n
 
 function resolveNotificationTargetPage(notif) {
   if (!notif) return null;
+  if (notif.targetPage === 'attribute_audit') {
+    return { pageId: 'attribute_audit', label: 'Review Audit' };
+  }
+  if (notif.targetPage === 'redundant_subsets') {
+    return { pageId: 'redundant_subsets', label: 'Review Subsets' };
+  }
   const cat = String(notif.Category || '').trim().toLowerCase();
   const text = `${notif.Category || ''} ${notif.Title || ''} ${notif.Message || ''}`.toLowerCase();
 
@@ -18055,6 +18081,52 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       .finally(() => setUnpinningMatch(false));
   };
 
+  const [ebayQuotaInfo, setEbayQuotaInfo] = useState(null);
+  const [cf130Busy, setCf130Busy] = useState(false);
+
+  const fetchEbayQuota = useCallback((refresh = false) => {
+    fetch(`${NODE_API_BASE}/valuation/ebay-quota${refresh ? '?refresh=1' : ''}`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.ok) setEbayQuotaInfo(res);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    fetchEbayQuota(false);
+  }, [fetchEbayQuota]);
+
+  const copyTextSafe = useCallback((txt) => {
+    if (!txt) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+    } catch {}
+  }, []);
+
+  const handleClear130pointCf = useCallback(() => {
+    if (cf130Busy) return;
+    setCf130Busy(true);
+    fetch(`${NODE_API_BASE}/valuation/clear-130point-cf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok) {
+          pushNotification('130point CF Clearance', res?.message || 'Stealth Browser opened for 130point.com/sales/.', 'Valuation', 'info', { toastOnly: true });
+          fetchEbayQuota(false);
+        } else {
+          pushNotification('130point CF Error', res?.message || res?.error || 'Could not launch CF clearance browser.', 'Valuation', 'warning');
+        }
+      })
+      .catch(() => {})
+      .finally(() => setCf130Busy(false));
+  }, [cf130Busy, pushNotification, fetchEbayQuota]);
+
   const submitRemoveMatch = () => {
     const skuUse = activeCopy?.sku;
     if (!skuUse || removingMatch) return;
@@ -18152,6 +18224,9 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
       .then(({ status, res }) => {
         if (status === 409 || res?.already_running || res?.alreadyRunning) {
           pushNotification('Job Already Running', res?.message || `${title} is already running.`, 'Market', 'info', { toastOnly: true });
+        } else if (res?.queued) {
+          const qPos = res.queue_position || res.queuePosition || 1;
+          pushNotification('Valuation Job Queued', `⏳ Queued (#${qPos}) — ${title} will start automatically when active job finishes.`, 'Queue', 'info', { toastOnly: true });
         } else if (res && res.success) {
           pushNotification('Valuation Job Started', `${title} queued in worker pool.`, 'Market', 'success', { toastOnly: true });
         } else {
@@ -19215,30 +19290,64 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                       Priced: {pricedTs.local}
                     </span>
                   </div>
-                  {xLinks.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] bg-slate-950/75 border border-slate-800 rounded-xl px-3 py-2">
-                      <span className="font-bold text-slate-400 mr-1">Cross-Check On:</span>
-                      {xLinks.map((lk, idx) => (
-                        <React.Fragment key={lk.id || lk.label || idx}>
-                          {idx > 0 && <span className="text-slate-600">•</span>}
-                          <a href={lk.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold" title={lk.query || lk.url}>
-                            {lk.label} ↗
-                          </a>
-                        </React.Fragment>
-                      ))}
+                  {xLinks.length > 0 && (() => {
+                    const ccQuery = detail?.cross_check_query || provObj.cross_check_query || xLinks[0]?.query || '';
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] bg-slate-950/75 border border-slate-800 rounded-xl px-3 py-2">
+                        <span className="font-bold text-slate-400 mr-1">Cross-Check On:</span>
+                        {xLinks.map((lk, idx) => (
+                          <React.Fragment key={lk.id || lk.label || idx}>
+                            {idx > 0 && <span className="text-slate-600">•</span>}
+                            <a
+                              href={lk.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() => {
+                                if (lk.id === '130point') {
+                                  const qCopy = lk.query || ccQuery;
+                                  copyTextSafe(qCopy);
+                                  pushNotification('130point Query Copied', `📋 Copied "${qCopy}" — paste (Ctrl+V) into 130point after Cloudflare clears`, 'Market', 'info', { toastOnly: true });
+                                }
+                              }}
+                              className="text-sky-300 hover:underline font-semibold"
+                              title={lk.query || lk.url}
+                            >
+                              {lk.label} ↗
+                            </a>
+                          </React.Fragment>
+                        ))}
+                        {ccQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              copyTextSafe(ccQuery);
+                              pushNotification('Query Copied', `📋 Copied "${ccQuery}"`, 'Market', 'info', { toastOnly: true });
+                            }}
+                            className="ml-auto px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-200 font-semibold"
+                          >
+                            📋 Copy Query
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {sitesQ.some((sq) => sq && (sq.auth_error || String(sq.status || '').startsWith('401'))) && (
+                    <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/70 text-rose-200 text-[11px] font-semibold">
+                      ⚠️ eBay Browse API returned 401 (OAuth/API Key Invalid) — open Settings → API Keys and re-save EBAY_CLIENT_ID &amp; EBAY_CLIENT_SECRET.
                     </div>
                   )}
                   {sitesQ.length > 0 && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
                       {sitesQ.map((sq, idx) => {
                         const sqTs = formatLocalTimestampWithUtc(sq.fetched_at);
+                        const dispStatus = sq.error_detail || sq.status;
                         return (
                           <div key={`${sq.site || idx}-${idx}`} className="rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 space-y-1">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-bold text-slate-200">{sq.site}</span>
                               <div className="flex items-center gap-1.5 font-mono text-[10px]">
                                 <span className={`px-1.5 py-0.5 rounded border ${String(sq.status) === '200' || String(sq.status) === 'hit' || String(sq.status) === 'computed' ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300' : 'bg-amber-950/80 border-amber-700 text-amber-300'}`}>
-                                  {sq.status}
+                                  {dispStatus}
                                 </span>
                                 <span className="text-slate-400">raw:{sq.raw_count ?? 0} acc:{sq.accepted_count ?? 0} vet:{sq.vetoed_count ?? 0}</span>
                               </div>
@@ -19712,6 +19821,29 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
               {startingBulkScope === 'revalue_all'
                 ? '⏳ Starting...'
                 : `🔄 Revalue All Cards (Force)${setFilter ? ' (Set)' : ''}`}
+            </button>
+            {ebayQuotaInfo?.ebay_browse_quota?.configured && (
+              <span
+                title={`eBay Browse API Daily Quota${ebayQuotaInfo.ebay_browse_quota.reset_local_hhmm ? ` (resets ${ebayQuotaInfo.ebay_browse_quota.reset_local_hhmm} local)` : ''}`}
+                className={`px-2.5 py-1 rounded-xl border font-mono text-[11px] font-bold ${
+                  ebayQuotaInfo.ebay_browse_quota.exhausted
+                    ? 'bg-rose-950/80 border-rose-600 text-rose-200'
+                    : ebayQuotaInfo.ebay_browse_quota.in_reserve
+                    ? 'bg-amber-950/80 border-amber-600 text-amber-200'
+                    : 'bg-slate-900 border-slate-700 text-sky-200'
+                }`}
+              >
+                eBay Quota: {ebayQuotaInfo.ebay_browse_quota.remaining ?? '—'} / {ebayQuotaInfo.ebay_browse_quota.limit ?? 5000}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={cf130Busy}
+              onClick={handleClear130pointCf}
+              title="Open 130point.com/sales/ in Stealth Browser to solve Cloudflare once and reuse session cookie"
+              className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-xs font-bold disabled:opacity-50"
+            >
+              {cf130Busy ? '⏳ Opening...' : '🛡️ Clear 130point CF'}
             </button>
             <button
               type="button"
@@ -22376,7 +22508,7 @@ function CardValuationSummaryStrip({ card, batchName = '', compact = false, onOp
       isRip ? `Rip Status: ${ripStatus}` : '',
     ].filter(Boolean).join('\n');
     return (
-      <div className="inline-flex flex-nowrap items-center gap-1 whitespace-nowrap text-[10px]" title={compactTipLines}>
+      <div className="flex flex-wrap items-center gap-1 min-w-0 max-w-full text-[10px]" title={compactTipLines}>
         <button
           type="button"
           onClick={(e) => {
@@ -22805,6 +22937,23 @@ function PrivateApiVaultPanel({ skin, pushNotification }) {
           <div className="text-[10.5px] text-slate-400 flex justify-between">
             <span>Hydrogen / Flash deep-comp grounding</span>
             <span className="font-mono text-emerald-300">{(gemQuota.remaining ?? 5000).toLocaleString()} left</span>
+          </div>
+        </div>
+
+        <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-bold text-sky-300">🛒 eBay Browse API Daily Quota</span>
+            <span className="font-mono text-white font-bold">
+              {statusData.ebay_browse_quota?.remaining != null
+                ? `${Number(statusData.ebay_browse_quota.remaining).toLocaleString()} / ${Number(statusData.ebay_browse_quota.limit || 5000).toLocaleString()} left`
+                : '5,000 / day'}
+            </span>
+          </div>
+          <div className="text-[10.5px] text-slate-400 flex justify-between">
+            <span>Active BIN floor &amp; supply checks (Reserve: {statusData.ebay_browse_quota?.reserve ?? 150})</span>
+            <span className="font-mono text-amber-300">
+              {statusData.ebay_browse_quota?.reset_local_hhmm ? `Resets ${statusData.ebay_browse_quota.reset_local_hhmm} local` : ''}
+            </span>
           </div>
         </div>
       </div>
@@ -24791,28 +24940,95 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
             {/* SITES & SEARCH TERMS USED + CROSS-CHECK LINKS */}
             {(drawerXLinks.length > 0 || drawerSitesQ.length > 0) && (
               <div className="space-y-2 pt-1 border-t border-slate-800">
-                {drawerXLinks.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] bg-slate-950/80 border border-slate-800 rounded-xl px-2.5 py-2">
-                    <span className="font-bold text-slate-400 mr-1">Cross-Check On:</span>
-                    {drawerXLinks.map((lk, idx) => (
-                      <React.Fragment key={lk.id || lk.label || idx}>
-                        {idx > 0 && <span className="text-slate-600">•</span>}
-                        <a href={lk.url} target="_blank" rel="noopener noreferrer" className="text-sky-300 hover:underline font-semibold" title={lk.query || lk.url}>
-                          {lk.label} ↗
-                        </a>
-                      </React.Fragment>
-                    ))}
+                {drawerXLinks.length > 0 && (() => {
+                  const dCcQuery = audit?.cross_check_query || drawerProv.cross_check_query || drawerXLinks[0]?.query || '';
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] bg-slate-950/80 border border-slate-800 rounded-xl px-2.5 py-2">
+                      <span className="font-bold text-slate-400 mr-1">Cross-Check On:</span>
+                      {drawerXLinks.map((lk, idx) => (
+                        <React.Fragment key={lk.id || lk.label || idx}>
+                          {idx > 0 && <span className="text-slate-600">•</span>}
+                          <a
+                            href={lk.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              if (lk.id === '130point') {
+                                const qCopy = lk.query || dCcQuery;
+                                try {
+                                  if (navigator.clipboard && navigator.clipboard.writeText) {
+                                    navigator.clipboard.writeText(qCopy).catch(() => {});
+                                  }
+                                } catch {}
+                                if (pushNotification) {
+                                  pushNotification('130point Query Copied', `📋 Copied "${qCopy}" — paste (Ctrl+V) into 130point after Cloudflare clears`, 'Market', 'info', { toastOnly: true });
+                                }
+                              }
+                            }}
+                            className="text-sky-300 hover:underline font-semibold"
+                            title={lk.query || lk.url}
+                          >
+                            {lk.label} ↗
+                          </a>
+                        </React.Fragment>
+                      ))}
+                      {dCcQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            try {
+                              if (navigator.clipboard && navigator.clipboard.writeText) {
+                                navigator.clipboard.writeText(dCcQuery).catch(() => {});
+                              }
+                            } catch {}
+                            if (pushNotification) {
+                              pushNotification('Query Copied', `📋 Copied "${dCcQuery}"`, 'Market', 'info', { toastOnly: true });
+                            }
+                          }}
+                          className="ml-auto px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-200 font-semibold"
+                        >
+                          📋 Copy Query
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+                {drawerSitesQ.some((sq) => sq && (sq.auth_error || String(sq.status || '').startsWith('401'))) && (
+                  <div className="p-2 rounded-lg bg-rose-950/60 border border-rose-500/70 text-rose-200 text-[10.5px] font-semibold">
+                    ⚠️ eBay Browse API returned 401 (OAuth/API Key Invalid) — re-save EBAY_CLIENT_ID &amp; EBAY_CLIENT_SECRET in Settings → API Keys.
                   </div>
                 )}
                 {drawerSitesQ.length > 0 && (
                   <div className="space-y-1">
-                    <div className="font-bold text-slate-300 text-[11px]">🔍 Sites &amp; Search Terms Used</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-300 text-[11px]">🔍 Sites &amp; Search Terms Used</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          fetch(`${NODE_API_BASE}/valuation/clear-130point-cf`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({}),
+                          })
+                            .then((r) => r.json())
+                            .then((res) => {
+                              if (pushNotification) {
+                                pushNotification('130point CF Clearance', res?.message || 'Stealth Browser opened for 130point.com/sales/.', 'Valuation', 'info', { toastOnly: true });
+                              }
+                            })
+                            .catch(() => {});
+                        }}
+                        className="px-2 py-0.5 rounded bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[10px] font-bold"
+                      >
+                        🛡️ Clear 130point CF
+                      </button>
+                    </div>
                     <div className="space-y-1">
                       {drawerSitesQ.map((sq, idx) => (
                         <div key={`${sq.site || idx}-${idx}`} className="p-2 rounded-lg bg-slate-950/80 border border-slate-800 text-[10.5px] space-y-0.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-bold text-slate-200">{sq.site}</span>
-                            <span className="font-mono text-[10px] text-slate-400">{sq.status} • raw:{sq.raw_count ?? 0} acc:{sq.accepted_count ?? 0} vet:{sq.vetoed_count ?? 0}</span>
+                            <span className="font-mono text-[10px] text-slate-400">{sq.error_detail || sq.status} • raw:{sq.raw_count ?? 0} acc:{sq.accepted_count ?? 0} vet:{sq.vetoed_count ?? 0}</span>
                           </div>
                           {Array.isArray(sq.queries_used) && sq.queries_used.length > 0 && (
                             <div className="font-mono text-[10px] text-sky-300/90 break-all">{sq.queries_used.join(' | ')}</div>
@@ -30091,27 +30307,27 @@ function App() {
   const colWidths = batchCols.widths;
   const setColWidths = batchCols.setColWidths;
 
-  const invCols = useResizableColumns('tabulas.colWidths.inventory.v2', {
+  const invCols = useResizableColumns('tabulas.colWidths.inventory.v3', {
     sel: 42,
     sku: 148,
-    status: 96,
-    hold: 124,
-    set: 150,
-    subset: 135,
-    card_num: 64,
-    player: 140,
-    team: 105,
-    print_run: 66,
-    attrs: 96,
-    copy: 56,
-    centering: 84,
-    grade: 105,
-    raw: 74,
-    min: 74,
-    sale: 112,
-    mailing: 86,
-    action: 132,
-    print_label: 82,
+    status: 102,
+    hold: 132,
+    set: 225,
+    subset: 180,
+    card_num: 70,
+    player: 170,
+    team: 145,
+    print_run: 72,
+    attrs: 110,
+    copy: 58,
+    centering: 92,
+    grade: 112,
+    raw: 84,
+    min: 84,
+    sale: 118,
+    mailing: 96,
+    action: 195,
+    print_label: 90,
   }, INV_FLAT_AUTOFIT_SPECS);
 
   const updateScanStagingLayout = useCallback((updater) => {
@@ -30943,10 +31159,16 @@ function App() {
   const [planPreview, setPlanPreview] = useState(null);
   const [plansByMode, setPlansByMode] = useState(null);
   const [planPreviewLoading, setPlanPreviewLoading] = useState(false);
-  const [subsetCleanupModal, setSubsetCleanupModal] = useState(null);
+  const [subsetCleanupData, setSubsetCleanupData] = useState(null);
   const [subsetCleanupLoading, setSubsetCleanupLoading] = useState(false);
   const [subsetCleanupApplying, setSubsetCleanupApplying] = useState(false);
   const [subsetCleanupSelected, setSubsetCleanupSelected] = useState({});
+  const [subsetCleanupSetFilter, setSubsetCleanupSetFilter] = useState('All');
+  const [subsetCleanupSearch, setSubsetCleanupSearch] = useState('');
+  const [subsetCleanupScopeMode, setSubsetCleanupScopeMode] = useState('all');
+  const [subsetCleanupScopeSet, setSubsetCleanupScopeSet] = useState('');
+  const [subsetCleanupLatestTs, setSubsetCleanupLatestTs] = useState('');
+  const [subsetCleanupNotice, setSubsetCleanupNotice] = useState('');
   const [planPreviewMode, setPlanPreviewMode] = useState('checklist_only');
   const [showMaintenanceWidget, setShowMaintenanceWidget] = useState(false);
   const [devAuditData, setDevAuditData] = useState(null);
@@ -31073,11 +31295,18 @@ function App() {
   const [lastLogsSyncedAt, setLastLogsSyncedAt] = useState('');
   const syncLogsNowRef = useRef(false);
 
-  const [attrAuditModalOpen, setAttrAuditModalOpen] = useState(false);
   const [attrAuditLoading, setAttrAuditLoading] = useState(false);
   const [attrAuditApplying, setAttrAuditApplying] = useState(false);
   const [attrAuditData, setAttrAuditData] = useState(null);
   const [attrAuditSelectedSkus, setAttrAuditSelectedSkus] = useState({});
+  const [attrAuditScopeMode, setAttrAuditScopeMode] = useState('all');
+  const [attrAuditScopeSet, setAttrAuditScopeSet] = useState('');
+  const [attrAuditSetFilter, setAttrAuditSetFilter] = useState('All');
+  const [attrAuditTypeFilter, setAttrAuditTypeFilter] = useState('All');
+  const [attrAuditSearch, setAttrAuditSearch] = useState('');
+  const [attrAuditLatestTs, setAttrAuditLatestTs] = useState('');
+  const [attrAuditNotice, setAttrAuditNotice] = useState('');
+  const seenCompletedBgTasksRef = useRef(new Set());
 
   const [deviationModal, setDeviationModal] = useState(null);
   const [deviationNote, setDeviationNote] = useState('');
@@ -31116,27 +31345,114 @@ function App() {
       });
   };
 
-  const openAttrAuditModal = () => {
-    setAttrAuditModalOpen(true);
-    setAttrAuditLoading(true);
-    setAttrAuditData(null);
-    fetch(`${NODE_API_BASE}/inventory/audit-attributes`, {
+  const fetchLatestAttributeAudit = useCallback(() => {
+    return fetch(`${NODE_API_BASE}/inventory/audit-attributes/latest`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.has_result && res.result) {
+          setAttrAuditData(res.result);
+          setAttrAuditLatestTs(res.generated_at_utc || res.result.generated_at_utc || '');
+          const sel = {};
+          for (const m of (res.result.mismatches || [])) {
+            if (m?.sku) sel[m.sku] = true;
+          }
+          setAttrAuditSelectedSkus(sel);
+        }
+        return res;
+      })
+      .catch(() => null);
+  }, []);
+
+  const fetchLatestSubsetCleanup = useCallback(() => {
+    return fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets/latest`)
+      .then((r) => r.json())
+      .then((res) => {
+        if (res && res.has_result && res.result) {
+          setSubsetCleanupData(res.result);
+          setSubsetCleanupLatestTs(res.generated_at_utc || res.result.generated_at_utc || '');
+          const initSel = {};
+          for (const d of (res.result.diffs || [])) {
+            if (d?.set_name && d?.old_subset) {
+              initSel[`${d.set_name}::${d.old_subset}`] = Number(d.checklist_rows_affected || 0) > 0;
+            }
+          }
+          setSubsetCleanupSelected(initSel);
+        }
+        return res;
+      })
+      .catch(() => null);
+  }, []);
+
+  useEffect(() => {
+    fetchLatestAttributeAudit();
+    fetchLatestSubsetCleanup();
+  }, [fetchLatestAttributeAudit, fetchLatestSubsetCleanup]);
+
+  const handleCancelBackgroundTask = useCallback((taskId) => {
+    if (!taskId) return;
+    fetch(`${NODE_API_BASE}/maintenance/task/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dry_run: true, apply_fixes: false }),
+      body: JSON.stringify({ task_id: taskId }),
     })
       .then((r) => r.json())
       .then((res) => {
-        setAttrAuditData(res || {});
-        const sel = {};
-        for (const m of (res?.mismatches || [])) {
-          if (m?.sku) sel[m.sku] = true;
+        if (res?.cancelled) {
+          pushNotification('Task Cancelled', 'Background task cancellation requested.', 'Monitor', 'warning', { toastOnly: true });
         }
-        setAttrAuditSelectedSkus(sel);
+      })
+      .catch(() => {});
+  }, [pushNotification]);
+
+  const runAttributeAuditDryRun = useCallback((overrideScope = null) => {
+    const scope = overrideScope || attrAuditScopeMode;
+    const body = { dry_run: true, apply_fixes: false, async_mode: true };
+    if (scope === 'filtered') {
+      if (invSetFilter && invSetFilter !== 'All') body.set_names = [invSetFilter];
+      if (invSearch && invSearch.trim()) body.search_query = invSearch.trim();
+    } else if (scope === 'sets' && attrAuditScopeSet) {
+      body.set_names = [attrAuditScopeSet];
+    }
+    setAttrAuditLoading(true);
+    setAttrAuditNotice('');
+    fetch(`${NODE_API_BASE}/inventory/audit-attributes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running) {
+          setAttrAuditNotice(res?.message || 'Checklist Attribute Audit is already running in background.');
+          pushNotification('Audit Already Running', res?.message || 'Checklist Attribute Audit is already running.', 'Inventory', 'info', { toastOnly: true });
+          return;
+        }
+        if (res?.async_mode) {
+          setAttrAuditNotice('Scanning inventory in background — live progress is visible in Live Monitor.');
+          pushNotification('Attribute Audit Started', 'Running O(1) checklist attribute audit in background.', 'Inventory', 'info', { toastOnly: true });
+          return;
+        }
+        if (res && (res.ok || res.success)) {
+          setAttrAuditData(res);
+          setAttrAuditLatestTs(res.generated_at_utc || '');
+          const sel = {};
+          for (const m of (res.mismatches || [])) {
+            if (m?.sku) sel[m.sku] = true;
+          }
+          setAttrAuditSelectedSkus(sel);
+        }
       })
       .catch((e) => pushNotification('Attribute Audit Error', e?.message || 'Could not audit attributes.', 'Inventory', 'error'))
       .finally(() => setAttrAuditLoading(false));
-  };
+  }, [attrAuditScopeMode, attrAuditScopeSet, invSetFilter, invSearch, pushNotification]);
+
+  const openAttributeAuditWorkspace = useCallback((runNow = false) => {
+    setActivePage('attribute_audit');
+    fetchLatestAttributeAudit();
+    if (runNow) {
+      runAttributeAuditDryRun();
+    }
+  }, [fetchLatestAttributeAudit, runAttributeAuditDryRun]);
 
   const applyAttrAuditFixes = (allMismatches = false) => {
     const skusToFix = allMismatches
@@ -31147,10 +31463,18 @@ function App() {
     fetch(`${NODE_API_BASE}/inventory/audit-attributes`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dry_run: false, apply_fixes: true, skus: skusToFix }),
+      body: JSON.stringify({ dry_run: false, apply_fixes: true, async_mode: true, skus: skusToFix }),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running) {
+          pushNotification('Audit Apply Already Running', res?.message || 'An attribute audit job is already running.', 'Inventory', 'info', { toastOnly: true });
+          return;
+        }
+        if (res?.async_mode) {
+          pushNotification('Applying Attribute Fixes', `Syncing ${skusToFix.length} SKU(s) in background...`, 'Inventory', 'info', { toastOnly: true });
+          return;
+        }
         if (res && (res.ok || res.success)) {
           pushNotification(
             'Checklist Attributes Synced',
@@ -31159,7 +31483,6 @@ function App() {
             'success',
             { toastOnly: true }
           );
-          setAttrAuditModalOpen(false);
           refreshAllHubData();
         } else {
           pushNotification('Attribute Sync Failed', res?.error || 'Could not apply attribute fixes.', 'Inventory', 'error');
@@ -31167,6 +31490,110 @@ function App() {
       })
       .catch((e) => pushNotification('Attribute Sync Error', e?.message || 'Network error', 'Inventory', 'error'))
       .finally(() => setAttrAuditApplying(false));
+  };
+
+  const keepAsManualOverride = (mm) => {
+    if (!mm?.sku) return;
+    const noteIn = window.prompt(`Optional Manual Override note for SKU ${mm.sku}:`, 'Confirmed manual attribute override') ?? '';
+    const updatedInv = inventory.map((row) => {
+      if (String(row.SKU || '').trim() !== String(mm.sku).trim()) return row;
+      return {
+        ...row,
+        Manual_Attr_Override: 'True',
+        Manual_Attr_Override_Fields: Object.keys(mm.diffs || {}).join(','),
+        Manual_Attr_Override_Note: noteIn.trim() || 'Manual override via Attribute Audit',
+      };
+    });
+    persistInventoryToDisk(updatedInv, `Manual Override SKU ${mm.sku}`);
+    setAttrAuditData((prev) => {
+      if (!prev) return prev;
+      const nextList = (prev.mismatches || []).filter((x) => x.sku !== mm.sku);
+      return { ...prev, mismatches: nextList, mismatch_count: nextList.length };
+    });
+    setAttrAuditSelectedSkus((prev) => {
+      const next = { ...prev };
+      delete next[mm.sku];
+      return next;
+    });
+  };
+
+  const runSubsetCleanupScan = useCallback((overrideSets = null) => {
+    const setsArg = overrideSets || (subsetCleanupScopeMode === 'sets' && subsetCleanupScopeSet ? [subsetCleanupScopeSet] : null);
+    setSubsetCleanupLoading(true);
+    setSubsetCleanupNotice('');
+    fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: true, async_mode: true, set_names: setsArg }),
+    })
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running) {
+          setSubsetCleanupNotice(res?.message || 'Redundant Subset Prefix Cleanup is already running.');
+          pushNotification('Subset Scan Already Running', res?.message || 'Subset cleanup scan is already running.', 'Checklist', 'info', { toastOnly: true });
+          return;
+        }
+        if (res?.async_mode) {
+          setSubsetCleanupNotice('Scanning checklists in background — live progress is visible in Live Monitor.');
+          pushNotification('Subset Cleanup Scan Started', 'Scanning set checklists in background...', 'Checklist', 'info', { toastOnly: true });
+          return;
+        }
+        if (res && (res.ok || res.success)) {
+          setSubsetCleanupData(res);
+          setSubsetCleanupLatestTs(res.generated_at_utc || '');
+          const initSel = {};
+          (res.diffs || []).forEach((d) => {
+            initSel[`${d.set_name}::${d.old_subset}`] = d.checklist_rows_affected > 0;
+          });
+          setSubsetCleanupSelected(initSel);
+        }
+      })
+      .catch((e) => pushNotification('Subset Cleanup Error', e?.message || 'Request failed.', 'Checklist', 'error'))
+      .finally(() => setSubsetCleanupLoading(false));
+  }, [subsetCleanupScopeMode, subsetCleanupScopeSet, pushNotification]);
+
+  const openRedundantSubsetsWorkspace = useCallback((runNow = false, overrideSets = null) => {
+    setActivePage('redundant_subsets');
+    fetchLatestSubsetCleanup();
+    if (runNow) {
+      runSubsetCleanupScan(overrideSets);
+    }
+  }, [fetchLatestSubsetCleanup, runSubsetCleanupScan]);
+
+  const applySubsetCleanupSelected = () => {
+    const pairs = (subsetCleanupData?.diffs || [])
+      .filter((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`])
+      .map((d) => ({ set_name: d.set_name, old_subset: d.old_subset }));
+    if (pairs.length === 0 || subsetCleanupApplying) return;
+    setSubsetCleanupApplying(true);
+    fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run: false, async_mode: true, selected_pairs: pairs, sync_inventory_and_refs: true }),
+    })
+      .then((r) => r.json().then((res) => ({ status: r.status, res })))
+      .then(({ status, res }) => {
+        if (status === 409 || res?.already_running) {
+          pushNotification('Subset Cleanup Already Running', res?.message || 'Subset cleanup job is already running.', 'Checklist', 'info', { toastOnly: true });
+          return;
+        }
+        if (res?.async_mode) {
+          pushNotification('Applying Subset Cleanup', `Cleaning ${pairs.length} subset prefix(es) in background...`, 'Checklist', 'info', { toastOnly: true });
+          return;
+        }
+        if (!res || res.ok === false) {
+          pushNotification('Subset Cleanup Failed', res?.error || 'Apply failed.', 'Checklist', 'error');
+          return;
+        }
+        pushNotification(
+          'Subset Prefixes Cleaned',
+          `Updated ${res.total_checklist_rows || 0} checklist row(s), ${(res.fixed_skus || []).length} inventory SKU(s), and ${res.renamed_ref_images || 0} ref image(s).`,
+          'Checklist',
+          'success'
+        );
+      })
+      .catch((e) => pushNotification('Subset Cleanup Error', e?.message || 'Apply failed.', 'Checklist', 'error'))
+      .finally(() => setSubsetCleanupApplying(false));
   };
 
   const runRawOriginalsMigration = (applyChanges) => {
@@ -33406,7 +33833,41 @@ function App() {
           setLiveLanes(d.lanes);
           setLiveLogs(d.logs || {});
           setLiveInlineTasks(Array.isArray(d.inline_tasks) ? d.inline_tasks : []);
-          setRecentBackgroundTasks(Array.isArray(d.recent_background_tasks) ? d.recent_background_tasks : []);
+          const nextRecentBg = Array.isArray(d.recent_background_tasks) ? d.recent_background_tasks : [];
+          setRecentBackgroundTasks(nextRecentBg);
+          for (const rt of nextRecentBg) {
+            if (!rt || String(rt.status || '').toUpperCase() !== 'COMPLETED') continue;
+            const rid = String(rt.run_id || rt.task_id || '');
+            if (!rid || seenCompletedBgTasksRef.current.has(rid)) continue;
+            seenCompletedBgTasksRef.current.add(rid);
+            if (!isBaselineSeed) {
+              if (rt.job_type === 'audit_attributes') {
+                fetchLatestAttributeAudit().then((latestRes) => {
+                  const mmCnt = latestRes?.result?.mismatch_count ?? 0;
+                  pushNotification(
+                    'Attribute Audit Complete',
+                    `Click to open Review Workspace (${mmCnt} mismatch(es) found).`,
+                    'Inventory',
+                    mmCnt > 0 ? 'warning' : 'success',
+                    { targetPage: 'attribute_audit' }
+                  );
+                });
+                if (String(rt.title || '').includes('Apply')) refreshAllHubData();
+              } else if (rt.job_type === 'cleanup_redundant_subsets') {
+                fetchLatestSubsetCleanup().then((latestRes) => {
+                  const dCnt = latestRes?.result?.total_diffs ?? 0;
+                  pushNotification(
+                    'Subset Cleanup Scan Complete',
+                    `Click to open Review Workspace (${dCnt} redundant subset diff(s)).`,
+                    'Checklist',
+                    dCnt > 0 ? 'warning' : 'success',
+                    { targetPage: 'redundant_subsets' }
+                  );
+                });
+                if (String(rt.title || '').includes('Apply')) refreshAllHubData();
+              }
+            }
+          }
           if (Array.isArray(d.resumable_checkpoints)) {
             setResumableCheckpoints(filterDismissedCheckpoints(d.resumable_checkpoints));
           }
@@ -34433,7 +34894,7 @@ function App() {
 
   const [invPrintLabelFilter, setInvPrintLabelFilter] = useState('All');
   const [invViewMode, setInvViewMode] = useState('stacks');
-  const invStackCols = useAutoFitColumns(INV_STACK_AUTOFIT_SPECS, null, `${activePage}:${invViewMode}`);
+  const invStackCols = useResizableColumns('tabulas.colWidths.invStacks.v2', DEFAULT_INV_STACK_COL_WIDTHS, INV_STACK_AUTOFIT_SPECS);
   const [expandedInvStacks, setExpandedInvStacks] = useState({});
   const [invDuplicatesOnly, setInvDuplicatesOnly] = useState(false);
 
@@ -35752,6 +36213,53 @@ function App() {
                 })}
               </div>
 
+              {(() => {
+                const queuedWorkerEntries = [];
+                Object.entries(liveLanes || {}).forEach(([lk, st]) => {
+                  const qArr = Array.isArray(st?.queued_jobs) ? st.queued_jobs : [];
+                  qArr.forEach((qi, qIdx) => {
+                    queuedWorkerEntries.push({ lane: lk, idx: qIdx + 1, item: qi });
+                  });
+                });
+                if (queuedWorkerEntries.length === 0) return null;
+                return (
+                  <div className="rounded-xl bg-slate-950/85 border border-sky-700/60 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wide text-sky-300">
+                        ⏳ Queued Worker &amp; Valuation Pipeline ({queuedWorkerEntries.length})
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {queuedWorkerEntries.map(({ lane, idx, item }) => (
+                        <div key={`${lane}-${item.queue_id || idx}`} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs">
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="font-mono text-sky-300 font-bold">#{idx}</span>
+                            <span className="text-slate-200 font-semibold truncate">{item.title || item.job_type}</span>
+                            <span className="font-mono text-[10px] text-slate-400">({lane})</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              fetch(`${NODE_API_BASE}/jobs/queue/remove`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ lane, queueId: item.queue_id }),
+                              })
+                                .then((r) => r.json())
+                                .then((res) => { if (res?.lanes) syncLanesPayload(res.lanes); })
+                                .catch(() => {});
+                            }}
+                            className="px-2 py-0.5 rounded bg-rose-950 hover:bg-rose-800 border border-rose-700 text-rose-200 text-[10.5px] font-bold shrink-0"
+                          >
+                            ✖ Cancel / Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* 3. FULL-PAGE DETAILED BATTING ORDER */}
               <div className="rounded-xl bg-slate-950/85 border border-slate-800 p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -36318,7 +36826,7 @@ function App() {
             const elapsedSec = getLaneElapsedSec(t);
             const curLabel = t.current_set || t.current_item || t.detail || '';
             const widthCls = layoutMode === 'running_row' ? 'flex-1 min-w-[260px]' : 'w-full';
-            const canStop = Boolean(t.stoppable || t.job_type === 'release_date_sync');
+            const canStop = Boolean(t.cancellable || t.stoppable || t.job_type === 'release_date_sync' || (isBgTask && String(t.status || '').toUpperCase() === 'RUNNING'));
             return (
               <div
                 key={tid}
@@ -36373,11 +36881,15 @@ function App() {
                         disabled={Boolean(lanePendingAction[tid])}
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleStopLane(null, { task_id: tid, job_id: t.job_id || '', job_type: t.job_type || '' });
+                          if (t.cancellable || t.job_type === 'audit_attributes' || t.job_type === 'cleanup_redundant_subsets') {
+                            handleCancelBackgroundTask(t.run_id || tid);
+                          } else {
+                            handleStopLane(null, { task_id: tid, job_id: t.job_id || '', job_type: t.job_type || '' });
+                          }
                         }}
                         className="px-2 py-0.5 rounded bg-rose-900/90 text-rose-100 hover:bg-rose-700 disabled:opacity-60 font-bold shrink-0"
                       >
-                        {lanePendingAction[tid] === 'stopping' ? '⏳ Saving checkpoint...' : 'Stop'}
+                        {lanePendingAction[tid] === 'stopping' ? '⏳ Saving checkpoint...' : '⏹ Stop / Cancel'}
                       </button>
                     )}
                   </div>
@@ -37451,6 +37963,19 @@ function App() {
                               className={`font-mono text-[10px] shrink-0 ${isPausedInlineTop ? 'text-slate-300' : 'text-cyan-300'}`}
                             />
                           </button>
+                          {(isRunningInlineTop && (t.cancellable || t.job_type === 'audit_attributes' || t.job_type === 'cleanup_redundant_subsets')) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCancelBackgroundTask(t.run_id || t.task_id || pillKey);
+                              }}
+                              title="Cancel running background task"
+                              className="pr-2 pl-1 py-1 text-rose-300 hover:text-rose-100 text-[10px] font-bold shrink-0"
+                            >
+                              ⏹
+                            </button>
+                          )}
                           {!isRunningInlineTop && (
                             <button
                               type="button"
@@ -41405,12 +41930,22 @@ function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={openAttrAuditModal}
-                      title="Scan non-overridden inventory SKUs against checklists using Card Number as primary anchor and fix stale Auto/Relic/Print Run mismatches"
+                      onClick={() => openAttributeAuditWorkspace(false)}
+                      title="Open dedicated Checklist Attribute Audit Workspace"
                       className="px-2.5 py-1.5 rounded-xl bg-teal-950/80 hover:bg-teal-900 border border-teal-700 text-teal-200 font-bold text-xs"
                     >
                       🔍 Audit Attributes vs Checklist
                     </button>
+                    {attrAuditData && (
+                      <button
+                        type="button"
+                        onClick={() => openAttributeAuditWorkspace(false)}
+                        title="Open latest Checklist Attribute Audit results"
+                        className="px-2.5 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 font-bold text-xs"
+                      >
+                        📋 Review Last Audit ({attrAuditData.mismatch_count ?? 0})
+                      </button>
+                    )}
                     <button
                       onClick={() => {
                         if (selectedInvSkus.length === 0) return;
@@ -41608,16 +42143,14 @@ function App() {
                         </button>
                       </>
                     )}
-                    {invViewMode === 'flat' && (
-                      <button
-                        type="button"
-                        onClick={invCols.resetAllColumns}
-                        title="Reset inventory table column widths to defaults"
-                        className="ml-auto px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
-                      >
-                        ↔ Reset Widths
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={invViewMode === 'stacks' ? invStackCols.resetAllColumns : invCols.resetAllColumns}
+                      title="Reset inventory table column widths to defaults"
+                      className="ml-auto px-2.5 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-300"
+                    >
+                      ↔ Reset Widths
+                    </button>
                   </div>
                 </div>
 
@@ -41649,18 +42182,18 @@ function App() {
                         </colgroup>
                         <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
                           <tr>
-                            <th className="p-1.5 whitespace-nowrap">Sel</th>
-                            <th className="p-1.5 whitespace-nowrap">Qty</th>
-                            <th className="p-1.5 truncate" title="Set">Set</th>
-                            <th className="p-1.5 truncate" title="Subset / Parallel">Subset / Parallel</th>
-                            <th className="p-1.5 whitespace-nowrap">Card #</th>
-                            <th className="p-1.5 truncate" title="Player">Player</th>
-                            <th className="p-1.5 truncate" title="Team">Team</th>
-                            <th className="p-1.5 whitespace-nowrap" title="SKU Range / Summary">SKU Range</th>
-                            <th className="p-1.5 whitespace-nowrap" title="Top PSA / BGS">Top PSA / BGS</th>
-                            <th className="p-1.5 whitespace-nowrap" title="Status & Hold Summary">Status</th>
-                            <th className="p-1.5 whitespace-nowrap" title="Pricing & Valuation">Pricing &amp; Valuation</th>
-                            <th className="p-1.5 text-right whitespace-nowrap">Actions</th>
+                            <ResizableTh colKey="sel" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5">Sel</ResizableTh>
+                            <ResizableTh colKey="qty" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5">Qty</ResizableTh>
+                            <ResizableTh colKey="set" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Set">Set</ResizableTh>
+                            <ResizableTh colKey="subset" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Subset / Parallel">Subset / Parallel</ResizableTh>
+                            <ResizableTh colKey="card_num" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5">Card #</ResizableTh>
+                            <ResizableTh colKey="player" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Player">Player</ResizableTh>
+                            <ResizableTh colKey="team" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Team">Team</ResizableTh>
+                            <ResizableTh colKey="sku_range" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="SKU Range / Summary">SKU Range</ResizableTh>
+                            <ResizableTh colKey="grade" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Top PSA / BGS">Top PSA / BGS</ResizableTh>
+                            <ResizableTh colKey="status" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Status & Hold Summary">Status</ResizableTh>
+                            <ResizableTh colKey="pricing" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5" title="Pricing & Valuation">Pricing &amp; Valuation</ResizableTh>
+                            <ResizableTh colKey="actions" widths={invStackCols.widths} onStartResize={invStackCols.startResize} onResetCol={invStackCols.resetColumn} className="p-1.5 text-right">Actions</ResizableTh>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/70">
@@ -41713,21 +42246,21 @@ function App() {
                                       <span>×{grp.qty}</span>
                                     </span>
                                   </td>
-                                  <td className="p-1.5 text-slate-200 truncate" title={grp.set || ''}>{grp.set}</td>
-                                  <td className="p-1.5 truncate" title={`${grp.subset || ''}${grp.printRun ? ` /${String(grp.printRun).replace(/^[/]/, '')}` : ''}`}>
+                                  <td className="p-1.5 text-slate-200 overflow-hidden truncate" title={grp.set || ''}>{grp.set}</td>
+                                  <td className="p-1.5 overflow-hidden truncate" title={`${grp.subset || ''}${grp.printRun ? ` /${String(grp.printRun).replace(/^[/]/, '')}` : ''}`}>
                                     <span className="font-semibold text-white">{grp.subset}</span>
                                     {grp.printRun && (
                                       <span className="ml-1.5 font-mono text-[10.5px] text-amber-300">/{String(grp.printRun).replace(/^[/]/, '')}</span>
                                     )}
                                   </td>
-                                  <td className="p-1.5 font-mono text-sky-300 whitespace-nowrap">#{grp.cardNumber || '—'}</td>
+                                  <td className="p-1.5 font-mono text-sky-300 whitespace-nowrap overflow-hidden truncate">#{grp.cardNumber || '—'}</td>
                                   <td className="p-1.5 font-bold text-white overflow-hidden" title={grp.player || ''}>
                                     <div className="flex items-center gap-1.5 min-w-0">
                                       <span className="truncate">{grp.player}</span>
                                       {grp.attributes && <AttributeBadges attributesStr={grp.attributes} glossary={chkData.glossary} />}
                                     </div>
                                   </td>
-                                  <td className="p-1.5 text-slate-300 truncate" title={grp.team || '—'}>{grp.team || '—'}</td>
+                                  <td className="p-1.5 text-slate-300 overflow-hidden truncate" title={grp.team || '—'}>{grp.team || '—'}</td>
                                   <td className="p-1.5 font-mono text-[11px] text-sky-400 truncate" title={grp.skuSummary || ''}>{grp.skuSummary}</td>
                                   <td className="p-1.5 font-mono text-slate-200">
                                     <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
@@ -41783,47 +42316,51 @@ function App() {
                                       )}
                                     </div>
                                   </td>
-                                  <td className="p-1.5 font-mono text-[11px]" onClick={(e) => e.stopPropagation()}>
-                                    <div className="inline-flex flex-nowrap items-center gap-1.5 whitespace-nowrap">
-                                      {clCardKey ? (
-                                        <>
-                                          <input
-                                            type="number"
-                                            step="0.25"
-                                            title="Unit Raw Price ($) across stack"
-                                            value={grp.unitRawPrice}
-                                            onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Raw_Price', e.target.value)}
-                                            className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200"
-                                          />
-                                          <input
-                                            type="number"
-                                            step="0.25"
-                                            title="Unit Sale Price ($) across stack"
-                                            value={grp.unitSalePrice}
-                                            onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Rec_Sale_Price', e.target.value)}
-                                            className="w-14 bg-slate-950 border border-emerald-700/70 rounded px-1 py-0.5 text-emerald-300 font-bold"
-                                          />
-                                        </>
-                                      ) : (
-                                        <span className="text-slate-300">
-                                          Raw {fmtCurrency(grp.unitRawPrice)} • Sale <span className="text-emerald-300 font-bold">{fmtCurrency(grp.unitSalePrice)}</span>
+                                  <td className="p-1.5 font-mono text-[11px] overflow-hidden" onClick={(e) => e.stopPropagation()}>
+                                    <div className="flex flex-col gap-1 min-w-0">
+                                      <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap">
+                                        {clCardKey ? (
+                                          <>
+                                            <input
+                                              type="number"
+                                              step="0.25"
+                                              title="Unit Raw Price ($) across stack"
+                                              value={grp.unitRawPrice}
+                                              onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Raw_Price', e.target.value)}
+                                              className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200 shrink-0"
+                                            />
+                                            <input
+                                              type="number"
+                                              step="0.25"
+                                              title="Unit Sale Price ($) across stack"
+                                              value={grp.unitSalePrice}
+                                              onChange={(e) => updateUnifiedCardLevelInline(clCardKey, 'Unit_Rec_Sale_Price', e.target.value)}
+                                              className="w-14 bg-slate-950 border border-emerald-700/70 rounded px-1 py-0.5 text-emerald-300 font-bold shrink-0"
+                                            />
+                                          </>
+                                        ) : (
+                                          <span className="text-slate-300 truncate">
+                                            Raw {fmtCurrency(grp.unitRawPrice)} • Sale <span className="text-emerald-300 font-bold">{fmtCurrency(grp.unitSalePrice)}</span>
+                                          </span>
+                                        )}
+                                        <span className="text-emerald-400 font-bold shrink-0" title="Total sellable/in-stock stack valuation">
+                                          Σ {fmtCurrency(grp.totalSaleVal)}
                                         </span>
-                                      )}
-                                      <span className="text-emerald-400 font-bold" title="Total sellable/in-stock stack valuation">
-                                        Σ {fmtCurrency(grp.totalSaleVal)}
-                                      </span>
+                                      </div>
                                       {grp.members?.[0] && (
-                                        <CardValuationSummaryStrip
-                                          card={grp.members[0]}
-                                          compact
-                                          onOpenAudit={handleOpenCompAudit}
-                                          onToggleRipStatus={handleToggleCardRipStatus}
-                                        />
+                                        <div className="min-w-0 overflow-hidden">
+                                          <CardValuationSummaryStrip
+                                            card={grp.members[0]}
+                                            compact
+                                            onOpenAudit={handleOpenCompAudit}
+                                            onToggleRipStatus={handleToggleCardRipStatus}
+                                          />
+                                        </div>
                                       )}
                                     </div>
                                   </td>
-                                  <td className="p-1.5 text-right" onClick={(e) => e.stopPropagation()}>
-                                    <div className="inline-flex items-center gap-1">
+                                  <td className="p-1.5 text-right whitespace-nowrap shrink-0" onClick={(e) => e.stopPropagation()}>
+                                    <div className="inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                                       <button
                                         type="button"
                                         onClick={() => openInventoryEditorForSkus(memberSkus, 'individual')}
@@ -43394,7 +43931,456 @@ function App() {
             })()}
 
             {/* 6. CHECKLIST BUILDER (TRACKED SETS QUEUE) */}
-            {activePage === 'checklist_builder' && (() => {
+            {activePage === 'attribute_audit' && (() => {
+            const rawMismatches = Array.isArray(attrAuditData?.mismatches) ? attrAuditData.mismatches : [];
+            const activeAuditTask = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
+              (t) => t && t.job_type === 'audit_attributes' && ['RUNNING', 'STARTING'].includes(String(t.status || '').toUpperCase())
+            );
+            const setOpts = Array.from(new Set(rawMismatches.map((m) => m.set).filter(Boolean))).sort();
+            const typeOpts = ['All', 'Auto', 'Print Run / Serial', 'Relic', 'Rookie', 'Subset', 'Player/Team'];
+            const qLow = attrAuditSearch.trim().toLowerCase();
+            const filteredMismatches = rawMismatches.filter((m) => {
+              if (attrAuditSetFilter !== 'All' && m.set !== attrAuditSetFilter) return false;
+              if (attrAuditTypeFilter !== 'All') {
+                const cats = Array.isArray(m.mismatch_categories) ? m.mismatch_categories : [];
+                const dKeys = Object.keys(m.diffs || {});
+                if (!cats.includes(attrAuditTypeFilter) && !dKeys.includes(attrAuditTypeFilter)) return false;
+              }
+              if (qLow) {
+                const blob = `${m.sku || ''} ${m.set || ''} ${m.subset || ''} ${m.card_number || ''} ${m.player || ''}`.toLowerCase();
+                if (!blob.includes(qLow)) return false;
+              }
+              return true;
+            });
+            const selectedFilteredCount = filteredMismatches.filter((m) => attrAuditSelectedSkus[m.sku]).length;
+            const totalSelectedCount = rawMismatches.filter((m) => attrAuditSelectedSkus[m.sku]).length;
+
+            return (
+              <div data-testid="attribute-audit-workspace" className="space-y-4 pb-16">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setActivePage('inventory')}
+                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200"
+                    >
+                      ← Back to Inventory
+                    </button>
+                    <div>
+                      <h2 className="text-lg font-extrabold text-teal-200">🔍 Checklist Attribute Audit Workspace</h2>
+                      <p className="text-xs text-slate-400">
+                        Compares non-overridden inventory SKUs against Set Checklists using Card Number as primary anchor.
+                        {attrAuditLatestTs ? ` • Last scan: ${formatLocalTimestampWithUtc(attrAuditLatestTs).local}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={attrAuditScopeMode}
+                      onChange={(e) => setAttrAuditScopeMode(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="all">Scope: All Inventory</option>
+                      <option value="filtered">Scope: Current Inventory Filters</option>
+                      <option value="sets">Scope: Specific Set</option>
+                    </select>
+                    {attrAuditScopeMode === 'sets' && (
+                      <select
+                        value={attrAuditScopeSet}
+                        onChange={(e) => setAttrAuditScopeSet(e.target.value)}
+                        className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 max-w-[220px]"
+                      >
+                        <option value="">Select Set...</option>
+                        {uniqueInvSets.map((s) => <option key={s} value={s}>{s}</option>)}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      disabled={attrAuditLoading || Boolean(activeAuditTask)}
+                      onClick={() => runAttributeAuditDryRun()}
+                      className="px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white text-xs font-bold"
+                    >
+                      {activeAuditTask || attrAuditLoading ? '⏳ Scanning...' : '🔄 Run Audit'}
+                    </button>
+                  </div>
+                </div>
+
+                {activeAuditTask && (
+                  <div className="p-3 rounded-2xl bg-teal-950/40 border border-teal-500/50 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-teal-200">
+                        ⏳ {activeAuditTask.title} ({activeAuditTask.current || 0}/{activeAuditTask.total || 0} sets • {activeAuditTask.percent || 0}%)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCancelBackgroundTask(activeAuditTask.run_id || activeAuditTask.task_id)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white text-[11px] font-bold"
+                      >
+                        ⏹ Cancel
+                      </button>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+                      <div className="h-full bg-teal-400 transition-all" style={{ width: `${activeAuditTask.percent || 0}%` }} />
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-300 truncate">{activeAuditTask.detail || 'Scanning...'}</div>
+                  </div>
+                )}
+
+                {attrAuditNotice && !activeAuditTask && (
+                  <div className="p-2.5 rounded-xl bg-sky-950/50 border border-sky-700/60 text-xs text-sky-200">{attrAuditNotice}</div>
+                )}
+
+                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3 flex flex-wrap items-center gap-2 text-xs`}>
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-300">
+                    Scanned: {attrAuditData?.scanned ?? 0}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-amber-950/70 border border-amber-700 font-mono text-amber-200">
+                    Mismatches: {rawMismatches.length}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-400">
+                    Overridden Skipped: {attrAuditData?.skipped_overridden ?? 0}
+                  </span>
+                  <select
+                    value={attrAuditSetFilter}
+                    onChange={(e) => setAttrAuditSetFilter(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-200 max-w-[220px]"
+                  >
+                    <option value="All">All Sets ({setOpts.length})</option>
+                    {setOpts.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                  <select
+                    value={attrAuditTypeFilter}
+                    onChange={(e) => setAttrAuditTypeFilter(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-200"
+                  >
+                    {typeOpts.map((tp) => <option key={tp} value={tp}>{tp === 'All' ? 'All Mismatch Types' : tp}</option>)}
+                  </select>
+                  <input
+                    value={attrAuditSearch}
+                    onChange={(e) => setAttrAuditSearch(e.target.value)}
+                    placeholder="Search SKU, player, #..."
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1 text-xs text-slate-200 min-w-[180px]"
+                  />
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttrAuditSelectedSkus((prev) => {
+                          const next = { ...prev };
+                          filteredMismatches.forEach((m) => { if (m.sku) next[m.sku] = true; });
+                          return next;
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200"
+                    >
+                      Select All Filtered ({filteredMismatches.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAttrAuditSelectedSkus({})}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                {filteredMismatches.length === 0 ? (
+                  <div className="p-8 rounded-2xl bg-emerald-950/30 border border-emerald-700/60 text-center text-emerald-200 font-semibold text-xs">
+                    {attrAuditData ? '✅ No mismatches match the current filter.' : 'Click "Run Audit" above to scan inventory attributes against checklists.'}
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-950/80">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
+                        <tr>
+                          <th className="p-2.5">Fix</th>
+                          <th className="p-2.5">SKU</th>
+                          <th className="p-2.5">Card</th>
+                          <th className="p-2.5">Field Diffs (Current → Checklist)</th>
+                          <th className="p-2.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/80">
+                        {filteredMismatches.map((m) => (
+                          <tr key={m.sku} className="hover:bg-slate-900/60">
+                            <td className="p-2.5">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(attrAuditSelectedSkus[m.sku])}
+                                onChange={(e) => setAttrAuditSelectedSkus((p) => ({ ...p, [m.sku]: e.target.checked }))}
+                              />
+                            </td>
+                            <td className="p-2.5 font-mono text-sky-300 font-bold whitespace-nowrap">{m.sku}</td>
+                            <td className="p-2.5 text-slate-200">
+                              <div className="font-semibold">{m.set} • #{m.card_number} {m.player}</div>
+                              <div className="text-[11px] text-slate-400">[{m.subset}]</div>
+                            </td>
+                            <td className="p-2.5 font-mono text-[11px] space-y-0.5">
+                              {Object.entries(m.diffs || {}).map(([fld, d]) => (
+                                <div key={fld}>
+                                  <span className="text-slate-400">{fld}:</span>{' '}
+                                  <span className="text-rose-300">{String(d.current ?? '') || '""'}</span>{' '}
+                                  &rarr;{' '}
+                                  <span className="text-emerald-300 font-bold">{String(d.checklist ?? '') || '""'}</span>
+                                </div>
+                              ))}
+                            </td>
+                            <td className="p-2.5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => keepAsManualOverride(m)}
+                                  className="px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[11px] font-bold"
+                                >
+                                  🛡️ Keep as Manual Override
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openInventoryEditorForSkus([m.sku], 'deep_dive')}
+                                  className="px-2 py-1 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[11px] font-bold"
+                                >
+                                  🔬 Deep-Dive
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {rawMismatches.length > 0 && (
+                  <div className="sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md">
+                    <span className="text-xs text-slate-300 font-semibold">
+                      Selected: <span className="text-white font-mono">{totalSelectedCount}</span> SKU(s) ({selectedFilteredCount} in current filter)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={attrAuditApplying || totalSelectedCount === 0}
+                      onClick={() => applyAttrAuditFixes(false)}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
+                    >
+                      {attrAuditApplying ? '⏳ Applying Fixes...' : `✅ Apply Selected Fixes (${totalSelectedCount})`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {activePage === 'redundant_subsets' && (() => {
+            const rawDiffs = Array.isArray(subsetCleanupData?.diffs) ? subsetCleanupData.diffs : [];
+            const activeCleanupTask = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
+              (t) => t && t.job_type === 'cleanup_redundant_subsets' && ['RUNNING', 'STARTING'].includes(String(t.status || '').toUpperCase())
+            );
+            const setOpts = Array.from(new Set(rawDiffs.map((d) => d.set_name).filter(Boolean))).sort();
+            const qLow = subsetCleanupSearch.trim().toLowerCase();
+            const filteredDiffs = rawDiffs.filter((d) => {
+              if (subsetCleanupSetFilter !== 'All' && d.set_name !== subsetCleanupSetFilter) return false;
+              if (qLow) {
+                const blob = `${d.set_name || ''} ${d.old_subset || ''} ${d.new_subset || ''}`.toLowerCase();
+                if (!blob.includes(qLow)) return false;
+              }
+              return true;
+            });
+            const selectedCount = rawDiffs.filter((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`]).length;
+
+            return (
+              <div data-testid="redundant-subsets-workspace" className="space-y-4 pb-16">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setActivePage('checklist_builder')}
+                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200"
+                    >
+                      ← Back to Checklist Builder
+                    </button>
+                    <div>
+                      <h2 className="text-lg font-extrabold text-fuchsia-200">🧹 Redundant Subset Prefix Cleanup Workspace</h2>
+                      <p className="text-xs text-slate-400">
+                        Strips redundant set-name prefixes while protecting retro insert years &amp; skipping collisions.
+                        {subsetCleanupLatestTs ? ` • Last scan: ${formatLocalTimestampWithUtc(subsetCleanupLatestTs).local}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={subsetCleanupScopeMode}
+                      onChange={(e) => setSubsetCleanupScopeMode(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="all">Scope: All Checklists</option>
+                      <option value="sets">Scope: Specific Set</option>
+                    </select>
+                    {subsetCleanupScopeMode === 'sets' && (
+                      <select
+                        value={subsetCleanupScopeSet}
+                        onChange={(e) => setSubsetCleanupScopeSet(e.target.value)}
+                        className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 max-w-[220px]"
+                      >
+                        <option value="">Select Set...</option>
+                        {uniqueInvSets.map((s) => <option key={s} value={s}>{s}</option>)}
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      disabled={subsetCleanupLoading || Boolean(activeCleanupTask)}
+                      onClick={() => runSubsetCleanupScan()}
+                      className="px-3.5 py-1.5 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-600 disabled:opacity-50 text-white text-xs font-bold"
+                    >
+                      {activeCleanupTask || subsetCleanupLoading ? '⏳ Scanning...' : '🔄 Scan Subsets'}
+                    </button>
+                  </div>
+                </div>
+
+                {activeCleanupTask && (
+                  <div className="p-3 rounded-2xl bg-fuchsia-950/40 border border-fuchsia-500/50 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-fuchsia-200">
+                        ⏳ {activeCleanupTask.title} ({activeCleanupTask.current || 0}/{activeCleanupTask.total || 0} sets • {activeCleanupTask.percent || 0}%)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCancelBackgroundTask(activeCleanupTask.run_id || activeCleanupTask.task_id)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white text-[11px] font-bold"
+                      >
+                        ⏹ Cancel
+                      </button>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+                      <div className="h-full bg-fuchsia-400 transition-all" style={{ width: `${activeCleanupTask.percent || 0}%` }} />
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-300 truncate">{activeCleanupTask.detail || 'Scanning...'}</div>
+                  </div>
+                )}
+
+                {subsetCleanupNotice && !activeCleanupTask && (
+                  <div className="p-2.5 rounded-xl bg-sky-950/50 border border-sky-700/60 text-xs text-sky-200">{subsetCleanupNotice}</div>
+                )}
+
+                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3 flex flex-wrap items-center gap-2 text-xs`}>
+                  <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-slate-200 font-semibold">
+                    Sets Affected: {subsetCleanupData?.sets_affected || 0} / {subsetCleanupData?.sets_scanned || 0}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700 text-emerald-300 font-semibold">
+                    Checklist Rows: {subsetCleanupData?.total_checklist_rows || 0}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700 text-sky-300 font-semibold">
+                    Inventory SKUs: {subsetCleanupData?.total_inventory_skus || 0}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-violet-950/70 border border-violet-700 text-violet-300 font-semibold">
+                    Batch Rows: {subsetCleanupData?.total_batch_rows || 0}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700 text-cyan-300 font-semibold">
+                    Ref Images: {subsetCleanupData?.total_ref_images || 0}
+                  </span>
+                  {(subsetCleanupData?.collisions_skipped || 0) > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700 text-amber-300 font-semibold">
+                      Collisions Skipped: {subsetCleanupData.collisions_skipped}
+                    </span>
+                  )}
+                  <select
+                    value={subsetCleanupSetFilter}
+                    onChange={(e) => setSubsetCleanupSetFilter(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-200 max-w-[220px]"
+                  >
+                    <option value="All">All Sets ({setOpts.length})</option>
+                    {setOpts.map((s) => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                  <input
+                    value={subsetCleanupSearch}
+                    onChange={(e) => setSubsetCleanupSearch(e.target.value)}
+                    placeholder="Filter set or subset..."
+                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1 text-xs text-slate-200 min-w-[180px]"
+                  />
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubsetCleanupSelected((prev) => {
+                          const next = { ...prev };
+                          filteredDiffs.forEach((d) => { next[`${d.set_name}::${d.old_subset}`] = true; });
+                          return next;
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200"
+                    >
+                      Select All Filtered ({filteredDiffs.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubsetCleanupSelected({})}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                {filteredDiffs.length === 0 ? (
+                  <div className="p-8 rounded-2xl bg-emerald-950/30 border border-emerald-700/60 text-center text-emerald-200 font-semibold text-xs">
+                    {subsetCleanupData ? '✅ All scanned checklists already have clean subset names!' : 'Click "Scan Subsets" above to check for redundant set prefixes.'}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {filteredDiffs.map((d) => {
+                      const dk = `${d.set_name}::${d.old_subset}`;
+                      const checked = Boolean(subsetCleanupSelected[dk]);
+                      return (
+                        <label
+                          key={dk}
+                          className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => setSubsetCleanupSelected((prev) => ({ ...prev, [dk]: e.target.checked }))}
+                            className="mt-0.5"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="font-bold text-slate-200 truncate">{d.set_name}</div>
+                            <div className="font-mono text-[11px] flex flex-wrap items-center gap-1.5 mt-0.5">
+                              <span className="text-rose-300 line-through">{d.old_subset}</span>
+                              <span className="text-slate-500">→</span>
+                              <span className="text-emerald-300 font-bold">{d.new_subset}</span>
+                            </div>
+                            <div className="text-[10.5px] text-slate-400 mt-1 flex flex-wrap gap-3">
+                              <span>Checklist: {d.checklist_rows_affected}</span>
+                              <span>Inventory: {d.inventory_skus_affected}</span>
+                              <span>Batches: {d.batch_rows_affected}</span>
+                              <span>Refs: {d.ref_images_affected}</span>
+                              {d.collisions_skipped > 0 && <span className="text-amber-300">Collisions Skipped: {d.collisions_skipped}</span>}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {rawDiffs.length > 0 && (
+                  <div className="sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-fuchsia-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md">
+                    <span className="text-xs text-slate-300 font-semibold">
+                      Selected: <span className="text-white font-mono">{selectedCount}</span> subset cleanup(s)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={subsetCleanupApplying || selectedCount === 0}
+                      onClick={applySubsetCleanupSelected}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
+                    >
+                      {subsetCleanupApplying ? '⏳ Applying Cleanup...' : `🧹 Apply Selected Cleanups (${selectedCount})`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {activePage === 'checklist_builder' && (() => {
               const targetCount = Object.keys(targetScraperQueueMap).length;
               const scopeLbl = selectedTrackedUrls.length > 0 ? `${targetCount} Selected` : `All ${targetCount}`;
               const todayIso = new Date().toISOString().slice(0, 10);
@@ -43560,173 +44546,23 @@ function App() {
                             const selNames = selectedTrackedUrls.length > 0
                               ? trackedSets.filter((t) => selectedTrackedUrls.includes(t.TCDB_URL)).map((t) => t.Display_Name || formatSetDisplayName(t.Folder_Name)).filter(Boolean)
                               : null;
-                            setSubsetCleanupLoading(true);
-                            fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets`, {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ dry_run: true, set_names: selNames }),
-                            })
-                              .then((r) => r.json())
-                              .then((res) => {
-                                if (!res || res.ok === false) {
-                                  pushNotification('Subset Cleanup Preview Error', res?.error || 'Failed to scan checklists.', 'Checklist', 'error');
-                                  return;
-                                }
-                                const initSel = {};
-                                (res.diffs || []).forEach((d) => {
-                                  initSel[`${d.set_name}::${d.old_subset}`] = d.checklist_rows_affected > 0;
-                                });
-                                setSubsetCleanupSelected(initSel);
-                                setSubsetCleanupModal(res);
-                              })
-                              .catch((e) => pushNotification('Subset Cleanup Error', e?.message || 'Request failed.', 'Checklist', 'error'))
-                              .finally(() => setSubsetCleanupLoading(false));
+                            openRedundantSubsetsWorkspace(true, selNames);
                           }}
                           className="px-3 py-1.5 rounded-xl bg-fuchsia-800/80 hover:bg-fuchsia-700 disabled:opacity-50 text-white font-bold text-xs border border-fuchsia-500/40"
                         >
                           {subsetCleanupLoading ? '⏳ Scanning Subsets...' : '🧹 Clean Redundant Subsets'}
                         </button>
+                        {subsetCleanupData && (
+                          <button
+                            type="button"
+                            onClick={() => openRedundantSubsetsWorkspace(false)}
+                            className="px-3 py-1.5 rounded-xl bg-amber-950/80 hover:bg-amber-900 text-amber-200 font-bold text-xs border border-amber-600/70"
+                          >
+                            🧹 Review Subset Cleanup ({subsetCleanupData.total_diffs ?? 0})
+                          </button>
+                        )}
                       </div>
                     </div>
-                    {subsetCleanupModal && (
-                      <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-                        <div className="w-full max-w-4xl max-h-[85vh] bg-slate-950 border border-fuchsia-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-                          <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-slate-900/90">
-                            <div>
-                              <h3 className="text-sm font-extrabold text-white">🧹 Redundant Subset Prefix Cleanup Preview</h3>
-                              <p className="text-[11px] text-slate-400">
-                                Strips redundant set-name prefixes while protecting retro insert years &amp; skipping collisions.
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => setSubsetCleanupModal(null)}
-                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
-                            >
-                              ✕ Close
-                            </button>
-                          </div>
-                          <div className="p-3 border-b border-slate-800 flex flex-wrap items-center gap-2 text-[11px] bg-slate-950">
-                            <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-200 font-semibold">
-                              Sets Affected: {subsetCleanupModal.sets_affected || 0} / {subsetCleanupModal.sets_scanned || 0}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700 text-emerald-300 font-semibold">
-                              Checklist Rows: {subsetCleanupModal.total_checklist_rows || 0}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700 text-sky-300 font-semibold">
-                              Inventory SKUs: {subsetCleanupModal.total_inventory_skus || 0}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-violet-950/70 border border-violet-700 text-violet-300 font-semibold">
-                              Batch Rows: {subsetCleanupModal.total_batch_rows || 0}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700 text-cyan-300 font-semibold">
-                              Ref Images: {subsetCleanupModal.total_ref_images || 0}
-                            </span>
-                            {(subsetCleanupModal.collisions_skipped || 0) > 0 && (
-                              <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700 text-amber-300 font-semibold">
-                                Collisions Skipped: {subsetCleanupModal.collisions_skipped}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex-1 overflow-y-auto p-3 space-y-1.5 text-xs">
-                            {!(subsetCleanupModal.diffs || []).length ? (
-                              <div className="p-6 text-center text-emerald-300 font-semibold">
-                                ✅ All scanned checklists already have clean subset names!
-                              </div>
-                            ) : (
-                              (subsetCleanupModal.diffs || []).map((d) => {
-                                const dk = `${d.set_name}::${d.old_subset}`;
-                                const checked = !!subsetCleanupSelected[dk];
-                                return (
-                                  <label
-                                    key={dk}
-                                    className="flex items-start gap-2.5 p-2 rounded-xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 cursor-pointer"
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      checked={checked}
-                                      onChange={(e) => setSubsetCleanupSelected((prev) => ({ ...prev, [dk]: e.target.checked }))}
-                                      className="mt-0.5"
-                                    />
-                                    <div className="flex-1 min-w-0">
-                                      <div className="font-bold text-slate-200 truncate">{d.set_name}</div>
-                                      <div className="font-mono text-[11px] flex flex-wrap items-center gap-1.5 mt-0.5">
-                                        <span className="text-rose-300 line-through">{d.old_subset}</span>
-                                        <span className="text-slate-500">→</span>
-                                        <span className="text-emerald-300 font-bold">{d.new_subset}</span>
-                                      </div>
-                                      <div className="text-[10px] text-slate-400 mt-0.5 flex flex-wrap gap-3">
-                                        <span>Checklist: {d.checklist_rows_affected}</span>
-                                        <span>Inventory: {d.inventory_skus_affected}</span>
-                                        <span>Batches: {d.batch_rows_affected}</span>
-                                        <span>Refs: {d.ref_images_affected}</span>
-                                        {d.collisions_skipped > 0 && <span className="text-amber-300">Collisions Skipped: {d.collisions_skipped}</span>}
-                                      </div>
-                                    </div>
-                                  </label>
-                                );
-                              })
-                            )}
-                          </div>
-                          <div className="px-4 py-3 border-t border-slate-800 bg-slate-900/90 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const allOn = {};
-                                  (subsetCleanupModal.diffs || []).forEach((d) => { allOn[`${d.set_name}::${d.old_subset}`] = true; });
-                                  setSubsetCleanupSelected(allOn);
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
-                              >
-                                Select All
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setSubsetCleanupSelected({})}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
-                              >
-                                Deselect All
-                              </button>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={subsetCleanupApplying || !(subsetCleanupModal.diffs || []).some((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`])}
-                              onClick={() => {
-                                const pairs = (subsetCleanupModal.diffs || [])
-                                  .filter((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`])
-                                  .map((d) => ({ set_name: d.set_name, old_subset: d.old_subset }));
-                                setSubsetCleanupApplying(true);
-                                fetch(`${NODE_API_BASE}/checklists/cleanup-redundant-subsets`, {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ dry_run: false, selected_pairs: pairs, sync_inventory_and_refs: true }),
-                                })
-                                  .then((r) => r.json())
-                                  .then((res) => {
-                                    if (!res || res.ok === false) {
-                                      pushNotification('Subset Cleanup Failed', res?.error || 'Apply failed.', 'Checklist', 'error');
-                                      return;
-                                    }
-                                    pushNotification(
-                                      'Subset Prefixes Cleaned',
-                                      `Updated ${res.total_checklist_rows || 0} checklist row(s), ${(res.fixed_skus || []).length} inventory SKU(s), and ${res.renamed_ref_images || 0} ref image(s).`,
-                                      'Checklist',
-                                      'success'
-                                    );
-                                    setSubsetCleanupModal(null);
-                                  })
-                                  .catch((e) => pushNotification('Subset Cleanup Error', e?.message || 'Apply failed.', 'Checklist', 'error'))
-                                  .finally(() => setSubsetCleanupApplying(false));
-                              }}
-                              className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs"
-                            >
-                              {subsetCleanupApplying ? '⏳ Applying Cleanup...' : '✅ Apply Cleanup'}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
                     {renderReleaseDateSyncAndVintagePanels(targetScraperQueueMap)}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2">
                       <button onClick={() => triggerJob('set_scraper', `Build Checklists Only (${scopeLbl})`, 'tcdb_checklist_scrape', { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) })} className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">
@@ -50769,153 +51605,68 @@ function App() {
       </div>
       </div>
 
-      {attrAuditModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setAttrAuditModalOpen(false)}
-        >
+      {deviationModal && (() => {
+        const modalNode = (
           <div
-            className={`w-full max-w-4xl max-h-[85vh] ${skin.cardBg} border border-teal-500/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden text-xs`}
-            onClick={(e) => e.stopPropagation()}
+            style={{ zIndex: 9999 }}
+            className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setDeviationModal(null)}
           >
-            <div className={`px-4 py-3 border-b ${skin.border} flex items-center justify-between gap-2`}>
-              <div>
-                <div className="text-sm font-extrabold text-teal-200">🔍 Inventory Checklist Attribute Audit</div>
-                <div className="text-[11px] text-slate-400">
-                  Compares non-overridden SKUs against Set Checklists using Card Number as primary anchor. Fixed SKUs are automatically marked Needs Revalue.
-                </div>
-              </div>
-              <button type="button" onClick={() => setAttrAuditModalOpen(false)} className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 font-bold">✕</button>
-            </div>
-            <div className="p-4 flex-1 overflow-y-auto space-y-3">
-              {attrAuditLoading ? (
-                <div className="py-8 text-center text-slate-400">⏳ Scanning inventory against checklists...</div>
-              ) : (
-                <>
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
-                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300">Scanned: {attrAuditData?.scanned ?? 0}</span>
-                    <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700 text-amber-200">Mismatches: {attrAuditData?.mismatch_count ?? 0}</span>
-                    <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-400">Overridden Skipped: {attrAuditData?.skipped_overridden ?? 0}</span>
+            <div
+              className={`w-full max-w-lg ${skin.cardBg} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-3 text-xs`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-sm font-extrabold text-amber-300">⚠️ Confirm Deviation from Checklist</div>
+              <p className="text-slate-300">
+                Your edited attributes for SKU <span className="font-mono font-bold text-sky-300">{deviationModal.updatedRow?.SKU}</span> differ from the official checklist row. Confirming will set <code className="text-amber-200">Manual_Attr_Override = True</code> so future checklist syncs preserve your override.
+              </p>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 font-mono text-[11px]">
+                {(deviationModal.deviations || []).map((d, i) => (
+                  <div key={i} className="flex justify-between gap-2">
+                    <span className="text-slate-400">{d.field}:</span>
+                    <span>
+                      Checklist <span className="text-emerald-300">{String(d.checklist_value ?? '') || '""'}</span> vs Manual <span className="text-amber-300 font-bold">{String(d.manual_value ?? '') || '""'}</span>
+                    </span>
                   </div>
-                  {(attrAuditData?.mismatches || []).length === 0 ? (
-                    <div className="p-4 rounded-xl bg-emerald-950/30 border border-emerald-700/60 text-emerald-200 font-semibold">
-                      ✅ All non-overridden inventory SKUs match checklist attributes!
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto rounded-xl border border-slate-800">
-                      <table className="w-full text-left text-[11px]">
-                        <thead className="bg-slate-950 text-slate-400">
-                          <tr>
-                            <th className="p-2">Fix</th>
-                            <th className="p-2">SKU</th>
-                            <th className="p-2">Card</th>
-                            <th className="p-2">Field Diffs (Current &rarr; Checklist)</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/80">
-                          {(attrAuditData?.mismatches || []).map((m) => (
-                            <tr key={m.sku} className="hover:bg-slate-900/60">
-                              <td className="p-2">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(attrAuditSelectedSkus[m.sku])}
-                                  onChange={(e) => setAttrAuditSelectedSkus((p) => ({ ...p, [m.sku]: e.target.checked }))}
-                                />
-                              </td>
-                              <td className="p-2 font-mono text-sky-300 font-bold">{m.sku}</td>
-                              <td className="p-2 text-slate-200">
-                                {m.set} #{m.card_number} {m.player} [{m.subset}]
-                              </td>
-                              <td className="p-2 font-mono text-[10.5px] space-y-0.5">
-                                {Object.entries(m.diffs || {}).map(([fld, d]) => (
-                                  <div key={fld}>
-                                    <span className="text-slate-400">{fld}:</span>{' '}
-                                    <span className="text-rose-300">{String(d.current ?? '') || '""'}</span>{' '}
-                                    &rarr;{' '}
-                                    <span className="text-emerald-300 font-bold">{String(d.checklist ?? '') || '""'}</span>
-                                  </div>
-                                ))}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-            {(attrAuditData?.mismatches || []).length > 0 && (
-              <div className={`px-4 py-3 border-t ${skin.border} flex justify-end gap-2`}>
-                <button type="button" onClick={() => setAttrAuditModalOpen(false)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 font-semibold">Cancel</button>
-                <button type="button" disabled={attrAuditApplying} onClick={() => applyAttrAuditFixes(false)} className="px-3.5 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 text-white font-bold disabled:opacity-50">
-                  {attrAuditApplying ? '⏳ Syncing...' : 'Sync Selected'}
-                </button>
-                <button type="button" disabled={attrAuditApplying} onClick={() => applyAttrAuditFixes(true)} className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold disabled:opacity-50">
-                  {attrAuditApplying ? '⏳ Syncing...' : `Fix All (${attrAuditData?.mismatch_count ?? 0})`}
+                ))}
+              </div>
+              <div>
+                <label className="block text-[10.5px] text-slate-400 font-bold mb-1">Override Note (Optional, e.g. &quot;In-person signing&quot;)</label>
+                <input
+                  value={deviationNote}
+                  onChange={(e) => setDeviationNote(e.target.value)}
+                  placeholder="In-person signing"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setDeviationModal(null)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 font-semibold">Cancel</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const modal = deviationModal;
+                    setDeviationModal(null);
+                    const confirmedRow = {
+                      ...modal.updatedRow,
+                      Manual_Attr_Override: 'True',
+                      Manual_Attr_Override_Fields: (modal.deviations || []).map((d) => d.field).join(','),
+                      Manual_Attr_Override_Note: deviationNote.trim(),
+                    };
+                    const nextInv = inventory.map((row) => (row.SKU === confirmedRow.SKU ? { ...row, ...confirmedRow } : row));
+                    persistInventoryToDisk(nextInv, `Saved SKU ${confirmedRow.SKU} (Manual Attr Override)`);
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-extrabold"
+                >
+                  Confirm Manual Override
                 </button>
               </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {deviationModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setDeviationModal(null)}
-        >
-          <div
-            className={`w-full max-w-lg ${skin.cardBg} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-3 text-xs`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="text-sm font-extrabold text-amber-300">⚠️ Confirm Deviation from Checklist</div>
-            <p className="text-slate-300">
-              Your edited attributes for SKU <span className="font-mono font-bold text-sky-300">{deviationModal.updatedRow?.SKU}</span> differ from the official checklist row. Confirming will set <code className="text-amber-200">Manual_Attr_Override = True</code> so future checklist syncs preserve your override.
-            </p>
-            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 font-mono text-[11px]">
-              {(deviationModal.deviations || []).map((d, i) => (
-                <div key={i} className="flex justify-between gap-2">
-                  <span className="text-slate-400">{d.field}:</span>
-                  <span>
-                    Checklist <span className="text-emerald-300">{String(d.checklist_value ?? '') || '""'}</span> vs Manual <span className="text-amber-300 font-bold">{String(d.manual_value ?? '') || '""'}</span>
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div>
-              <label className="block text-[10.5px] text-slate-400 font-bold mb-1">Override Note (Optional, e.g. &quot;In-person signing&quot;)</label>
-              <input
-                value={deviationNote}
-                onChange={(e) => setDeviationNote(e.target.value)}
-                placeholder="In-person signing"
-                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setDeviationModal(null)} className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 font-semibold">Cancel</button>
-              <button
-                type="button"
-                onClick={() => {
-                  const modal = deviationModal;
-                  setDeviationModal(null);
-                  const confirmedRow = {
-                    ...modal.updatedRow,
-                    Manual_Attr_Override: 'True',
-                    Manual_Attr_Override_Fields: (modal.deviations || []).map((d) => d.field).join(','),
-                    Manual_Attr_Override_Note: deviationNote.trim(),
-                  };
-                  const nextInv = inventory.map((row) => (row.SKU === confirmedRow.SKU ? { ...row, ...confirmedRow } : row));
-                  persistInventoryToDisk(nextInv, `Saved SKU ${confirmedRow.SKU} (Manual Attr Override)`);
-                }}
-                className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-extrabold"
-              >
-                Confirm Manual Override
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+        return (typeof ReactDOM !== 'undefined' && ReactDOM.createPortal)
+          ? ReactDOM.createPortal(modalNode, document.body)
+          : modalNode;
+      })()}
 
       {showLogsModal && (
         <div

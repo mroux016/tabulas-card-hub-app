@@ -4907,6 +4907,10 @@ def _build_fast_initial_live_jobs_snapshot() -> dict:
                     "elapsed_seconds": int(bg.get("elapsed_seconds") or 0),
                     "updated_at": str(bg.get("updated_at") or ""),
                     "is_background": True,
+                    "cancellable": bool(bg.get("cancellable") or bg.get("stoppable")),
+                    "stoppable": bool(bg.get("stoppable") or bg.get("cancellable")),
+                    "trigger": str(bg.get("trigger") or "background"),
+                    "run_id": rid,
                     "source": "background",
                     "recent_logs": [str(x) for x in (bg.get("logs") or [])[-50:]],
                 })
@@ -7858,6 +7862,54 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self._send_json(_get_reconcile_job_status(job_id=jid), no_cache=True)
             return
 
+        if route == "/api/inventory/audit-attributes/latest":
+            import Core.config as _cfg_live
+
+            lp = Path(_cfg_live.CACHE_SYSTEM_DIR) / "last_attribute_audit.json"
+            data_out = None
+            if lp.is_file():
+                try:
+                    raw_l = json.loads(lp.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_l, dict):
+                        data_out = raw_l
+                except Exception:
+                    data_out = None
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "has_result": data_out is not None,
+                    "generated_at_utc": (data_out or {}).get("generated_at_utc") or "",
+                    "result": data_out,
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/checklists/cleanup-redundant-subsets/latest":
+            import Core.config as _cfg_live
+
+            lp = Path(_cfg_live.CACHE_SYSTEM_DIR) / "last_subset_cleanup_preview.json"
+            data_out = None
+            if lp.is_file():
+                try:
+                    raw_l = json.loads(lp.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_l, dict):
+                        data_out = raw_l
+                except Exception:
+                    data_out = None
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "has_result": data_out is not None,
+                    "generated_at_utc": (data_out or {}).get("generated_at_utc") or "",
+                    "result": data_out,
+                },
+                no_cache=True,
+            )
+            return
+
         if route == "/api/jobs/checkpoints":
             rev_cp = _compute_checkpoints_revision()
             if self._check_etag_304(rev_cp):
@@ -8396,6 +8448,29 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/valuation/v2/quotas":
             self._send_json({"ok": True, "success": True, **_build_v2_quotas_payload()}, no_cache=True)
+            return
+
+        if route == "/api/valuation/ebay-quota":
+            from Core.market_engine import get_ebay_browse_quota_status
+            from Core.valuation_engine import get_tier1_circuit_status, load_130point_cf_cookies
+
+            force_ref_q = str(query.get("refresh", ["0"])[0]).strip().lower() in ("1", "true", "yes")
+            q_ebay = get_ebay_browse_quota_status(force_refresh=force_ref_q)
+            t1_circ = get_tier1_circuit_status()
+            cf_130 = load_130point_cf_cookies()
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "ebay_browse_quota": q_ebay,
+                    "tier1_circuits": t1_circ,
+                    "cf_130point": {
+                        "has_cf_clearance": bool(cf_130.get("has_cf_clearance")),
+                        "saved_at_utc": cf_130.get("saved_at_utc") or "",
+                    },
+                },
+                no_cache=True,
+            )
             return
 
         if route == "/api/valuation/ai-budget":
@@ -9233,6 +9308,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             import pandas as pd
             import cli as _cli_mod
             from Core.database import (
+                _normalize_field_for_diff,
                 load_inventory_df,
                 normalize_set_name,
                 save_inventory_df,
@@ -9246,7 +9322,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             meta_revalue_updates: dict[str, dict] = {}
             with interprocess_file_lock(inv_lock, timeout=30.0):
                 prev_df = load_inventory_df()
-                prev_by_sku = {str(r["SKU"]).strip(): r.to_dict() for _, r in prev_df.iterrows() if str(r.get("SKU", "")).strip()} if not prev_df.empty else {}
+                prev_by_sku: dict[str, dict] = {}
+                if not prev_df.empty:
+                    for rec_p in prev_df.to_dict(orient="records"):
+                        p_sku = str(rec_p.get("SKU") or "").strip()
+                        if p_sku:
+                            prev_by_sku[p_sku] = rec_p
 
                 in_df = pd.DataFrame(payload)
                 if not in_df.empty:
@@ -9262,11 +9343,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "Team", "Raw_Price", "Rec_Sale_Price", "Manual_Attr_Override", "Manual_Attr_Override_Note",
                     )
 
-                    for idx_r, row_r in in_df.iterrows():
-                        sku_s = str(row_r.get("SKU") or "").strip()
+                    in_indices = list(in_df.index)
+                    in_records = in_df.to_dict(orient="records")
+                    for idx_r, row_dict_cur in zip(in_indices, in_records):
+                        sku_s = str(row_dict_cur.get("SKU") or "").strip()
                         prev_r = prev_by_sku.get(sku_s)
-                        in_raw = str(row_r.get("Raw_Price") or "").strip()
-                        in_rec = str(row_r.get("Rec_Sale_Price") or "").strip()
+                        in_raw = _normalize_field_for_diff("Raw_Price", row_dict_cur.get("Raw_Price"))
+                        in_rec = _normalize_field_for_diff("Rec_Sale_Price", row_dict_cur.get("Rec_Sale_Price"))
 
                         if prev_r is None or not in_rec:
                             # Brand new row or missing Rec_Sale_Price -> calculate ROI & pricing
@@ -9275,13 +9358,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 manual_price_overrides[idx_r] = (in_raw if in_raw else None, in_rec if in_rec else None)
                         else:
                             # Auto-sync checklist attributes when Set, Card Number, or Subset changed (unless Manual_Attr_Override confirmed)
-                            row_dict_cur = row_r.to_dict()
                             id_triple_changed = (
-                                normalize_set_name(row_dict_cur.get("Set")) != normalize_set_name(prev_r.get("Set"))
-                                or str(row_dict_cur.get("Subset") or "").strip() != str(prev_r.get("Subset") or "").strip()
-                                or str(row_dict_cur.get("Card Number") or "").strip().lstrip("#") != str(prev_r.get("Card Number") or "").strip().lstrip("#")
+                                _normalize_field_for_diff("Set", row_dict_cur.get("Set")) != _normalize_field_for_diff("Set", prev_r.get("Set"))
+                                or _normalize_field_for_diff("Subset", row_dict_cur.get("Subset")) != _normalize_field_for_diff("Subset", prev_r.get("Subset"))
+                                or _normalize_field_for_diff("Card Number", row_dict_cur.get("Card Number")) != _normalize_field_for_diff("Card Number", prev_r.get("Card Number"))
                             )
-                            manual_ovr_confirmed = str(row_dict_cur.get("Manual_Attr_Override") or "").strip().lower() in ("true", "1", "yes")
+                            manual_ovr_confirmed = bool(_normalize_field_for_diff("Manual_Attr_Override", row_dict_cur.get("Manual_Attr_Override")))
                             if id_triple_changed and not manual_ovr_confirmed:
                                 sync_res = sync_card_attributes_with_checklist(row_dict_cur, prev_row=prev_r, confirm_deviation=False)
                                 if sync_res.get("synced_from_checklist"):
@@ -9293,45 +9375,47 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                     ):
                                         if sk_col not in in_df.columns:
                                             in_df[sk_col] = ""
-                                        in_df.at[idx_r, sk_col] = str(synced_r.get(sk_col) or "")
-                                    row_r = in_df.loc[idx_r]
+                                        s_val = "" if synced_r.get(sk_col) is None else str(synced_r.get(sk_col))
+                                        in_df.at[idx_r, sk_col] = s_val
+                                        row_dict_cur[sk_col] = s_val
 
                             label_fields_changed = (
-                                normalize_set_name(row_r.get("Set")) != normalize_set_name(prev_r.get("Set"))
-                                or str(row_r.get("Subset") or "").strip() != str(prev_r.get("Subset") or "").strip()
-                                or str(row_r.get("Card Number") or "").strip().lstrip("#") != str(prev_r.get("Card Number") or "").strip().lstrip("#")
-                                or str(row_r.get("Player") or "").strip() != str(prev_r.get("Player") or "").strip()
-                                or str(row_r.get("Team") or "").strip() != str(prev_r.get("Team") or "").strip()
-                                or str(row_r.get("Print Run") or "").strip() != str(prev_r.get("Print Run") or "").strip()
+                                _normalize_field_for_diff("Set", row_dict_cur.get("Set")) != _normalize_field_for_diff("Set", prev_r.get("Set"))
+                                or _normalize_field_for_diff("Subset", row_dict_cur.get("Subset")) != _normalize_field_for_diff("Subset", prev_r.get("Subset"))
+                                or _normalize_field_for_diff("Card Number", row_dict_cur.get("Card Number")) != _normalize_field_for_diff("Card Number", prev_r.get("Card Number"))
+                                or _normalize_field_for_diff("Player", row_dict_cur.get("Player")) != _normalize_field_for_diff("Player", prev_r.get("Player"))
+                                or _normalize_field_for_diff("Team", row_dict_cur.get("Team")) != _normalize_field_for_diff("Team", prev_r.get("Team"))
+                                or _normalize_field_for_diff("Print Run", row_dict_cur.get("Print Run")) != _normalize_field_for_diff("Print Run", prev_r.get("Print Run"))
                             )
                             id_changed = label_fields_changed or (
-                                str(row_r.get("Hold_Tag") or "").strip() != str(prev_r.get("Hold_Tag") or "").strip()
+                                _normalize_field_for_diff("Hold_Tag", row_dict_cur.get("Hold_Tag")) != _normalize_field_for_diff("Hold_Tag", prev_r.get("Hold_Tag"))
                             )
-                            raw_edited = in_raw != str(prev_r.get("Raw_Price") or "").strip()
-                            rec_edited = in_rec != str(prev_r.get("Rec_Sale_Price") or "").strip()
+                            raw_edited = in_raw != _normalize_field_for_diff("Raw_Price", prev_r.get("Raw_Price"))
+                            rec_edited = in_rec != _normalize_field_for_diff("Rec_Sale_Price", prev_r.get("Rec_Sale_Price"))
 
                             # Preserve existing Print Label / Label_Printed on routine updates unless explicitly edited
-                            if "Print Label" in row_r and str(row_r.get("Print Label") or "").strip():
-                                in_pl = str(row_r.get("Print Label") or "").strip()
-                                prev_pl = str(prev_r.get("Print Label") or "").strip()
+                            if "Print Label" in row_dict_cur and _normalize_field_for_diff("Print Label", row_dict_cur.get("Print Label")):
+                                in_pl = _normalize_field_for_diff("Print Label", row_dict_cur.get("Print Label"))
+                                prev_pl = _normalize_field_for_diff("Print Label", prev_r.get("Print Label"))
                                 if in_pl != prev_pl:
                                     pl_is_no = in_pl.lower() in ("no", "false", "0", "n")
                                     in_df.at[idx_r, "Print Label"] = "No" if pl_is_no else "Yes"
                                     in_df.at[idx_r, "Label_Printed"] = "True" if pl_is_no else "False"
                             else:
-                                prev_lp = str(prev_r.get("Label_Printed") or "").strip()
-                                in_lp = str(row_r.get("Label_Printed") or "").strip() if "Label_Printed" in row_r else prev_lp
-                                if "Label_Printed" in row_r and in_lp != prev_lp:
-                                    lp_true = in_lp.lower() in ("true", "1", "yes", "y")
+                                prev_lp = _normalize_field_for_diff("Label_Printed", prev_r.get("Label_Printed"))
+                                has_lp_col = "Label_Printed" in row_dict_cur
+                                in_lp = _normalize_field_for_diff("Label_Printed", row_dict_cur.get("Label_Printed")) if has_lp_col else prev_lp
+                                if has_lp_col and in_lp != prev_lp:
+                                    lp_true = bool(in_lp)
                                     in_df.at[idx_r, "Print Label"] = "No" if lp_true else "Yes"
                                     in_df.at[idx_r, "Label_Printed"] = "True" if lp_true else "False"
                                 else:
                                     if "Print Label" not in in_df.columns:
                                         in_df["Print Label"] = ""
-                                    in_df.at[idx_r, "Print Label"] = str(prev_r.get("Print Label") or "").strip()
+                                    in_df.at[idx_r, "Print Label"] = _normalize_field_for_diff("Print Label", prev_r.get("Print Label"))
                                     if "Label_Printed" not in in_df.columns:
                                         in_df["Label_Printed"] = ""
-                                    in_df.at[idx_r, "Label_Printed"] = prev_lp
+                                    in_df.at[idx_r, "Label_Printed"] = "True" if prev_lp else "False"
                             if id_changed:
                                 recalc_indices.append(idx_r)
                             if raw_edited or rec_edited:
@@ -9360,26 +9444,26 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                             in_df.at[idx_r, "Rec_Sale_Price"] = keep_rec
 
                     # Field-diff save logging, Auto-Revalue flagging, stack cache invalidation, and training label capture
-                    for idx_r, row_r in in_df.iterrows():
-                        sku_s = str(row_r.get("SKU") or "").strip()
+                    changed_sku_diffs: list[tuple[str, list[str]]] = []
+                    keys_to_invalidate: set[str] = set()
+                    after_indices = list(in_df.index)
+                    after_records = in_df.to_dict(orient="records")
+                    for idx_r, row_dict_after in zip(after_indices, after_records):
+                        sku_s = str(row_dict_after.get("SKU") or "").strip()
                         prev_r = prev_by_sku.get(sku_s)
                         if not sku_s or prev_r is None:
                             continue
-                        row_dict_after = row_r.to_dict()
                         diffs_list: list[str] = []
                         val_changed_cols: list[str] = []
                         for df_col in diff_tracked_fields:
-                            old_v = str(prev_r.get(df_col) or "").strip()
-                            new_v = str(row_dict_after.get(df_col) or "").strip()
-                            if df_col == "Card Number":
-                                old_v = old_v.lstrip("#")
-                                new_v = new_v.lstrip("#")
-                            if old_v != new_v:
-                                diffs_list.append(f"{df_col}: {old_v!r} -> {new_v!r}")
+                            norm_old = _normalize_field_for_diff(df_col, prev_r.get(df_col))
+                            norm_new = _normalize_field_for_diff(df_col, row_dict_after.get(df_col))
+                            if norm_old != norm_new:
+                                diffs_list.append(f"{df_col}: {norm_old!r} -> {norm_new!r}")
                                 if df_col in val_affecting_fields:
                                     val_changed_cols.append(df_col)
                         if diffs_list:
-                            _log_ui_action_to_file("Inventory", f"Saved SKU {sku_s}", ", ".join(diffs_list))
+                            changed_sku_diffs.append((sku_s, diffs_list))
                         if val_changed_cols:
                             reason_s = f"Edited: {', '.join(val_changed_cols)}"
                             if "Needs_Revalue" not in in_df.columns:
@@ -9393,20 +9477,40 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                                 "Needs_Revalue_Reason": reason_s,
                             }
                             try:
-                                invalidate_stack_cache_key(build_stack_cache_key(prev_r), db_path=_DEFAULT_VALUATION_DB_PATH)
-                                invalidate_stack_cache_key(build_stack_cache_key(row_dict_after), db_path=_DEFAULT_VALUATION_DB_PATH)
+                                sk_old = build_stack_cache_key(prev_r)
+                                sk_new = build_stack_cache_key(row_dict_after)
+                                if sk_old:
+                                    keys_to_invalidate.add(sk_old)
+                                if sk_new:
+                                    keys_to_invalidate.add(sk_new)
                             except Exception:
                                 pass
                             try:
                                 from Core.vision_grader import record_attribute_training_label
 
-                                is_a = str(row_dict_after.get("Is_Auto") or "").strip().lower() in ("true", "1", "yes")
-                                is_rel = str(row_dict_after.get("Is_Relic") or "").strip().lower() in ("true", "1", "yes")
-                                has_pr = bool(str(row_dict_after.get("Print Run") or "").strip())
+                                is_a = bool(_normalize_field_for_diff("Is_Auto", row_dict_after.get("Is_Auto")))
+                                is_rel = bool(_normalize_field_for_diff("Is_Relic", row_dict_after.get("Is_Relic")))
+                                has_pr = bool(_normalize_field_for_diff("Print Run", row_dict_after.get("Print Run")))
                                 if is_a or is_rel or has_pr:
                                     record_attribute_training_label(row_dict_after, source="inventory_edit")
                             except Exception:
                                 pass
+
+                    if 1 <= len(changed_sku_diffs) <= 20:
+                        for c_sku, c_diffs in changed_sku_diffs:
+                            _log_ui_action_to_file("Inventory", f"Saved SKU {c_sku}", ", ".join(c_diffs))
+                    elif len(changed_sku_diffs) > 20:
+                        sample_desc = "; ".join(f"{s} ({d[0]})" for s, d in changed_sku_diffs[:5])
+                        _log_ui_action_to_file(
+                            "Inventory",
+                            f"Bulk Saved {len(changed_sku_diffs)} SKU(s)",
+                            f"Samples: {sample_desc}",
+                        )
+                    for sk_inv in keys_to_invalidate:
+                        try:
+                            invalidate_stack_cache_key(sk_inv, db_path=_DEFAULT_VALUATION_DB_PATH)
+                        except Exception:
+                            pass
 
                 from Core.database import sanitize_inventory_csv_columns
 
@@ -9453,15 +9557,40 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/inventory/audit-attributes" and isinstance(payload, dict):
             from Core.database import audit_inventory_attributes_against_checklist
-            from Core.maintenance_scheduler import begin_monitored_operation
+            from Core.maintenance_scheduler import begin_monitored_operation, find_active_background_task
+
+            active_aud = find_active_background_task(job_type="audit_attributes")
+            if active_aud is not None:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "already_running": True,
+                        "task_id": active_aud.get("run_id") or active_aud.get("task_id"),
+                        "run_id": active_aud.get("run_id"),
+                        "job_type": "audit_attributes",
+                        "message": "Checklist Attribute Audit is already running.",
+                    },
+                    status=409,
+                    no_cache=True,
+                )
+                return
 
             apply_fixes = bool(payload.get("apply_fixes", False))
             if payload.get("dry_run") is True and "apply_fixes" not in payload:
                 apply_fixes = False
+            async_mode = bool(payload.get("async_mode", True))
             raw_skus = payload.get("skus") if isinstance(payload.get("skus"), list) else None
             skus_arg = [str(s).strip() for s in (raw_skus or []) if str(s or "").strip()] or None
+            raw_sets = payload.get("set_names") if isinstance(payload.get("set_names"), list) else None
+            sets_arg = [str(s).strip() for s in (raw_sets or []) if str(s or "").strip()] or None
+            sub_filter = str(payload.get("subset_filter") or "").strip()
+            search_q = str(payload.get("search_query") or "").strip()
+            raw_mm_types = payload.get("mismatch_types") if isinstance(payload.get("mismatch_types"), list) else None
+            mm_types_arg = [str(t).strip() for t in (raw_mm_types or []) if str(t or "").strip()] or None
+
             mode_lbl = "Apply" if apply_fixes else "Dry-Run"
-            with begin_monitored_operation(
+            op = begin_monitored_operation(
                 "inventory_audit_attributes",
                 "audit_attributes",
                 f"🔍 Checklist Attribute Audit ({mode_lbl})",
@@ -9469,47 +9598,122 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 trigger="manual",
                 detail=f"Scanning inventory against checklists ({mode_lbl})...",
                 log_slug="inventory_audit",
-            ) as op:
-                aud_res = audit_inventory_attributes_against_checklist(
-                    skus=skus_arg,
-                    apply_fixes=apply_fixes,
-                    db_path=_DEFAULT_VALUATION_DB_PATH,
-                )
-                op.log(
-                    f"Scanned {aud_res.get('scanned', 0)} SKU(s); "
-                    f"mismatches={aud_res.get('mismatch_count', 0)}, fixed={aud_res.get('fixed_count', 0)}, "
-                    f"skipped_overridden={aud_res.get('skipped_overridden', 0)}"
-                )
-                for mm in (aud_res.get("mismatches") or [])[:15]:
-                    diff_keys = ", ".join(sorted((mm.get("diffs") or {}).keys()))
-                    op.log(f"  • SKU {mm.get('sku')} ({mm.get('set')} #{mm.get('card_number')}): {diff_keys}")
-                if apply_fixes and aud_res.get("fixed_count"):
-                    _log_ui_action_to_file(
-                        "Inventory",
-                        "Checklist Attribute Audit Sync",
-                        f"Synced {aud_res['fixed_count']} SKU(s): {', '.join((aud_res.get('fixed_skus') or [])[:20])}",
+                cancellable=True,
+                mutating=apply_fixes,
+            )
+
+            def _run_audit_work() -> dict[str, Any]:
+                try:
+                    aud_res = audit_inventory_attributes_against_checklist(
+                        skus=skus_arg,
+                        set_names=sets_arg,
+                        subset_filter=sub_filter,
+                        search_query=search_q,
+                        mismatch_types=mm_types_arg,
+                        apply_fixes=apply_fixes,
+                        db_path=_DEFAULT_VALUATION_DB_PATH,
+                        progress_cb=lambda cur, tot, msg: op.log(msg, current=cur, total=tot),
+                        cancel_event=op.cancel_event,
                     )
-                    with _MEM_CACHE_LOCK:
-                        _INV_MEM_CACHE["mtime"] = -1.0
-                    _bump_revision("inventory")
-                op.finish(
-                    status="COMPLETED",
-                    detail=f"Scanned {aud_res.get('scanned', 0)} SKU(s) -> {aud_res.get('mismatch_count', 0)} mismatch(es), {aud_res.get('fixed_count', 0)} fixed.",
+                    op.log(
+                        f"Scanned {aud_res.get('scanned', 0)} SKU(s) across {aud_res.get('sets_scanned', 0)} set(s); "
+                        f"mismatches={aud_res.get('mismatch_count', 0)}, fixed={aud_res.get('fixed_count', 0)}, "
+                        f"skipped_overridden={aud_res.get('skipped_overridden', 0)}"
+                    )
+                    for mm in (aud_res.get("mismatches") or [])[:15]:
+                        diff_keys = ", ".join(sorted((mm.get("diffs") or {}).keys()))
+                        op.log(f"  • SKU {mm.get('sku')} ({mm.get('set')} #{mm.get('card_number')}): {diff_keys}")
+                    if not apply_fixes and not aud_res.get("cancelled"):
+                        try:
+                            import Core.config as _cfg_live
+
+                            lp = Path(_cfg_live.CACHE_SYSTEM_DIR) / "last_attribute_audit.json"
+                            lp.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write_text(lp, json.dumps(aud_res, indent=2, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
+                    if apply_fixes and aud_res.get("fixed_count") and not aud_res.get("cancelled"):
+                        _log_ui_action_to_file(
+                            "Inventory",
+                            "Checklist Attribute Audit Sync",
+                            f"Synced {aud_res['fixed_count']} SKU(s): {', '.join((aud_res.get('fixed_skus') or [])[:20])}",
+                        )
+                        with _MEM_CACHE_LOCK:
+                            _INV_MEM_CACHE["mtime"] = -1.0
+                        _bump_revision("inventory")
+                    if aud_res.get("cancelled"):
+                        op.finish(status="CANCELLED", detail="Attribute audit cancelled by user.")
+                    else:
+                        op.finish(
+                            status="COMPLETED",
+                            detail=f"Scanned {aud_res.get('scanned', 0)} SKU(s) -> {aud_res.get('mismatch_count', 0)} mismatch(es), {aud_res.get('fixed_count', 0)} fixed.",
+                        )
+                    return aud_res
+                except Exception as exc:
+                    op.finish(status="FAILED", detail=str(exc), error_msg=str(exc))
+                    return {"ok": False, "success": False, "error": str(exc)}
+                finally:
+                    if apply_fixes:
+                        try:
+                            import cli as _cli_mod
+
+                            if hasattr(_cli_mod, "drain_queued_jobs_on_idle_lanes"):
+                                _cli_mod.drain_queued_jobs_on_idle_lanes()
+                        except Exception:
+                            pass
+
+            if async_mode:
+                threading.Thread(target=_run_audit_work, daemon=True, name="tabulas-audit-attributes").start()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "async_mode": True,
+                        "status": "RUNNING",
+                        "task_id": op.run_id,
+                        "run_id": op.run_id,
+                        "job_type": "audit_attributes",
+                        "message": f"Checklist Attribute Audit ({mode_lbl}) started in background.",
+                    },
+                    no_cache=True,
                 )
+                return
+
+            aud_res = _run_audit_work()
             self._send_json(aud_res, no_cache=True)
             return
 
         if route == "/api/checklists/cleanup-redundant-subsets" and isinstance(payload, dict):
             from Core.database import cleanup_redundant_set_prefixes_in_checklists
-            from Core.maintenance_scheduler import begin_monitored_operation
+            from Core.maintenance_scheduler import begin_monitored_operation, find_active_background_task
+
+            active_cln = find_active_background_task(job_type="cleanup_redundant_subsets")
+            if active_cln is not None:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "already_running": True,
+                        "task_id": active_cln.get("run_id") or active_cln.get("task_id"),
+                        "run_id": active_cln.get("run_id"),
+                        "job_type": "cleanup_redundant_subsets",
+                        "message": "Redundant Subset Prefix Cleanup is already running.",
+                    },
+                    status=409,
+                    no_cache=True,
+                )
+                return
 
             dry_run = bool(payload.get("dry_run", True))
+            async_mode = bool(payload.get("async_mode", True))
             raw_sets = payload.get("set_names") if isinstance(payload.get("set_names"), list) else None
             set_names_arg = [str(s).strip() for s in (raw_sets or []) if str(s or "").strip()] or None
+            sub_filter = str(payload.get("subset_filter") or "").strip()
+            search_q = str(payload.get("search_query") or "").strip()
             sel_pairs = payload.get("selected_pairs") if isinstance(payload.get("selected_pairs"), list) else None
             sync_inv_refs = bool(payload.get("sync_inventory_and_refs", True))
             mode_lbl = "Dry-Run" if dry_run else "Apply"
-            with begin_monitored_operation(
+            op = begin_monitored_operation(
                 "cleanup_redundant_subsets",
                 "cleanup_redundant_subsets",
                 f"🧹 Redundant Subset Prefix Cleanup ({mode_lbl})",
@@ -9517,55 +9721,109 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 trigger="manual",
                 detail=f"Scanning checklists for redundant set prefixes ({mode_lbl})...",
                 log_slug="subset_cleanup",
-            ) as op:
-                res_cln = cleanup_redundant_set_prefixes_in_checklists(
-                    dry_run=dry_run,
-                    set_names=set_names_arg,
-                    selected_pairs=sel_pairs,
-                    sync_inventory_and_refs=sync_inv_refs,
-                    db_path=_DEFAULT_VALUATION_DB_PATH,
-                    log_cb=op.log,
-                )
-                if not dry_run and res_cln.get("total_checklist_rows", 0) > 0:
-                    with _MEM_CACHE_LOCK:
-                        _INV_MEM_CACHE["mtime"] = -1.0
-                        _DIR_MEM_CACHE["mtime"] = -1.0
-                        _DIR_ENRICHED_CACHE["sig"] = None
-                        _DIR_ENRICHED_CACHE["rows"] = []
-                    _invalidate_checklist_ram_cache()
-                    _bump_revision("inventory")
-                    _bump_revision("batches")
-                    _bump_revision("checklist")
-                    _bump_revision("status")
-                    _log_ui_action_to_file(
-                        "ChecklistBuilder",
-                        "Redundant Subset Prefix Cleanup",
-                        f"Cleaned {res_cln.get('total_checklist_rows', 0)} checklist row(s) across {res_cln.get('sets_affected', 0)} set(s), "
-                        f"updated {len(res_cln.get('fixed_skus') or [])} SKU(s), renamed {res_cln.get('renamed_ref_images', 0)} ref image(s).",
+                cancellable=True,
+                mutating=not dry_run,
+            )
+
+            def _run_cleanup_work() -> dict[str, Any]:
+                try:
+                    res_cln = cleanup_redundant_set_prefixes_in_checklists(
+                        dry_run=dry_run,
+                        set_names=set_names_arg,
+                        subset_filter=sub_filter,
+                        search_query=search_q,
+                        selected_pairs=sel_pairs,
+                        sync_inventory_and_refs=sync_inv_refs,
+                        db_path=_DEFAULT_VALUATION_DB_PATH,
+                        log_cb=op.log,
+                        progress_cb=lambda cur, tot, msg: op.log(msg, current=cur, total=tot),
+                        cancel_event=op.cancel_event,
                     )
-                    aff_sets = list(res_cln.get("affected_sets") or [])
-                    if aff_sets and sync_inv_refs:
+                    if dry_run and not res_cln.get("cancelled"):
+                        try:
+                            import Core.config as _cfg_live
+
+                            lp = Path(_cfg_live.CACHE_SYSTEM_DIR) / "last_subset_cleanup_preview.json"
+                            lp.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write_text(lp, json.dumps(res_cln, indent=2, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
+                    if not dry_run and not res_cln.get("cancelled") and res_cln.get("total_checklist_rows", 0) > 0:
+                        with _MEM_CACHE_LOCK:
+                            _INV_MEM_CACHE["mtime"] = -1.0
+                            _DIR_MEM_CACHE["mtime"] = -1.0
+                            _DIR_ENRICHED_CACHE["sig"] = None
+                            _DIR_ENRICHED_CACHE["rows"] = []
+                        _invalidate_checklist_ram_cache()
+                        _bump_revision("inventory")
+                        _bump_revision("batches")
+                        _bump_revision("checklist")
+                        _bump_revision("status")
+                        _log_ui_action_to_file(
+                            "ChecklistBuilder",
+                            "Redundant Subset Prefix Cleanup",
+                            f"Cleaned {res_cln.get('total_checklist_rows', 0)} checklist row(s) across {res_cln.get('sets_affected', 0)} set(s), "
+                            f"updated {len(res_cln.get('fixed_skus') or [])} SKU(s), renamed {res_cln.get('renamed_ref_images', 0)} ref image(s).",
+                        )
+                        aff_sets = list(res_cln.get("affected_sets") or [])
+                        if aff_sets and sync_inv_refs:
+                            try:
+                                import cli as _cli_mod
+
+                                _cli_mod.start_or_queue_background_job(
+                                    job_type="visual_db_sync",
+                                    title=f"🧬 Visual DB Sync ({len(aff_sets)} cleaned set(s))",
+                                    payload={"set_names": aff_sets, "reason": "subset_prefix_cleanup"},
+                                    lane=None,
+                                    execution_mode="queue",
+                                )
+                            except Exception:
+                                pass
+                    if res_cln.get("cancelled"):
+                        op.finish(status="CANCELLED", detail="Subset cleanup cancelled by user.")
+                    else:
+                        op.finish(
+                            status="COMPLETED",
+                            detail=(
+                                f"{mode_lbl}: {res_cln.get('total_diffs', 0)} diff(s), "
+                                f"{res_cln.get('total_checklist_rows', 0)} checklist row(s), "
+                                f"{res_cln.get('collisions_skipped', 0)} collision(s) skipped."
+                            ),
+                        )
+                    return res_cln
+                except Exception as exc:
+                    op.finish(status="FAILED", detail=str(exc), error_msg=str(exc))
+                    return {"ok": False, "success": False, "error": str(exc)}
+                finally:
+                    if not dry_run:
                         try:
                             import cli as _cli_mod
 
-                            _cli_mod.start_or_queue_background_job(
-                                job_type="visual_db_sync",
-                                title=f"🧬 Visual DB Sync ({len(aff_sets)} cleaned set(s))",
-                                payload={"set_names": aff_sets, "reason": "subset_prefix_cleanup"},
-                                lane=None,
-                                execution_mode="queue",
-                            )
+                            if hasattr(_cli_mod, "drain_queued_jobs_on_idle_lanes"):
+                                _cli_mod.drain_queued_jobs_on_idle_lanes()
                         except Exception:
                             pass
-                op.finish(
-                    status="COMPLETED",
-                    detail=(
-                        f"{mode_lbl}: {res_cln.get('total_diffs', 0)} diff(s), "
-                        f"{res_cln.get('total_checklist_rows', 0)} checklist row(s), "
-                        f"{res_cln.get('collisions_skipped', 0)} collision(s) skipped."
-                    ),
+
+            if async_mode:
+                threading.Thread(target=_run_cleanup_work, daemon=True, name="tabulas-subset-cleanup").start()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "async_mode": True,
+                        "status": "RUNNING",
+                        "task_id": op.run_id,
+                        "run_id": op.run_id,
+                        "job_type": "cleanup_redundant_subsets",
+                        "message": f"Redundant Subset Prefix Cleanup ({mode_lbl}) started in background.",
+                    },
+                    no_cache=True,
                 )
+                return
+
+            res_cln = _run_cleanup_work()
             self._send_json(res_cln, no_cache=True)
+            return
             return
 
         if route == "/api/dev/prototypes/rebuild":
@@ -13917,6 +14175,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(exc)}, status=500)
             return
 
+        if route == "/api/maintenance/task/cancel" and isinstance(payload, dict):
+            from Core.maintenance_scheduler import cancel_background_task
+
+            tid = str(payload.get("task_id") or payload.get("run_id") or "").strip()
+            res_c = cancel_background_task(tid)
+            _bump_revision("lanes")
+            wake_lanes_snapshot_refresher()
+            self._send_json(res_c, status=200 if res_c.get("cancelled") else 404, no_cache=True)
+            return
+
         if route == "/api/maintenance/run-now" and isinstance(payload, dict):
             from Core.maintenance_scheduler import (
                 TASK_DEFINITIONS,
@@ -15612,6 +15880,87 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "user_excluded_sold_count": int(recalc.get("user_excluded_sold_count") or 0),
                     "audit": aud_out,
                     "updated_card": recalc.get("updated_card"),
+                },
+                no_cache=True,
+            )
+            return
+
+        if route == "/api/valuation/clear-130point-cf" and isinstance(payload, dict):
+            from Core.maintenance_scheduler import (
+                begin_monitored_operation,
+                find_active_background_task,
+            )
+            from Core.valuation_engine import (
+                launch_130point_cf_clearance_browser,
+                reset_tier1_circuit_breakers,
+                save_130point_cf_cookies,
+            )
+
+            cookies_in = payload.get("cookies") if isinstance(payload.get("cookies"), dict) else None
+            if cookies_in is not None:
+                ua_in = str(payload.get("user_agent") or "").strip()
+                res_save = save_130point_cf_cookies(cookies_in, ua_in)
+                reset_tier1_circuit_breakers()
+                self._send_json({"ok": True, "success": True, **res_save}, no_cache=True)
+                return
+
+            if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+                reset_tier1_circuit_breakers()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "success": True,
+                        "skipped_in_test": True,
+                        "message": "130point CF clearance browser skipped in isolated test mode.",
+                    },
+                    no_cache=True,
+                )
+                return
+
+            active_cf = find_active_background_task(job_type="clear_130point_cf")
+            if active_cf is not None:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "success": False,
+                        "already_running": True,
+                        "task_id": active_cf.get("run_id"),
+                        "message": "130point Cloudflare clearance browser is already open.",
+                    },
+                    status=409,
+                    no_cache=True,
+                )
+                return
+
+            op_cf = begin_monitored_operation(
+                "clear_130point_cf",
+                "clear_130point_cf",
+                "🛡️ Clear 130point Cloudflare",
+                icon="🛡️",
+                trigger="manual",
+                detail="Opening 130point.com/sales/ in Stealth Browser...",
+                log_slug="clear_130point_cf",
+            )
+
+            def _run_cf_clear() -> None:
+                try:
+                    res_br = launch_130point_cf_clearance_browser(timeout_seconds=int(payload.get("timeout_seconds") or 120))
+                    if res_br.get("ok"):
+                        reset_tier1_circuit_breakers()
+                        op_cf.finish(status="COMPLETED", detail="Saved 130point cf_clearance cookie and reset cooldown.")
+                    else:
+                        op_cf.finish(status="FAILED", detail=str(res_br.get("error") or "CF clearance failed"))
+                except Exception as exc:
+                    op_cf.finish(status="FAILED", detail=str(exc), error_msg=str(exc))
+
+            threading.Thread(target=_run_cf_clear, daemon=True, name="tabulas-clear-130point-cf").start()
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "async_mode": True,
+                    "task_id": op_cf.run_id,
+                    "message": "Stealth Browser launched for 130point.com/sales/ — solve Cloudflare once to save session cookie.",
                 },
                 no_cache=True,
             )

@@ -1426,6 +1426,9 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/valuation/audit/1000001",
         "/api/valuation/v2/portfolio-floor-summary?marketplace=ebay",
         "/api/valuation/v2/quotas",
+        "/api/valuation/ebay-quota",
+        "/api/inventory/audit-attributes/latest",
+        "/api/checklists/cleanup-redundant-subsets/latest",
         "/api/valuation/ai-budget",
         "/api/valuation/active-market?sku=1000001",
         "/api/valuation/active-market/1000001",
@@ -1578,6 +1581,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/valuation/price-cards", {"skus": ["1000001"], "persist_csv": False})
     hit("POST", "/api/valuation/ai-deep-comp", {"sku": "1000002", "model_id": "gemini-4-hydrogen", "thinking_level": "high", "persist_csv": False})
     hit("POST", "/api/valuation/ai-reset-circuit", {"provider": "gemini"})
+    hit("POST", "/api/valuation/clear-130point-cf", {})
     hit("POST", "/api/valuation/v2/apply-tier", {"sku": "1000001", "tier": "market_clearing_bin_obo_usd", "price": 4.99})
     hit("POST", "/api/valuation/listing-exclusion", {"sku": "1000001", "bucket": "active", "listing": {"title": "Test", "item_price": 5.0, "url": "https://www.ebay.com/itm/123456789012"}, "excluded": True})
     hit("POST", "/api/valuation/thesaurus/overrides", {"players": {"Aaron Judge": {"sport": "MLB", "position_group": "HITTER", "career_stage": "VETERAN", "liquid_anchor_usd": 10.0}}})
@@ -1697,6 +1701,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/maintenance/normalize-inventory-sets", {"dry_run": True})
     hit("POST", "/api/maintenance/migrate-raw-originals", {"dry_run": True})
     hit("POST", "/api/maintenance/run-now", {"task_id": "unknown_task"})
+    hit("POST", "/api/maintenance/task/cancel", {"task_id": "missing_task"})
 
     hit("POST", "/api/system/maintenance", {})
     hit("POST", "/api/system/restart", {"force": True})
@@ -1712,8 +1717,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/devtools/refresh-pack-odds", {"fetch_online": False})
     hit("POST", "/api/values-comps/direct-edit", {"sku": "1000001", "market_value": 5.0, "rec_sale_price": 7.0})
     hit("POST", "/api/checklist/resolve-attributes", {"set": "2026 Topps Baseball", "card_number": "1", "subset": "Base"})
-    hit("POST", "/api/inventory/audit-attributes", {"dry_run": True, "apply_fixes": False})
-    hit("POST", "/api/checklists/cleanup-redundant-subsets", {"dry_run": True})
+    hit("POST", "/api/inventory/audit-attributes", {"dry_run": True, "apply_fixes": False, "async_mode": False})
+    hit("POST", "/api/checklists/cleanup-redundant-subsets", {"dry_run": True, "async_mode": False})
     hit("POST", "/api/devtools/sync-logs-now", {})
     sample_pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").decode("ascii")
     st_po, b_po = hit(

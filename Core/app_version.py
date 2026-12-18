@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.30.0-beta.11"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.12"
 DEFAULT_FALLBACK_DATE = "2026-12-17"
 DEFAULT_FALLBACK_TITLE = (
-    "Ironclad Pytest Prod-Write Firewall, Catastrophic Inventory Shrink Guard & Rolling Auto-Backup, and Top-Bar Monitor Pills Dismissal Fix"
+    "Fast O(1) Inventory Save & Async Audit/Cleanup Workspaces, eBay Browse Quota & Tier-1 403 Hardening, Inventory Column Layout Fix, and Valuation Job Queueing"
 )
 
 _PRE_STAGE_RANKS = {

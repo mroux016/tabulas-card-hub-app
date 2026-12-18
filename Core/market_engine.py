@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -3721,6 +3721,338 @@ def extract_ebay_item_shipping_cost(item: Mapping[str, Any]) -> float:
     return 0.0
 
 
+EBAY_BROWSE_ALLOWED_SORTS: frozenset[str] = frozenset({"price", "-price", "newlyListed", "endingSoonest"})
+EBAY_ANALYTICS_RATE_LIMIT_URL = "https://api.ebay.com/developer/analytics/v1_beta/rate_limit/"
+EBAY_SANDBOX_ANALYTICS_RATE_LIMIT_URL = "https://api.sandbox.ebay.com/developer/analytics/v1_beta/rate_limit/"
+DEFAULT_EBAY_BROWSE_DAILY_LIMIT = 5000
+DEFAULT_EBAY_BROWSE_SAFETY_RESERVE = 150
+_EBAY_BROWSE_QUOTA_CACHE_TTL_S = 300.0
+_EBAY_BROWSE_QUOTA_LOCK = threading.Lock()
+_EBAY_BROWSE_QUOTA_STATE: dict[str, Any] = {
+    "count": None,
+    "remaining": None,
+    "limit": DEFAULT_EBAY_BROWSE_DAILY_LIMIT,
+    "reset_at_utc": None,
+    "cooldown_until_epoch": 0.0,
+    "exhausted": False,
+    "fetched_at_epoch": 0.0,
+    "cached_at_utc": None,
+    "source": "unfetched",
+    "error": None,
+}
+
+
+def reset_ebay_browse_quota_state() -> None:
+    """Resets in-memory eBay Browse quota & 429 cooldown state (intended for tests)."""
+    with _EBAY_BROWSE_QUOTA_LOCK:
+        _EBAY_BROWSE_QUOTA_STATE.update(
+            {
+                "count": None,
+                "remaining": None,
+                "limit": DEFAULT_EBAY_BROWSE_DAILY_LIMIT,
+                "reset_at_utc": None,
+                "cooldown_until_epoch": 0.0,
+                "exhausted": False,
+                "fetched_at_epoch": 0.0,
+                "cached_at_utc": None,
+                "source": "unfetched",
+                "error": None,
+            }
+        )
+
+
+def _get_ebay_browse_safety_reserve(explicit_reserve: Optional[int] = None) -> int:
+    if explicit_reserve is not None:
+        try:
+            return max(0, int(explicit_reserve))
+        except Exception:
+            pass
+    env_raw = str(os.environ.get("TABULAS_EBAY_BROWSE_RESERVE") or "").strip()
+    if env_raw:
+        try:
+            return max(0, int(env_raw))
+        except Exception:
+            pass
+    try:
+        import Core.config as _cfg_live
+        val = (_cfg_live.RUNTIME_CONFIG or {}).get("ebay_browse_safety_reserve")
+        if val is not None:
+            return max(0, int(val))
+    except Exception:
+        pass
+    return DEFAULT_EBAY_BROWSE_SAFETY_RESERVE
+
+
+def _format_reset_local_hhmm(reset_at_utc: Optional[str]) -> str:
+    raw = str(reset_at_utc or "").strip()
+    if not raw:
+        return ""
+    try:
+        norm_s = raw.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(norm_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        return local_dt.strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+def _parse_iso_epoch(ts_str: Optional[str]) -> Optional[float]:
+    raw = str(ts_str or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _parse_retry_after_seconds(retry_after: Optional[str]) -> Optional[float]:
+    raw = str(retry_after or "").strip()
+    if not raw:
+        return None
+    try:
+        return max(1.0, float(raw))
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(1.0, dt.timestamp() - time.time())
+    except Exception:
+        pass
+    return None
+
+
+def _strip_negative_search_clauses(query: str) -> str:
+    cleaned = re.sub(r'(?:^|\s)-(?:"[^"]+"|\S+)', " ", str(query or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _extract_ebay_http_error_detail(resp: Any, status_code: int) -> str:
+    raw_msg = ""
+    try:
+        payload = resp.json() if hasattr(resp, "json") else {}
+        if isinstance(payload, dict):
+            errs = payload.get("errors")
+            if isinstance(errs, list) and errs:
+                e0 = errs[0] if isinstance(errs[0], dict) else {}
+                raw_msg = str(e0.get("message") or e0.get("longMessage") or e0.get("errorId") or "").strip()
+            if not raw_msg:
+                raw_msg = str(payload.get("error_description") or payload.get("message") or payload.get("error") or "").strip()
+    except Exception:
+        raw_msg = ""
+    if raw_msg:
+        raw_msg = _vault.scrub_secrets_from_text(raw_msg)[:120]
+    if status_code == 401:
+        return "401 (OAuth/API Key Invalid — check Settings -> API Keys)"
+    if status_code == 400:
+        return f"400 (Bad Query{': ' + raw_msg if raw_msg else ''})"
+    return f"{status_code} ({raw_msg})" if raw_msg else f"HTTP {status_code}"
+
+
+def get_ebay_browse_quota_status(
+    *,
+    force_refresh: bool = False,
+    reserve: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Returns cached eBay Browse API daily quota metrics (`count`, `remaining`, `limit`, `reset_at_utc`).
+    Queries eBay Developer Analytics API (`getRateLimits?api_name=browse&api_context=buy`)
+    at most once every 5 minutes unless `force_refresh=True`.
+    """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    csec = _vault.get_secret("EBAY_CLIENT_SECRET")
+    configured = bool(cid and csec)
+    eff_reserve = _get_ebay_browse_safety_reserve(reserve)
+    now_ep = time.time()
+
+    with _EBAY_BROWSE_QUOTA_LOCK:
+        st_copy = dict(_EBAY_BROWSE_QUOTA_STATE)
+        if st_copy.get("cooldown_until_epoch", 0.0) <= now_ep:
+            st_copy["exhausted"] = bool(st_copy.get("remaining") == 0)
+
+    is_fresh = (
+        not force_refresh
+        and st_copy.get("fetched_at_epoch", 0.0) > 0.0
+        and (now_ep - float(st_copy.get("fetched_at_epoch") or 0.0)) < _EBAY_BROWSE_QUOTA_CACHE_TTL_S
+    )
+    can_network = configured and not (
+        str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip() and requests.get is _ORIG_REQUESTS_GET
+    )
+
+    if can_network and not is_fresh:
+        _, _, is_sbx, sbx_mismatch = _resolve_ebay_endpoints(cid)
+        if not sbx_mismatch:
+            tok, tok_err = get_ebay_app_token()
+            if tok:
+                analytics_url = EBAY_SANDBOX_ANALYTICS_RATE_LIMIT_URL if is_sbx else EBAY_ANALYTICS_RATE_LIMIT_URL
+                try:
+                    resp = requests.get(
+                        analytics_url,
+                        headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+                        params={"api_name": "browse", "api_context": "buy"},
+                        timeout=8.0,
+                    )
+                    if getattr(resp, "status_code", 0) == 200:
+                        data = resp.json() if hasattr(resp, "json") else {}
+                        rate_obj = None
+                        for rl in (data or {}).get("rateLimits") or []:
+                            if not isinstance(rl, dict):
+                                continue
+                            for res_item in rl.get("resources") or []:
+                                if not isinstance(res_item, dict):
+                                    continue
+                                rates = res_item.get("rates") or []
+                                if isinstance(rates, list) and rates:
+                                    rate_obj = rates[0]
+                                    break
+                            if rate_obj:
+                                break
+                        if isinstance(rate_obj, dict):
+                            lim_v = int(rate_obj.get("limit") or DEFAULT_EBAY_BROWSE_DAILY_LIMIT)
+                            rem_v = rate_obj.get("remaining")
+                            cnt_v = rate_obj.get("count")
+                            rem_i = max(0, int(rem_v)) if rem_v is not None else None
+                            cnt_i = max(0, int(cnt_v)) if cnt_v is not None else (
+                                max(0, lim_v - rem_i) if rem_i is not None else None
+                            )
+                            reset_s = str(rate_obj.get("reset") or "").strip() or None
+                            now_utc_s = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                            with _EBAY_BROWSE_QUOTA_LOCK:
+                                _EBAY_BROWSE_QUOTA_STATE.update(
+                                    {
+                                        "count": cnt_i,
+                                        "remaining": rem_i,
+                                        "limit": lim_v,
+                                        "reset_at_utc": reset_s,
+                                        "exhausted": (rem_i == 0) if rem_i is not None else False,
+                                        "fetched_at_epoch": time.time(),
+                                        "cached_at_utc": now_utc_s,
+                                        "source": "ebay_analytics_api",
+                                        "error": None,
+                                    }
+                                )
+                                st_copy = dict(_EBAY_BROWSE_QUOTA_STATE)
+                    else:
+                        with _EBAY_BROWSE_QUOTA_LOCK:
+                            _EBAY_BROWSE_QUOTA_STATE["fetched_at_epoch"] = time.time()
+                            _EBAY_BROWSE_QUOTA_STATE["error"] = f"Analytics HTTP {getattr(resp, 'status_code', 0)}"
+                            st_copy = dict(_EBAY_BROWSE_QUOTA_STATE)
+                except Exception as exc:
+                    with _EBAY_BROWSE_QUOTA_LOCK:
+                        _EBAY_BROWSE_QUOTA_STATE["fetched_at_epoch"] = time.time()
+                        _EBAY_BROWSE_QUOTA_STATE["error"] = _vault.scrub_secrets_from_text(str(exc))[:120]
+                        st_copy = dict(_EBAY_BROWSE_QUOTA_STATE)
+            elif tok_err:
+                st_copy["error"] = tok_err
+
+    rem_out = st_copy.get("remaining")
+    lim_out = int(st_copy.get("limit") or DEFAULT_EBAY_BROWSE_DAILY_LIMIT)
+    cnt_out = st_copy.get("count")
+    if cnt_out is None and rem_out is not None:
+        cnt_out = max(0, lim_out - int(rem_out))
+    reset_utc = st_copy.get("reset_at_utc")
+    cooldown_active = float(st_copy.get("cooldown_until_epoch") or 0.0) > time.time()
+    in_reserve = rem_out is not None and int(rem_out) <= eff_reserve
+    exhausted = bool(st_copy.get("exhausted") or cooldown_active or (rem_out is not None and int(rem_out) <= 0))
+    return {
+        "configured": configured,
+        "count": cnt_out,
+        "remaining": rem_out,
+        "limit": lim_out,
+        "reset_at_utc": reset_utc,
+        "reset_local_hhmm": _format_reset_local_hhmm(reset_utc),
+        "reserve": eff_reserve,
+        "in_reserve": bool(in_reserve),
+        "exhausted": exhausted,
+        "cooldown_active": cooldown_active,
+        "cooldown_until_epoch": float(st_copy.get("cooldown_until_epoch") or 0.0),
+        "cached_at_utc": st_copy.get("cached_at_utc"),
+        "source": st_copy.get("source") or "unfetched",
+        "error": st_copy.get("error"),
+    }
+
+
+def record_ebay_browse_429(
+    retry_after_header: Optional[str] = None,
+    *,
+    token: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Opens a 429 quota cooldown for eBay Browse API, resolving `reset_at_utc` from
+    `Retry-After` or eBay Developer Analytics `getRateLimits` (falling back to next UTC midnight).
+    """
+    retry_sec = _parse_retry_after_seconds(retry_after_header)
+    q_info = get_ebay_browse_quota_status(force_refresh=True)
+    reset_utc = q_info.get("reset_at_utc")
+    cooldown_ep = _parse_iso_epoch(reset_utc)
+    if cooldown_ep is None or cooldown_ep <= time.time():
+        if retry_sec is not None:
+            cooldown_ep = time.time() + retry_sec
+            reset_utc = datetime.fromtimestamp(cooldown_ep, tz=timezone.utc).isoformat(timespec="seconds")
+        else:
+            now_dt = datetime.now(timezone.utc)
+            next_midnight = (now_dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1))
+            cooldown_ep = next_midnight.timestamp()
+            reset_utc = next_midnight.isoformat(timespec="seconds")
+
+    with _EBAY_BROWSE_QUOTA_LOCK:
+        _EBAY_BROWSE_QUOTA_STATE.update(
+            {
+                "remaining": 0,
+                "count": int(_EBAY_BROWSE_QUOTA_STATE.get("limit") or DEFAULT_EBAY_BROWSE_DAILY_LIMIT),
+                "reset_at_utc": reset_utc,
+                "cooldown_until_epoch": float(cooldown_ep),
+                "exhausted": True,
+                "fetched_at_epoch": time.time(),
+                "cached_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        )
+    hhmm = _format_reset_local_hhmm(reset_utc)
+    reason = f"429 (Daily quota exhausted — resets {hhmm} local)" if hhmm else "429 (Daily quota exhausted)"
+    return {
+        "reset_at_utc": reset_utc,
+        "reset_local_hhmm": hhmm,
+        "cooldown_until_epoch": float(cooldown_ep),
+        "reason": reason,
+    }
+
+
+def is_ebay_browse_quota_blocked(
+    *,
+    is_background: bool = False,
+    reserve: Optional[int] = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """
+    Returns `(blocked, reason, quota_snapshot)` when eBay Browse is in a 429 cooldown
+    or when a background batch hits the configured daily safety reserve.
+    """
+    eff_reserve = _get_ebay_browse_safety_reserve(reserve)
+    now_ep = time.time()
+    with _EBAY_BROWSE_QUOTA_LOCK:
+        st = dict(_EBAY_BROWSE_QUOTA_STATE)
+    cooldown_ep = float(st.get("cooldown_until_epoch") or 0.0)
+    if cooldown_ep > now_ep:
+        hhmm = _format_reset_local_hhmm(st.get("reset_at_utc"))
+        reason = f"429 (Daily quota exhausted — resets {hhmm} local)" if hhmm else "429 (Daily quota exhausted)"
+        return True, reason, st
+
+    rem = st.get("remaining")
+    if is_background and rem is not None and int(rem) <= eff_reserve:
+        reason = f"429 (Safety reserve active — {int(rem)}/{eff_reserve} remaining for manual refreshes)"
+        return True, reason, st
+    return False, "", st
+
+
 def search_ebay_browse_active(
     query: str,
     *,
@@ -3729,20 +4061,25 @@ def search_ebay_browse_active(
     timeout: float = 10.0,
     token: Optional[str] = None,
     sort: Optional[str] = "price",
+    is_background: bool = False,
+    safety_reserve: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Queries eBay Browse API (`item_summary/search`) filtered to Fixed-Price BIN listings
-    in Trading Cards (`category_ids=212` by default), sorted ascending by price, with
-    US shipping context (`X-EBAY-C-ENDUSERCTX: contextualLocation=country=US`).
-    Includes shipping cost in `total_price` when present.
+    in Trading Cards (`category_ids=212` by default), sorted by a validated eBay enum
+    (`price`, `-price`, `newlyListed`, `endingSoonest`), with US shipping context.
+    Handles HTTP 400 negative-clause retries, 401 credential diagnostics, and 429 quota cooldowns.
     """
     q_clean = str(query or "").strip()
+    cat_str = str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID).strip() or EBAY_TRADING_CARDS_CATEGORY_ID
     if not q_clean:
         return {
             "ok": False,
+            "status_code": 400,
             "error": "empty_query",
+            "error_detail": "400 (Empty Query)",
             "query": "",
-            "category_ids": str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID),
+            "category_ids": cat_str,
             "items": [],
             "currency": "USD",
         }
@@ -3750,9 +4087,26 @@ def search_ebay_browse_active(
     if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip() and requests.get is _ORIG_REQUESTS_GET:
         return {
             "ok": False,
+            "status_code": 0,
             "error": "Live eBay Browse disabled in isolated test mode without mocked requests",
+            "error_detail": "offline_test_guard",
             "query": q_clean,
-            "category_ids": str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID),
+            "category_ids": cat_str,
+            "items": [],
+            "currency": "USD",
+        }
+
+    blocked, blk_reason, blk_state = is_ebay_browse_quota_blocked(is_background=is_background, reserve=safety_reserve)
+    if blocked:
+        return {
+            "ok": False,
+            "status_code": 429,
+            "error": blk_reason,
+            "error_detail": blk_reason,
+            "quota_exhausted": True,
+            "reset_at_utc": blk_state.get("reset_at_utc"),
+            "query": q_clean,
+            "category_ids": cat_str,
             "items": [],
             "currency": "USD",
         }
@@ -3761,30 +4115,38 @@ def search_ebay_browse_active(
     if not active_token:
         active_token, tok_err = get_ebay_app_token()
         if not active_token:
+            is_401 = "401" in str(tok_err or "")
+            err_det = "401 (OAuth/API Key Invalid — check Settings -> API Keys)" if is_401 else (tok_err or "ebay_oauth_unavailable")
             return {
                 "ok": False,
-                "error": tok_err or "ebay_oauth_unavailable",
+                "status_code": 401 if is_401 else 0,
+                "auth_error": is_401,
+                "error": err_det,
+                "error_detail": err_det,
                 "query": q_clean,
-                "category_ids": str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID),
+                "category_ids": cat_str,
                 "items": [],
                 "currency": "USD",
             }
 
-    cat_str = str(category_ids or EBAY_TRADING_CARDS_CATEGORY_ID).strip() or EBAY_TRADING_CARDS_CATEGORY_ID
     lim_str = str(max(1, min(int(limit), 200)))
-    params = {
-        "q": q_clean,
-        "category_ids": cat_str,
-        "filter": "buyingOptions:{FIXED_PRICE}",
-        "limit": lim_str,
-    }
     sort_str = str(sort or "").strip()
-    if sort_str:
-        params["sort"] = sort_str
+    valid_sort = sort_str if sort_str in EBAY_BROWSE_ALLOWED_SORTS else ""
 
     _, browse_url, _, _ = _resolve_ebay_endpoints(_vault.get_secret("EBAY_CLIENT_ID"))
 
-    def _do_get(bearer_tok: str):
+    def _build_params(q_val: str) -> dict[str, str]:
+        p = {
+            "q": q_val,
+            "category_ids": cat_str,
+            "filter": "buyingOptions:{FIXED_PRICE}",
+            "limit": lim_str,
+        }
+        if valid_sort:
+            p["sort"] = valid_sort
+        return p
+
+    def _do_get(bearer_tok: str, q_val: str):
         return requests.get(
             browse_url,
             headers={
@@ -3792,46 +4154,88 @@ def search_ebay_browse_active(
                 "X-EBAY-C-ENDUSERCTX": EBAY_ENDUSER_CTX_US,
                 "Accept": "application/json",
             },
-            params=params,
+            params=_build_params(q_val),
             timeout=timeout,
         )
 
+    used_query = q_clean
+    retried_without_negatives = False
     try:
-        resp = _do_get(active_token)
+        resp = _do_get(active_token, used_query)
         if getattr(resp, "status_code", 0) == 401 and token is None:
             refreshed_tok, tok_err = get_ebay_app_token(force_refresh=True)
             if refreshed_tok:
-                resp = _do_get(refreshed_tok)
+                active_token = refreshed_tok
+                resp = _do_get(refreshed_tok, used_query)
             else:
+                err_det = "401 (OAuth/API Key Invalid — check Settings -> API Keys)"
                 return {
                     "ok": False,
-                    "error": tok_err or "eBay Browse HTTP 401",
-                    "query": q_clean,
+                    "status_code": 401,
+                    "auth_error": True,
+                    "error": tok_err or err_det,
+                    "error_detail": err_det,
+                    "query": used_query,
                     "category_ids": cat_str,
                     "items": [],
                     "currency": "USD",
                 }
+        if getattr(resp, "status_code", 0) == 400:
+            stripped_q = _strip_negative_search_clauses(used_query)
+            if stripped_q and stripped_q != used_query:
+                retried_without_negatives = True
+                used_query = stripped_q
+                resp = _do_get(active_token, used_query)
     except Exception as exc:
         safe_err = _vault.scrub_secrets_from_text(f"{type(exc).__name__}: {exc}")[:200]
         return {
             "ok": False,
+            "status_code": "network_err",
             "error": safe_err,
-            "query": q_clean,
+            "error_detail": f"Network Error ({safe_err[:80]})",
+            "query": used_query,
             "category_ids": cat_str,
             "items": [],
             "currency": "USD",
         }
 
     status_code = getattr(resp, "status_code", 0)
-    if status_code != 200:
+    if status_code == 429:
+        hdrs = getattr(resp, "headers", None) or {}
+        retry_after = hdrs.get("Retry-After") if hasattr(hdrs, "get") else None
+        q_429 = record_ebay_browse_429(retry_after, token=active_token)
         return {
             "ok": False,
-            "error": f"eBay Browse HTTP {status_code}",
-            "query": q_clean,
+            "status_code": 429,
+            "quota_exhausted": True,
+            "reset_at_utc": q_429.get("reset_at_utc"),
+            "error": q_429["reason"],
+            "error_detail": q_429["reason"],
+            "query": used_query,
             "category_ids": cat_str,
             "items": [],
             "currency": "USD",
         }
+
+    if status_code != 200:
+        err_det = _extract_ebay_http_error_detail(resp, status_code)
+        return {
+            "ok": False,
+            "status_code": status_code,
+            "auth_error": status_code == 401,
+            "error": err_det,
+            "error_detail": err_det,
+            "query": used_query,
+            "category_ids": cat_str,
+            "items": [],
+            "currency": "USD",
+        }
+
+    with _EBAY_BROWSE_QUOTA_LOCK:
+        if _EBAY_BROWSE_QUOTA_STATE.get("count") is not None:
+            _EBAY_BROWSE_QUOTA_STATE["count"] = int(_EBAY_BROWSE_QUOTA_STATE["count"]) + 1
+        if _EBAY_BROWSE_QUOTA_STATE.get("remaining") is not None:
+            _EBAY_BROWSE_QUOTA_STATE["remaining"] = max(0, int(_EBAY_BROWSE_QUOTA_STATE["remaining"]) - 1)
 
     try:
         payload = resp.json() if hasattr(resp, "json") else {}
@@ -3879,8 +4283,11 @@ def search_ebay_browse_active(
 
     return {
         "ok": True,
+        "status_code": 200,
         "error": None,
-        "query": q_clean,
+        "error_detail": None,
+        "retried_without_negatives": retried_without_negatives,
+        "query": used_query,
         "category_ids": cat_str,
         "items": normalized_items,
         "currency": currency,

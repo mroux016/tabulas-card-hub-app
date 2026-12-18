@@ -758,7 +758,71 @@ def lookup_card_details(
 def _bool_str(val: Any) -> bool:
     if isinstance(val, bool):
         return val
+    try:
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return False
+    except Exception:
+        pass
     return str(val or "").strip().lower() in ("true", "1", "yes", "y")
+
+
+INVENTORY_BOOLEAN_COLUMNS: frozenset[str] = frozenset(
+    {
+        "is_auto",
+        "is_relic",
+        "is_rookie",
+        "manual_attr_override",
+        "needs_revalue",
+        "manual_override",
+        "is_graded",
+        "is_rip_card",
+        "slab_verified",
+        "skip_label",
+        "label_printed",
+        "auto_revalue",
+    }
+)
+
+
+def _normalize_field_for_diff(col: str, val: Any) -> Any:
+    """
+    Canonical field normalizer for inventory diffing and merge comparisons.
+    Treats None, "", "false", "0", "no", "nan", "<NA>", and False identically as False
+    for boolean columns, and strips/normalizes text/Set/Card Number/Print Run columns.
+    """
+    col_s = str(col or "").strip()
+    col_low = col_s.lower()
+    is_na = False
+    try:
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            is_na = True
+    except Exception:
+        is_na = False
+
+    if col_low in INVENTORY_BOOLEAN_COLUMNS:
+        if is_na:
+            return False
+        if isinstance(val, bool):
+            return val
+        s_low = str(val).strip().lower()
+        if s_low in ("", "false", "0", "no", "n", "nan", "<na>", "none"):
+            return False
+        if s_low in ("true", "1", "yes", "y"):
+            return True
+        return False
+
+    if is_na:
+        return ""
+    s = str(val).strip()
+    if s.lower() in ("nan", "<na>", "none"):
+        return ""
+    if col_low in ("card number", "card_number"):
+        return s.lstrip("#")
+    if col_low == "set":
+        return normalize_set_name(s) if s else ""
+    if col_low in ("print run", "print_run"):
+        return format_print_run(s)
+    return s
 
 
 def derive_canonical_attributes_from_checklist_row(
@@ -1098,126 +1162,331 @@ def sync_card_attributes_with_checklist(
     return {"row": out, "checklist_attrs": chk, "deviations": [], "requires_deviation_confirm": False}
 
 
+def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame]) -> Optional[dict[str, Any]]:
+    """Builds an O(1) lookup index for a single set's checklist DataFrame."""
+    if set_df is None or set_df.empty or "Card Number" not in set_df.columns:
+        return None
+    clean_set = normalize_set_name(set_name)
+    by_cnum_lower: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_cnum_norm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_cnum_sub_exact: dict[tuple[str, str], dict[str, Any]] = {}
+    by_cnum_sub_canon: dict[tuple[str, str], dict[str, Any]] = {}
+    derived_cache: dict[int, dict[str, Any]] = {}
+
+    for rec in set_df.to_dict(orient="records"):
+        cnum_raw = str(rec.get("Card Number") or "").strip().lstrip("#")
+        if not cnum_raw:
+            continue
+        sub_raw = str(rec.get("Subset") or rec.get("Subset_Parallel") or "Base").strip() or "Base"
+        c_low = cnum_raw.lower()
+        c_n = norm(cnum_raw)
+        rec_copy = dict(rec)
+        rec_copy["_sub_resolved"] = sub_raw
+        rec_copy["_pr_fmt"] = format_print_run(rec.get("Print Run") or rec.get("Print_Run") or "")
+        by_cnum_lower[c_low].append(rec_copy)
+        if c_n:
+            by_cnum_norm[c_n].append(rec_copy)
+        sk_ex = (c_low, sub_raw.lower())
+        if sk_ex not in by_cnum_sub_exact:
+            by_cnum_sub_exact[sk_ex] = rec_copy
+        sk_cn = (c_low, canonical_subset_key(sub_raw, clean_set))
+        if sk_cn not in by_cnum_sub_canon:
+            by_cnum_sub_canon[sk_cn] = rec_copy
+
+    return {
+        "set_name": clean_set,
+        "by_cnum_lower": by_cnum_lower,
+        "by_cnum_norm": by_cnum_norm,
+        "by_cnum_sub_exact": by_cnum_sub_exact,
+        "by_cnum_sub_canon": by_cnum_sub_canon,
+        "derived_cache": derived_cache,
+    }
+
+
+def _resolve_from_set_index(
+    idx_obj: Optional[dict[str, Any]],
+    card_number: str,
+    subset_parallel: str = "",
+) -> dict[str, Any]:
+    clean_cnum = str(card_number or "").strip().lstrip("#")
+    req_sub = str(subset_parallel or "").strip()
+    if idx_obj is None or not clean_cnum:
+        return {"found": False}
+    c_low = clean_cnum.lower()
+    matches = idx_obj["by_cnum_lower"].get(c_low)
+    if not matches:
+        matches = idx_obj["by_cnum_norm"].get(norm(clean_cnum))
+    if not matches:
+        return {"found": False}
+
+    chosen = None
+    req_valid = False
+    if req_sub:
+        req_low = req_sub.lower()
+        chosen = idx_obj["by_cnum_sub_exact"].get((c_low, req_low))
+        if chosen is not None:
+            req_valid = True
+        else:
+            req_canon = canonical_subset_key(req_sub, idx_obj["set_name"])
+            chosen = idx_obj["by_cnum_sub_canon"].get((c_low, req_canon))
+            if chosen is not None:
+                req_valid = True
+            else:
+                for cand in matches:
+                    if cand["_sub_resolved"].lower() == req_low:
+                        chosen = cand
+                        req_valid = True
+                        break
+                    if canonical_subset_key(cand["_sub_resolved"], idx_obj["set_name"]) == req_canon:
+                        chosen = cand
+                        req_valid = True
+                        break
+
+    if chosen is None:
+        unnumbered = [m for m in matches if not m.get("_pr_fmt")]
+        pool = unnumbered if unnumbered else matches
+        base_rows = [m for m in pool if m["_sub_resolved"].lower() in ("", "base", "base set")]
+        chosen = base_rows[0] if base_rows else min(pool, key=lambda m: len(m["_sub_resolved"]))
+        req_valid = not bool(req_sub)
+
+    cid = id(chosen)
+    derived = idx_obj["derived_cache"].get(cid)
+    if derived is None:
+        derived = derive_canonical_attributes_from_checklist_row(chosen, set_name=idx_obj["set_name"])
+        idx_obj["derived_cache"][cid] = derived
+
+    return {
+        "found": True,
+        "set_name": idx_obj["set_name"],
+        "card_number": str(chosen.get("Card Number") or clean_cnum).strip().lstrip("#"),
+        "subset_parallel": chosen["_sub_resolved"],
+        "requested_subset_valid": bool(req_valid),
+        "subset_corrected": bool(req_sub and not req_valid),
+        **derived,
+    }
+
+
+_MISMATCH_FIELD_CATEGORIES: dict[str, str] = {
+    "Is_Auto": "Auto",
+    "Auto_Type": "Auto",
+    "Print Run": "Print Run / Serial",
+    "Is_Relic": "Relic",
+    "Is_Rookie": "Rookie",
+    "Subset": "Subset",
+    "Player": "Player/Team",
+    "Team": "Player/Team",
+    "Attributes": "Attributes",
+}
+
+
 def audit_inventory_attributes_against_checklist(
     inventory_df: Optional[pd.DataFrame] = None,
     *,
     checklist_df: Optional[pd.DataFrame] = None,
     skus: Optional[Sequence[str]] = None,
+    set_names: Optional[Sequence[str]] = None,
+    subset_filter: str = "",
+    search_query: str = "",
+    mismatch_types: Optional[Sequence[str]] = None,
     apply_fixes: bool = False,
     db_path: Optional[Path | str] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """
-    Scans all non-Sold, non-Manual_Attr_Override inventory SKUs against checklists using
-    `(Set, Card_Number, Subset)` (Card Number primary), reports field diffs, and optionally
-    syncs selected/all mismatches while setting `Needs_Revalue = True` and invalidating stale cache.
+    O(1)-indexed scan of non-Sold, non-Manual_Attr_Override inventory SKUs against
+    set checklists using `(Set, Card_Number, Subset)`. Supports pre-run filters,
+    verbose per-set `progress_cb`, cooperative `cancel_event`, and `apply_fixes`.
     """
+    from datetime import datetime, timezone
+
     df_in = inventory_df.copy() if inventory_df is not None else load_inventory_df()
+    gen_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if df_in is None or df_in.empty:
-        return {"ok": True, "success": True, "scanned": 0, "mismatches": [], "fixed_count": 0, "skipped_overridden": 0}
+        return {
+            "ok": True,
+            "success": True,
+            "scanned": 0,
+            "sets_scanned": 0,
+            "mismatches": [],
+            "mismatch_count": 0,
+            "fixed_count": 0,
+            "fixed_skus": [],
+            "skipped_overridden": 0,
+            "cancelled": False,
+            "generated_at_utc": gen_utc,
+        }
 
     sku_filter = {str(s).strip().upper() for s in (skus or ()) if str(s or "").strip()}
+    target_set_keys = {
+        canonical_set_key(str(s).strip())
+        for s in (set_names or ())
+        if str(s or "").strip() and str(s).strip().lower() not in ("all", "all sets")
+    }
+    sub_filter_low = str(subset_filter or "").strip().lower()
+    if sub_filter_low in ("all", "all subsets"):
+        sub_filter_low = ""
+    search_low = str(search_query or "").strip().lower()
+    want_types = {str(t).strip().lower() for t in (mismatch_types or ()) if str(t or "").strip() and str(t).strip().lower() != "all"}
+
     mismatches: list[dict[str, Any]] = []
     skipped_overridden = 0
     scanned = 0
     fixed_skus: list[str] = []
     invalidated_keys: set[str] = set()
-    set_slice_cache: dict[str, pd.DataFrame] = {}
 
-    for idx_r, row_s in df_in.iterrows():
-        if str(row_s.get("Status") or "").strip().lower() == "sold":
+    # Group eligible inventory indices by normalized Set name so each checklist is indexed once
+    rows_by_set: dict[str, list[tuple[Any, dict[str, Any]]]] = defaultdict(list)
+    for idx_r, row_rec in zip(df_in.index, df_in.to_dict(orient="records")):
+        if str(row_rec.get("Status") or "").strip().lower() == "sold":
             continue
-        sku_s = str(row_s.get("SKU") or "").strip()
+        sku_s = str(row_rec.get("SKU") or "").strip()
         if not sku_s:
             continue
         if sku_filter and sku_s.upper() not in sku_filter:
             continue
-        if _bool_str(row_s.get("Manual_Attr_Override")):
+        set_s = normalize_set_name(row_rec.get("Set") or "")
+        if target_set_keys and canonical_set_key(set_s) not in target_set_keys:
+            continue
+        sub_s = str(row_rec.get("Subset") or "Base").strip() or "Base"
+        if sub_filter_low and sub_filter_low not in sub_s.lower():
+            continue
+        if search_low:
+            blob = f"{sku_s} {set_s} {sub_s} {row_rec.get('Card Number', '')} {row_rec.get('Player', '')} {row_rec.get('Team', '')}".lower()
+            if search_low not in blob:
+                continue
+        if _bool_str(row_rec.get("Manual_Attr_Override")):
             skipped_overridden += 1
             continue
+        rows_by_set[set_s].append((idx_r, row_rec))
 
-        scanned += 1
-        set_s = normalize_set_name(row_s.get("Set") or "")
-        cnum_s = str(row_s.get("Card Number") or "").strip().lstrip("#")
-        sub_s = str(row_s.get("Subset") or "Base").strip() or "Base"
-        if checklist_df is None:
-            if set_s not in set_slice_cache:
-                set_slice_cache[set_s] = _load_set_checklist_df_for_attrs(set_s)
-            chk_source = set_slice_cache[set_s]
-        else:
-            chk_source = checklist_df
-        if chk_source is None or chk_source.empty:
-            continue
-        chk = resolve_checklist_attributes(set_s, cnum_s, sub_s, checklist_df=chk_source)
-        if not chk.get("found"):
-            continue
+    total_sets = len(rows_by_set)
+    sets_scanned = 0
+    cancelled = False
 
-        diffs: dict[str, dict[str, Any]] = {}
-        if chk.get("subset_corrected") and sub_s.lower() != chk["subset_parallel"].lower():
-            diffs["Subset"] = {"current": sub_s, "checklist": chk["subset_parallel"]}
-        cur_pr = format_print_run(row_s.get("Print Run") or "")
-        if cur_pr != chk["Print_Run"]:
-            diffs["Print Run"] = {"current": cur_pr, "checklist": chk["Print_Run"]}
-        cur_auto = _bool_str(row_s.get("Is_Auto"))
-        if cur_auto != bool(chk["Is_Auto"]):
-            diffs["Is_Auto"] = {"current": cur_auto, "checklist": bool(chk["Is_Auto"])}
-        cur_atype = str(row_s.get("Auto_Type") or "").strip()
-        if cur_atype != str(chk["Auto_Type"] or "").strip():
-            diffs["Auto_Type"] = {"current": cur_atype, "checklist": str(chk["Auto_Type"] or "").strip()}
-        cur_relic = _bool_str(row_s.get("Is_Relic"))
-        if cur_relic != bool(chk["Is_Relic"]):
-            diffs["Is_Relic"] = {"current": cur_relic, "checklist": bool(chk["Is_Relic"])}
-        cur_rc = _bool_str(row_s.get("Is_Rookie"))
-        if cur_rc != bool(chk["Is_Rookie"]):
-            diffs["Is_Rookie"] = {"current": cur_rc, "checklist": bool(chk["Is_Rookie"])}
-        cur_attrs = str(row_s.get("Attributes") or "").strip()
-        if cur_attrs != str(chk["Attributes"] or "").strip():
-            diffs["Attributes"] = {"current": cur_attrs, "checklist": str(chk["Attributes"] or "").strip()}
+    for set_idx, (set_s, set_rows) in enumerate(rows_by_set.items(), start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+        sets_scanned += 1
+        chk_source = _load_set_checklist_df_for_attrs(set_s, checklist_df=checklist_df)
+        set_index = _build_set_checklist_attr_index(set_s, chk_source)
+        set_scanned = 0
+        set_mm_count = 0
 
-        if not diffs:
+        if set_index is None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(set_idx, total_sets, f"[Set {set_idx}/{total_sets}] {set_s} — no checklist found ({len(set_rows)} SKUs)")
+                except Exception:
+                    pass
             continue
 
-        mismatches.append({
-            "sku": sku_s,
-            "set": set_s,
-            "card_number": cnum_s,
-            "subset": sub_s,
-            "player": str(row_s.get("Player") or chk.get("Player") or ""),
-            "diffs": diffs,
-        })
+        for row_pos, (idx_r, row_rec) in enumerate(set_rows, start=1):
+            if cancel_event is not None and (row_pos % 250 == 0) and cancel_event.is_set():
+                cancelled = True
+                break
+            sku_s = str(row_rec.get("SKU") or "").strip()
+            cnum_s = str(row_rec.get("Card Number") or "").strip().lstrip("#")
+            sub_s = str(row_rec.get("Subset") or "Base").strip() or "Base"
+            scanned += 1
+            set_scanned += 1
 
-        if apply_fixes:
+            chk = _resolve_from_set_index(set_index, cnum_s, sub_s)
+            if not chk.get("found"):
+                continue
+
+            diffs: dict[str, dict[str, Any]] = {}
+            if chk.get("subset_corrected") and sub_s.lower() != chk["subset_parallel"].lower():
+                diffs["Subset"] = {"current": sub_s, "checklist": chk["subset_parallel"]}
+            cur_pr = format_print_run(row_rec.get("Print Run") or "")
+            if cur_pr != chk["Print_Run"]:
+                diffs["Print Run"] = {"current": cur_pr, "checklist": chk["Print_Run"]}
+            cur_auto = _bool_str(row_rec.get("Is_Auto"))
+            if cur_auto != bool(chk["Is_Auto"]):
+                diffs["Is_Auto"] = {"current": cur_auto, "checklist": bool(chk["Is_Auto"])}
+            cur_atype = str(row_rec.get("Auto_Type") or "").strip()
+            if cur_atype != str(chk["Auto_Type"] or "").strip():
+                diffs["Auto_Type"] = {"current": cur_atype, "checklist": str(chk["Auto_Type"] or "").strip()}
+            cur_relic = _bool_str(row_rec.get("Is_Relic"))
+            if cur_relic != bool(chk["Is_Relic"]):
+                diffs["Is_Relic"] = {"current": cur_relic, "checklist": bool(chk["Is_Relic"])}
+            cur_rc = _bool_str(row_rec.get("Is_Rookie"))
+            if cur_rc != bool(chk["Is_Rookie"]):
+                diffs["Is_Rookie"] = {"current": cur_rc, "checklist": bool(chk["Is_Rookie"])}
+            cur_attrs = str(row_rec.get("Attributes") or "").strip()
+            if cur_attrs != str(chk["Attributes"] or "").strip():
+                diffs["Attributes"] = {"current": cur_attrs, "checklist": str(chk["Attributes"] or "").strip()}
+
+            if not diffs:
+                continue
+
+            categories = sorted({
+                _MISMATCH_FIELD_CATEGORIES.get(k, k)
+                for k in diffs.keys()
+            })
+            if want_types:
+                cat_lows = {c.lower() for c in categories} | {k.lower() for k in diffs.keys()}
+                if not (want_types & cat_lows):
+                    continue
+
+            set_mm_count += 1
+            mismatches.append({
+                "sku": sku_s,
+                "set": set_s,
+                "card_number": cnum_s,
+                "subset": sub_s,
+                "player": str(row_rec.get("Player") or chk.get("Player") or ""),
+                "team": str(row_rec.get("Team") or chk.get("Team") or ""),
+                "mismatch_categories": categories,
+                "diffs": diffs,
+            })
+
+            if apply_fixes:
+                try:
+                    from Core.valuation_engine import build_stack_cache_key
+
+                    old_sk = build_stack_cache_key(row_rec)
+                    if old_sk:
+                        invalidated_keys.add(old_sk)
+                except Exception:
+                    pass
+
+                if "Subset" in diffs:
+                    df_in.at[idx_r, "Subset"] = chk["subset_parallel"]
+                df_in.at[idx_r, "Print Run"] = chk["Print_Run"]
+                df_in.at[idx_r, "Is_Auto"] = "True" if chk["Is_Auto"] else "False"
+                df_in.at[idx_r, "Auto_Type"] = chk["Auto_Type"]
+                df_in.at[idx_r, "Is_Relic"] = "True" if chk["Is_Relic"] else "False"
+                df_in.at[idx_r, "Relic_Type"] = chk["Relic_Type"]
+                df_in.at[idx_r, "Is_Rookie"] = "True" if chk["Is_Rookie"] else "False"
+                df_in.at[idx_r, "Attributes"] = chk["Attributes"]
+                df_in.at[idx_r, "Needs_Revalue"] = "True"
+                df_in.at[idx_r, "Needs_Revalue_Reason"] = f"Checklist attribute sync ({', '.join(diffs.keys())})"
+                fixed_skus.append(sku_s)
+
+                try:
+                    from Core.valuation_engine import build_stack_cache_key
+
+                    new_sk = build_stack_cache_key(df_in.loc[idx_r].to_dict())
+                    if new_sk:
+                        invalidated_keys.add(new_sk)
+                except Exception:
+                    pass
+
+        if progress_cb is not None:
             try:
-                from Core.valuation_engine import build_stack_cache_key, invalidate_stack_cache_key
-
-                old_sk = build_stack_cache_key(row_s.to_dict())
-                if old_sk:
-                    invalidated_keys.add(old_sk)
-            except Exception:
-                old_sk = ""
-
-            if "Subset" in diffs:
-                df_in.at[idx_r, "Subset"] = chk["subset_parallel"]
-            df_in.at[idx_r, "Print Run"] = chk["Print_Run"]
-            df_in.at[idx_r, "Is_Auto"] = "True" if chk["Is_Auto"] else "False"
-            df_in.at[idx_r, "Auto_Type"] = chk["Auto_Type"]
-            df_in.at[idx_r, "Is_Relic"] = "True" if chk["Is_Relic"] else "False"
-            df_in.at[idx_r, "Relic_Type"] = chk["Relic_Type"]
-            df_in.at[idx_r, "Is_Rookie"] = "True" if chk["Is_Rookie"] else "False"
-            df_in.at[idx_r, "Attributes"] = chk["Attributes"]
-            df_in.at[idx_r, "Needs_Revalue"] = "True"
-            df_in.at[idx_r, "Needs_Revalue_Reason"] = f"Checklist attribute sync ({', '.join(diffs.keys())})"
-            fixed_skus.append(sku_s)
-
-            try:
-                from Core.valuation_engine import build_stack_cache_key
-
-                new_sk = build_stack_cache_key(df_in.loc[idx_r].to_dict())
-                if new_sk:
-                    invalidated_keys.add(new_sk)
+                progress_cb(
+                    set_idx,
+                    total_sets,
+                    f"[Set {set_idx}/{total_sets}] {set_s} — {set_scanned} SKUs scanned | {set_mm_count} mismatch(es)",
+                )
             except Exception:
                 pass
+        if cancelled:
+            break
 
-    if apply_fixes and fixed_skus:
+    if apply_fixes and fixed_skus and not cancelled:
         save_inventory_df(df_in)
         try:
             from Core.valuation_engine import invalidate_stack_cache_key
@@ -1244,11 +1513,14 @@ def audit_inventory_attributes_against_checklist(
         "ok": True,
         "success": True,
         "scanned": scanned,
+        "sets_scanned": sets_scanned,
         "skipped_overridden": skipped_overridden,
         "mismatch_count": len(mismatches),
         "mismatches": mismatches,
-        "fixed_count": len(fixed_skus),
-        "fixed_skus": fixed_skus,
+        "fixed_count": len(fixed_skus) if not cancelled else 0,
+        "fixed_skus": fixed_skus if not cancelled else [],
+        "cancelled": cancelled,
+        "generated_at_utc": gen_utc,
     }
 
 
@@ -1259,6 +1531,8 @@ def cleanup_redundant_set_prefixes_in_checklists(
     *,
     dry_run: bool = True,
     set_names: Optional[Sequence[str]] = None,
+    subset_filter: str = "",
+    search_query: str = "",
     selected_pairs: Optional[Sequence[dict[str, Any]]] = None,
     sync_inventory_and_refs: bool = True,
     set_checklists_dir: Optional[Path | str] = None,
@@ -1268,6 +1542,8 @@ def cleanup_redundant_set_prefixes_in_checklists(
     reference_templates_dir: Optional[Path | str] = None,
     db_path: Optional[Path | str] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """
     Scans `Set_Checklists/*.csv` (and `Master_Checklist.csv`) for redundant set-name
@@ -1396,8 +1672,16 @@ def cleanup_redundant_set_prefixes_in_checklists(
     seen_affected_sk: set[str] = set()
 
     _emit(f"Scanning {len(csv_files)} set checklist(s) for redundant subset prefixes (dry_run={dry_run})...")
+    sub_filter_low = str(subset_filter or "").strip().lower()
+    search_low = str(search_query or "").strip().lower()
+    total_csvs = len(csv_files)
+    cancelled = False
 
-    for csv_p in csv_files:
+    for csv_idx, csv_p in enumerate(csv_files, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            _emit("⏹ Redundant subset scan cancelled by user.")
+            break
         try:
             df = pd.read_csv(csv_p, dtype=str, keep_default_na=False)
         except Exception:
@@ -1428,6 +1712,7 @@ def cleanup_redundant_set_prefixes_in_checklists(
             continue
 
         sets_scanned += 1
+        set_redundant_subsets: set[str] = set()
 
         # Build existing (norm(Card_Number), norm(Subset)) -> set of row indices for collision guard
         existing_by_cnum_sub: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -1444,6 +1729,10 @@ def cleanup_redundant_set_prefixes_in_checklists(
             row_sk = canonical_set_key(row_set)
             old_sub = str(row_r.get(sub_col) or "").strip()
             if not old_sub:
+                continue
+            if sub_filter_low and sub_filter_low not in old_sub.lower():
+                continue
+            if search_low and search_low not in f"{row_set} {old_sub}".lower():
                 continue
             new_sub = strip_redundant_set_prefix(row_set, old_sub)
             if not new_sub or new_sub == old_sub:
@@ -1470,6 +1759,7 @@ def cleanup_redundant_set_prefixes_in_checklists(
                     "ref_images_affected": len(ref_cands),
                     "collisions_skipped": 0,
                 }
+            set_redundant_subsets.add(old_sub)
 
             if has_collision:
                 diff_map[dkey]["collisions_skipped"] += 1
@@ -1488,6 +1778,15 @@ def cleanup_redundant_set_prefixes_in_checklists(
                     seen_affected_sk.add(row_sk)
                     affected_sets_list.append(row_set)
 
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    csv_idx,
+                    total_csvs,
+                    f"[Set {csv_idx}/{total_csvs}] {set_name_disp} — {len(set_redundant_subsets)} redundant subset(s)",
+                )
+            except Exception:
+                pass
         if csv_dirty and not dry_run:
             modified_csv_frames.append((csv_p, df))
             _emit(f"  [Clean] {set_name_disp}: cleaned subset prefixes in {csv_p.name}")
@@ -1502,7 +1801,7 @@ def cleanup_redundant_set_prefixes_in_checklists(
     updated_batch_rows = 0
     renamed_ref_images = 0
 
-    if not dry_run and (modified_csv_frames or any(d["checklist_rows_affected"] > 0 for d in diffs_list)):
+    if not cancelled and not dry_run and (modified_csv_frames or any(d["checklist_rows_affected"] > 0 for d in diffs_list)):
         # 1. Atomically write modified Set_Checklists/*.csv
         for csv_p, df_mod in modified_csv_frames:
             atomic_write_text(csv_p, df_mod.to_csv(index=False), encoding="utf-8-sig")
@@ -1646,11 +1945,15 @@ def cleanup_redundant_set_prefixes_in_checklists(
             except Exception:
                 pass
 
+    from datetime import datetime, timezone
+
     return {
         "ok": True,
         "success": True,
         "dry_run": bool(dry_run),
-        "applied": not bool(dry_run),
+        "applied": not bool(dry_run) and not cancelled,
+        "cancelled": cancelled,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sets_scanned": sets_scanned,
         "sets_affected": len({d["set_key"] for d in diffs_list if d["checklist_rows_affected"] > 0}),
         "affected_sets": affected_sets_list,
@@ -2019,6 +2322,9 @@ def save_inventory_df(df: pd.DataFrame, *, allow_mass_delete: bool = False) -> p
     out["Is_Graded"] = out["Is_Graded"].replace("", "False")
     out["Slab_Verified"] = out["Slab_Verified"].replace("", "False")
     out["Skip_Label"] = out["Skip_Label"].replace("", "False")
+    for bool_col in ("Is_Auto", "Is_Relic", "Is_Rookie", "Manual_Attr_Override", "Needs_Revalue"):
+        if bool_col in out.columns:
+            out[bool_col] = out[bool_col].map(lambda v: "True" if _bool_str(v) else "False")
     out = normalize_print_label_df(out)
     out["Card Number"] = out["Card Number"].fillna("").astype(str).str.strip().str.lstrip("#")
     out["Print Run"] = out["Print Run"].map(format_print_run)
@@ -2132,7 +2438,7 @@ def merge_inventory_updates_by_sku(
                 new_val = normalize_set_name(u_row.get(col)) if col == "Set" else u_row.get(col)
                 if b_rec is not None:
                     old_val = normalize_set_name(b_rec.get(col, "")) if col == "Set" else b_rec.get(col, "")
-                    if str(new_val) == str(old_val):
+                    if _normalize_field_for_diff(col, new_val) == _normalize_field_for_diff(col, old_val):
                         continue
                 if col not in fresh_df.columns:
                     fresh_df[col] = ""

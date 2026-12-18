@@ -283,19 +283,54 @@ SINGLETON_JOB_TYPES: frozenset[str] = frozenset({
 })
 
 
+def _build_valuation_mode_signature(job_type: str, pl: Optional[dict] = None) -> str:
+    """
+    Builds a mode+scope-aware deduplication signature for valuation jobs
+    (`refresh_market_valuations` / `price_cards`).
+    Identical mode+scope returns the same signature (409 dedup), while distinct
+    modes (e.g. Revalue All vs Unvalued vs Stale) yield distinct signatures so they queue cleanly.
+    """
+    import hashlib as _hashlib
+
+    p = pl if isinstance(pl, dict) else {}
+    mode_s = str(p.get("mode") or "").strip().lower()
+    if not mode_s:
+        if p.get("unvalued_only") or str(p.get("scope") or "").strip().lower() == "unvalued_only":
+            mode_s = "unvalued_only"
+        elif p.get("needs_revalue_only"):
+            mode_s = "stale_or_needs_revalue"
+        elif p.get("force_refresh") or p.get("bypass_ttl_cache"):
+            mode_s = "revalue_all"
+        else:
+            mode_s = "standard"
+
+    raw_skus = p.get("skus") if isinstance(p.get("skus"), list) else (
+        [p.get("sku") or p.get("SKU")] if (p.get("sku") or p.get("SKU")) else []
+    )
+    clean_skus = sorted({str(s).strip().upper() for s in raw_skus if str(s or "").strip()})
+    scope: dict[str, object] = {
+        "mode": mode_s,
+        "set_filter": str(p.get("set_filter") or p.get("set_name") or "").strip().lower(),
+        "batch": str(p.get("batch_name") or p.get("batchName") or "").strip().lower(),
+        "skus": clean_skus,
+    }
+    digest = _hashlib.sha256(json.dumps(scope, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    return f"singleton:refresh_market_valuations:{mode_s}:{digest}"
+
+
 def build_job_target_signature(job_type: str, payload: Optional[dict] = None) -> str:
     """Builds a deterministic deduplication signature for an in-flight background job."""
     import hashlib as _hashlib
 
     jt = str(job_type or "").strip().lower()
     pl = payload if isinstance(payload, dict) else {}
-    if jt in SINGLETON_JOB_TYPES:
-        return f"singleton:{jt}"
-    if jt == "price_cards":
+    if jt in ("refresh_market_valuations", "price_cards"):
         has_skus = bool(pl.get("skus") or pl.get("sku") or pl.get("SKU"))
         has_batch = bool(str(pl.get("batch_name") or pl.get("batchName") or "").strip())
-        if not has_skus and not has_batch:
-            return "singleton:refresh_market_valuations"
+        if jt == "refresh_market_valuations" or (not has_skus and not has_batch):
+            return _build_valuation_mode_signature(jt, pl)
+    if jt in SINGLETON_JOB_TYPES:
+        return f"singleton:{jt}"
 
     scope: dict[str, object] = {}
     b_name = str(pl.get("batch_name") or pl.get("batchName") or "").strip()
@@ -373,7 +408,10 @@ def find_inflight_duplicate_job(
                 meta_pl = None
             active_sig = build_job_target_signature(active_jt, meta_pl if isinstance(meta_pl, dict) else None)
 
-        is_dup = (jt in SINGLETON_JOB_TYPES and active_jt == jt) or (bool(active_sig) and active_sig == cand_sig)
+        is_dup = (
+            (jt in SINGLETON_JOB_TYPES and jt != "refresh_market_valuations" and active_jt == jt)
+            or (bool(active_sig) and active_sig == cand_sig)
+        )
         if is_dup:
             return {
                 "lane": sk,
@@ -384,6 +422,29 @@ def find_inflight_duplicate_job(
                 "target_signature": active_sig,
                 "job_id": str(st.get("job_id") or ""),
             }
+
+    # Also check queued jobs across lanes so identical queued mode/scope returns 409
+    for sk in _general_process_lane_keys():
+        if excl and sk == excl:
+            continue
+        for q_item in load_lane_job_queue(sk):
+            if not isinstance(q_item, dict):
+                continue
+            q_jt = str(q_item.get("job_type") or "").strip().lower()
+            q_pl = q_item.get("payload") if isinstance(q_item.get("payload"), dict) else None
+            q_sig = build_job_target_signature(q_jt, q_pl)
+            if (jt in SINGLETON_JOB_TYPES and jt != "refresh_market_valuations" and q_jt == jt) or (
+                bool(q_sig) and q_sig == cand_sig
+            ):
+                return {
+                    "lane": sk,
+                    "pid": 0,
+                    "status": "QUEUED",
+                    "job_type": q_jt,
+                    "title": str(q_item.get("title") or q_jt),
+                    "target_signature": q_sig,
+                    "job_id": str(q_item.get("queue_id") or ""),
+                }
     return None
 
 _SLOT_DISPATCH_LOCK = threading.Lock()
@@ -1564,6 +1625,40 @@ def promote_next_queued_job(completed_lane: str, run_log_path: Optional[Path] = 
     )
 
 
+def drain_queued_jobs_on_idle_lanes() -> list[dict]:
+    """Promotes queued jobs on any idle general worker lane (e.g., after a mutating background task finishes)."""
+    promoted: list[dict] = []
+    for sk in _general_process_lane_keys():
+        if not load_lane_job_queue(sk):
+            continue
+        is_busy, _ = _is_slot_currently_busy(sk)
+        if not is_busy:
+            res_p = promote_next_queued_job(sk)
+            if res_p:
+                promoted.append(res_p)
+    return promoted
+
+
+def _find_running_valuation_slot(exclude_slot: Optional[str] = None) -> tuple[Optional[str], int]:
+    """Returns `(lane, pid)` if a `refresh_market_valuations` or `price_cards` worker is active."""
+    now_t = time.time()
+    excl = str(exclude_slot or "").strip()
+    for sk in _general_process_lane_keys():
+        if excl and sk == excl:
+            continue
+        st = get_active_job_state(lane=sk)
+        if str(st.get("status") or "").upper() not in ACTIVE_JOB_STATUSES:
+            continue
+        if str(st.get("job_type") or "").strip().lower() not in ("refresh_market_valuations", "price_cards"):
+            continue
+        pid_val = int(st.get("pid", 0) or 0)
+        start_ep = float(st.get("start_epoch") or 0.0)
+        in_grace = (now_t - start_ep) < 25.0 if start_ep > 0 else False
+        if (pid_val > 0 and _is_pid_running(pid_val)) or in_grace:
+            return sk, pid_val
+    return None, 0
+
+
 def _default_idle_state(lane: str) -> dict:
     base_lane = base_lane_from_slot(lane)
     lane_meta = PROCESS_LANES.get(base_lane) or next(iter(PROCESS_LANES.values()))
@@ -2016,6 +2111,40 @@ def start_or_queue_background_job(
                     "queuePosition": q_len,
                     "lane": least_gpu_slot,
                     "maxGpuWorkers": max_gpu_workers,
+                    "taskLogFile": str(q_ev_file),
+                    "queueEventsLog": str(q_ev_file),
+                }
+
+        # 1.75. Serialize distinct valuation jobs & mutating background apply jobs cleanly via Batting Order queue
+        #       (Dry-run `audit_attributes` and `cleanup_redundant_subsets` NEVER block valuation jobs!)
+        if str(job_type or "").strip() in ("refresh_market_valuations", "price_cards"):
+            exclude_val_sk = base_lane_from_slot(lane) if (is_queued_continuation and lane) else None
+            val_slot, val_pid = _find_running_valuation_slot(exclude_slot=exclude_val_sk)
+            mutating_bg = None
+            try:
+                from Core.maintenance_scheduler import has_active_mutating_background_task
+
+                mutating_bg = has_active_mutating_background_task()
+            except Exception:
+                mutating_bg = None
+            if val_slot is not None or mutating_bg is not None:
+                target_q_slot = val_slot or "slot_1"
+                enqueue_job_for_lane(job_type, title, payload, lane=target_q_slot, log_queue_notice=False)
+                q_len = len(load_lane_job_queue(target_q_slot))
+                blocker_desc = f"active valuation on {val_slot}" if val_slot else f"{mutating_bg.get('title', 'mutating background job')}"
+                q_msg = f"[QUEUED #{q_len} behind {blocker_desc}] '{title}' waiting."
+                append_job_log(q_msg, lane=target_q_slot)
+                q_ev_file = append_queue_event_log(q_msg, lane=target_q_slot, job_type=job_type)
+                return {
+                    "ok": True,
+                    "success": True,
+                    "pid": val_pid,
+                    "queued": True,
+                    "queue_position": q_len,
+                    "queuePosition": q_len,
+                    "job_type": str(job_type),
+                    "lane": target_q_slot,
+                    "message": f"Queued (#{q_len}) — '{title}' will start automatically when active job finishes.",
                     "taskLogFile": str(q_ev_file),
                     "queueEventsLog": str(q_ev_file),
                 }

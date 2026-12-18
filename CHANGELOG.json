@@ -3,6 +3,31 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.12",
+      "date": "2026-12-17",
+      "title": "Fast O(1) Inventory Save & Async Audit/Cleanup Workspaces, eBay Browse Quota & Tier-1 403 Hardening, Inventory Column Layout Fix, and Valuation Job Queueing",
+      "summary": "Fixes 9.1-minute POST /api/inventory diff storm, hardens eBay Browse Active & Tier-1 403s with live quota awareness and 60s history dedup, fixes Inventory Card Stacks/Flat SKUs layout & pill overlap, converts Attribute Audit & Redundant Subset Cleanup to O(1) async background jobs with dedicated full-page workspaces and cooperative cancellation, adds non-blocking valuation job queueing, and upgrades 130point/eBay cross-check links.",
+      "sections": {
+        "Performance & Reliability": [
+          "POST /api/inventory Freeze & Diff Storm Fix (`Core/database.py`, `launch_tabulas_hub.py`): Added `_normalize_field_for_diff()` treating `None`/`\"\"`/`\"False\"`/`\"0\"`/`False` identically for boolean columns and normalizing text/Set/Card Number/Print Run fields, replaced `iterrows()` with dict-based row scanning, stopped false-positive `Needs_Revalue=True` & stack cache invalidation on untouched rows, and collapsed bulk saves >20 SKUs into 1 concise `ui_actions.log` summary line.",
+          "Fast O(1) Async Attribute Audit & Redundant Subset Cleanup (`Core/database.py`, `Core/maintenance_scheduler.py`, `launch_tabulas_hub.py`): Refactored `audit_inventory_attributes_against_checklist()` to build a single O(1) dictionary index per referenced set with pre-run targeting filters (`set_names`, `subset_filter`, `search_query`, `mismatch_types`), verbose per-set `progress_cb`, cooperative `cancel_event`, singleton HTTP `409` deduplication, `POST /api/maintenance/task/cancel`, and persisted `/latest` preview caches (`GET /api/inventory/audit-attributes/latest`, `GET /api/checklists/cleanup-redundant-subsets/latest`)."
+        ],
+        "Valuation & Market Engine": [
+          "eBay Browse Active Quota Awareness & Diagnostics (`Core/market_engine.py`, `Core/valuation_engine.py`, `launch_tabulas_hub.py`, `App.jsx`): Validated `sort` strictly against eBay's allowed enum, added automatic HTTP `400` negative-quote strip retry with local `pick a card` filtering, surfaced exact HTTP status & reason (`401` OAuth banner, `400` Bad Query, `429` Daily quota exhausted with local reset time) in `Sites & Search Terms Used`, added 5-minute cached `GET /api/valuation/ebay-quota` via eBay Developer Analytics `getRateLimits` with configurable 150-call background safety reserve, and stopped relaxation retries immediately on `429`/`401`.",
+          "Tier-1 403 Hardening & Valuation History Dedup (`Core/valuation_engine.py`, `Core/valuation_store.py`, `launch_tabulas_hub.py`, `App.jsx`): Defaulted Tier-1 comp fetches to Direct residential IP first (proxy fallback on 403), logged active `curl_cffi` vs `requests` transport, added `Cache/System/cf_cookies_130point.json` `cf_clearance` reuse + `POST /api/valuation/clear-130point-cf` Stealth Browser button, added 3-strike 10-minute per-batch 403 circuit breakers, and deduplicated identical `(raw_price, active_price, source)` history rows written within 60 seconds.",
+          "130point & eBay Cross-Check Links (`Core/valuation_engine.py`, `App.jsx`): Pointed 130point to `https://130point.com/sales/` with click-to-copy `cross_check_query` toast + `Copy Query` button, and upgraded eBay Sold/Active URLs with `_sacat=212`, `rt=nc`, `_sop=13`/`15`, multi-variation/lot exclusions, and Base-card parallel/graded exclusions."
+        ],
+        "UI, Workspaces & Queueing": [
+          "Unified Inventory Column Layout & Pill Overlap Fix (`App.jsx`): Raised minimum/default widths across Card Stacks and Flat SKUs (`Set >= 210px`, `Subset >= 165px`, `Player >= 155px`, `Team >= 135px`, `Pricing >= 265px`, `Actions >= 190px`), enabled `ResizableTh` & `Reset Widths` on both views, bumped `localStorage` width keys, and wrapped `Pricing & Valuation` pills cleanly so badges never collide or clip `Deep-Dive`.",
+          "Dedicated Full-Page Review Workspaces & Global Portal Guard (`App.jsx`): Replaced blocking modals with dedicated `AttributeAuditWorkspace` and `RedundantSubsetsWorkspace` pages featuring pre-run scope, client-side filters, `Keep as Manual Override`, clickable completion toasts, entry badges, Monitor/top-bar `Stop / Cancel` buttons, and `ReactDOM.createPortal` (`z-[9999]`) for `Confirm Deviation from Checklist`.",
+          "Non-Blocking Audits & Valuation Job Queueing (`cli.py`, `launch_tabulas_hub.py`, `App.jsx`): Ensured dry-run audits never block `refresh_market_valuations`, and queued distinct valuation modes into Batting Order & Pipeline with `Cancel / Remove` controls while keeping HTTP `409` for identical mode/scope duplicates."
+        ],
+        "Tests": [
+          "Beta.12 Verification Suite (`tests/test_v030_beta12_workspaces_queue_and_crosscheck.py`, `tests/test_bughunt_all_endpoints.py`): Added `%TEMP%`-isolated offline tests covering `_normalize_field_for_diff()`, eBay Browse `400`/`401`/`429` & quota reserve, Tier-1 CF cookie reuse & 403 circuit breaker, 60s history dedup, O(1) audit filters/cancel/409/`/latest`, valuation job queueing, cross-check links, and registered all 5 new REST endpoints."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.11",
       "date": "2026-12-17",
       "title": "Ironclad Pytest Prod-Write Firewall, Catastrophic Inventory Shrink Guard & Rolling Auto-Backup, and Top-Bar Monitor Pills Dismissal Fix",
