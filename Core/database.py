@@ -62,6 +62,7 @@ from Core.config import (
     norm,
     parse_unified_card_filename,
     sanitize_filename_part,
+    series_stripped_subset_key,
     strip_accents,
     strip_redundant_set_prefix,
 )
@@ -1236,6 +1237,7 @@ def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame
     by_cnum_base: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_cnum_sub_exact: dict[tuple[str, str], dict[str, Any]] = {}
     by_cnum_sub_canon: dict[tuple[str, str], dict[str, Any]] = {}
+    by_cnum_sub_stripped: dict[tuple[str, str], dict[str, Any]] = {}
     derived_cache: dict[int, dict[str, Any]] = {}
 
     for rec in set_df.to_dict(orient="records"):
@@ -1246,20 +1248,35 @@ def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame
         c_low = cnum_raw.lower()
         c_n = norm(cnum_raw)
         c_base = base_card_number_key(cnum_raw)
+        sub_low = sub_raw.lower()
+        sub_canon = canonical_subset_key(sub_raw, clean_set)
+        sub_stripped = series_stripped_subset_key(sub_raw, clean_set)
         rec_copy = dict(rec)
         rec_copy["_sub_resolved"] = sub_raw
+        rec_copy["_sub_canon"] = sub_canon
+        rec_copy["_sub_stripped"] = sub_stripped
         rec_copy["_pr_fmt"] = format_print_run(rec.get("Print Run") or rec.get("Print_Run") or "")
         by_cnum_lower[c_low].append(rec_copy)
         if c_n:
             by_cnum_norm[c_n].append(rec_copy)
         if c_base:
             by_cnum_base[c_base].append(rec_copy)
-        sk_ex = (c_low, sub_raw.lower())
+        sk_ex = (c_low, sub_low)
         if sk_ex not in by_cnum_sub_exact:
             by_cnum_sub_exact[sk_ex] = rec_copy
-        sk_cn = (c_low, canonical_subset_key(sub_raw, clean_set))
+        if c_n and (c_n, sub_low) not in by_cnum_sub_exact:
+            by_cnum_sub_exact[(c_n, sub_low)] = rec_copy
+        sk_cn = (c_low, sub_canon)
         if sk_cn not in by_cnum_sub_canon:
             by_cnum_sub_canon[sk_cn] = rec_copy
+        if c_n and (c_n, sub_canon) not in by_cnum_sub_canon:
+            by_cnum_sub_canon[(c_n, sub_canon)] = rec_copy
+        if sub_stripped:
+            sk_st = (c_low, sub_stripped)
+            if sk_st not in by_cnum_sub_stripped:
+                by_cnum_sub_stripped[sk_st] = rec_copy
+            if c_n and (c_n, sub_stripped) not in by_cnum_sub_stripped:
+                by_cnum_sub_stripped[(c_n, sub_stripped)] = rec_copy
 
     return {
         "set_name": clean_set,
@@ -1268,6 +1285,7 @@ def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame
         "by_cnum_base": by_cnum_base,
         "by_cnum_sub_exact": by_cnum_sub_exact,
         "by_cnum_sub_canon": by_cnum_sub_canon,
+        "by_cnum_sub_stripped": by_cnum_sub_stripped,
         "derived_cache": derived_cache,
     }
 
@@ -1301,24 +1319,46 @@ def _resolve_from_set_index(
     req_valid = False
     if req_sub:
         req_low = req_sub.lower()
-        chosen = idx_obj["by_cnum_sub_exact"].get((c_low, req_low))
+        c_n = norm(clean_cnum)
+        req_canon = canonical_subset_key(req_sub, idx_obj["set_name"])
+        req_stripped = series_stripped_subset_key(req_sub, idx_obj["set_name"])
+        chosen = idx_obj["by_cnum_sub_exact"].get((c_low, req_low)) or (
+            idx_obj["by_cnum_sub_exact"].get((c_n, req_low)) if c_n else None
+        )
         if chosen is not None:
             req_valid = True
         else:
-            req_canon = canonical_subset_key(req_sub, idx_obj["set_name"])
-            chosen = idx_obj["by_cnum_sub_canon"].get((c_low, req_canon))
+            chosen = idx_obj["by_cnum_sub_canon"].get((c_low, req_canon)) or (
+                idx_obj["by_cnum_sub_canon"].get((c_n, req_canon)) if c_n else None
+            )
             if chosen is not None:
                 req_valid = True
             else:
-                for cand in matches:
-                    if cand["_sub_resolved"].lower() == req_low:
-                        chosen = cand
-                        req_valid = True
-                        break
-                    if canonical_subset_key(cand["_sub_resolved"], idx_obj["set_name"]) == req_canon:
-                        chosen = cand
-                        req_valid = True
-                        break
+                stripped_map = idx_obj.get("by_cnum_sub_stripped") or {}
+                if req_stripped:
+                    chosen = stripped_map.get((c_low, req_stripped)) or (
+                        stripped_map.get((c_n, req_stripped)) if c_n else None
+                    )
+                if chosen is not None:
+                    req_valid = True
+                else:
+                    for cand in matches:
+                        if cand["_sub_resolved"].lower() == req_low:
+                            chosen = cand
+                            req_valid = True
+                            break
+                        c_canon = cand.get("_sub_canon") or canonical_subset_key(cand["_sub_resolved"], idx_obj["set_name"])
+                        if c_canon == req_canon:
+                            chosen = cand
+                            req_valid = True
+                            break
+                    if chosen is None and req_stripped:
+                        for cand in matches:
+                            c_stripped = cand.get("_sub_stripped") or series_stripped_subset_key(cand["_sub_resolved"], idx_obj["set_name"])
+                            if c_stripped == req_stripped:
+                                chosen = cand
+                                req_valid = True
+                                break
 
     if chosen is None:
         unnumbered = [m for m in matches if not m.get("_pr_fmt")]
@@ -1362,9 +1402,9 @@ def _load_set_checklist_df_via_sqlite_or_csv(set_name: str, checklist_df: Option
     if checklist_df is not None and not checklist_df.empty:
         return _load_set_checklist_df_for_attrs(set_name, checklist_df=checklist_df)
     try:
-        from Core.sqlite_store import query_checklist_rows_for_card_sqlite
+        from Core.catalog_db import query_checklist_rows_for_card_catalog
 
-        sq_rows = query_checklist_rows_for_card_sqlite(set_name, card_number="")
+        sq_rows = query_checklist_rows_for_card_catalog(set_name, card_number="", limit=None)
         if sq_rows:
             return pd.DataFrame(sq_rows)
     except Exception:
@@ -1406,6 +1446,7 @@ def audit_inventory_attributes_against_checklist(
             "fixed_count": 0,
             "fixed_skus": [],
             "skipped_overridden": 0,
+            "skipped_confirmed": 0,
             "cancelled": False,
             "generated_at_utc": gen_utc,
         }
@@ -1429,6 +1470,7 @@ def audit_inventory_attributes_against_checklist(
 
     mismatches: list[dict[str, Any]] = []
     skipped_overridden = 0
+    skipped_confirmed = 0
     scanned = 0
     fixed_skus: list[str] = []
     invalidated_keys: set[str] = set()
@@ -1456,6 +1498,25 @@ def audit_inventory_attributes_against_checklist(
         if _bool_str(row_rec.get("Manual_Attr_Override")):
             skipped_overridden += 1
             continue
+        conf_at = str(row_rec.get("Audit_Confirmed_At") or row_rec.get("audit_confirmed_at") or "").strip()
+        if conf_at:
+            upd_at = str(
+                row_rec.get("updated_at")
+                or row_rec.get("Updated_At")
+                or row_rec.get("_updated_at")
+                or ""
+            ).strip()
+            is_newer_edit = False
+            if upd_at:
+                try:
+                    dt_conf = datetime.fromisoformat(conf_at.replace("Z", "+00:00"))
+                    dt_upd = datetime.fromisoformat(upd_at.replace("Z", "+00:00"))
+                    is_newer_edit = dt_upd > dt_conf
+                except Exception:
+                    is_newer_edit = upd_at > conf_at
+            if not is_newer_edit:
+                skipped_confirmed += 1
+                continue
         rows_by_set[set_s].append((idx_r, row_rec))
 
     total_sets = len(rows_by_set)
@@ -1637,6 +1698,7 @@ def audit_inventory_attributes_against_checklist(
         "scanned": scanned,
         "sets_scanned": sets_scanned,
         "skipped_overridden": skipped_overridden,
+        "skipped_confirmed": skipped_confirmed,
         "mismatch_count": len(mismatches),
         "mismatches": mismatches,
         "fixed_count": len(fixed_skus) if not cancelled else 0,
@@ -2239,29 +2301,7 @@ def sanitize_inventory_csv_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_inventory_df(copy_on_write_prod: bool = True) -> pd.DataFrame:
-    """Loads Inventory/Inventory.csv ensuring all EFFECTIVE_INVENTORY_COLUMNS exist and SKUs are assigned."""
-    ensure_directories()
-    inv_file = get_live_inventory_csv_path()
-    from Core.config import LIVE_PROD_INVENTORY_FILE, copy_on_write_from_prod, is_dev_sandbox_overlay
-    if copy_on_write_prod and is_dev_sandbox_overlay() and not inv_file.exists() and LIVE_PROD_INVENTORY_FILE is not None:
-        if Path(LIVE_PROD_INVENTORY_FILE).is_file():
-            copy_on_write_from_prod(LIVE_PROD_INVENTORY_FILE, inv_file)
-    if not inv_file.exists():
-        empty_df = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
-        inv_lock = inv_file.with_suffix(".csv.lock")
-        with interprocess_file_lock(inv_lock):
-            if not inv_file.exists():
-                atomic_write_bytes(
-                    inv_file,
-                    lambda tmp_p: empty_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
-                )
-        return empty_df
-
-    try:
-        df = pd.read_csv(inv_file, dtype=str, keep_default_na=False)
-    except Exception:
-        return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+def _normalize_loaded_inventory_df(df: pd.DataFrame) -> pd.DataFrame:
     df = df.fillna("")
     df = sanitize_inventory_csv_columns(df)
 
@@ -2319,6 +2359,58 @@ def load_inventory_df(copy_on_write_prod: bool = True) -> pd.DataFrame:
         c for c in df.columns if c not in EFFECTIVE_INVENTORY_COLUMNS
     ]
     return df[ordered_cols]
+
+
+def load_inventory_df(copy_on_write_prod: bool = True, use_sqlite: bool = True) -> pd.DataFrame:
+    """
+    Loads Inventory from authoritative `Data/inventory.sqlite3` when `use_sqlite=True`
+    (falling back to `Inventory.csv` when empty/uninitialized or `use_sqlite=False`),
+    ensuring all `EFFECTIVE_INVENTORY_COLUMNS` exist and SKUs are assigned.
+    """
+    ensure_directories()
+    inv_file = get_live_inventory_csv_path()
+    from Core.config import LIVE_PROD_INVENTORY_FILE, copy_on_write_from_prod, is_dev_sandbox_overlay
+    if copy_on_write_prod and is_dev_sandbox_overlay() and not inv_file.exists() and LIVE_PROD_INVENTORY_FILE is not None:
+        if Path(LIVE_PROD_INVENTORY_FILE).is_file():
+            copy_on_write_from_prod(LIVE_PROD_INVENTORY_FILE, inv_file)
+
+    if use_sqlite:
+        try:
+            from Core.inventory_db import (
+                ensure_inventory_synced_from_csv,
+                is_inventory_db_dirty,
+                load_all_inventory_rows_from_db,
+            )
+
+            ensure_inventory_synced_from_csv(inv_path=inv_file)
+            sq_dirty = is_inventory_db_dirty()
+            sq_rows, sq_cols = load_all_inventory_rows_from_db()
+            if sq_rows or sq_dirty:
+                df_sq = pd.DataFrame(sq_rows) if sq_rows else pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+                if sq_cols:
+                    for sc in sq_cols:
+                        if sc != "_updated_at" and sc not in df_sq.columns:
+                            df_sq[sc] = ""
+                return _normalize_loaded_inventory_df(df_sq)
+        except Exception:
+            pass
+
+    if not inv_file.exists():
+        empty_df = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+        inv_lock = inv_file.with_suffix(".csv.lock")
+        with interprocess_file_lock(inv_lock):
+            if not inv_file.exists():
+                atomic_write_bytes(
+                    inv_file,
+                    lambda tmp_p: empty_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
+                )
+        return empty_df
+
+    try:
+        df = pd.read_csv(inv_file, dtype=str, keep_default_na=False)
+    except Exception:
+        return pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+    return _normalize_loaded_inventory_df(df)
 
 
 def _count_csv_data_rows(csv_path: Path) -> int:
@@ -2425,6 +2517,8 @@ def save_inventory_df(
     inv_file = assert_pytest_prod_write_blocked(get_live_inventory_csv_path(), operation="save_inventory_df")
     inv_file = assert_sandbox_write_allowed(inv_file)
     out = sanitize_inventory_csv_columns(df.fillna("").copy())
+    if "_updated_at" in out.columns:
+        out.drop(columns=["_updated_at"], inplace=True)
     for col in out.columns:
         out[col] = out[col].map(
             lambda v: "" if (v is None or (isinstance(v, float) and pd.isna(v)) or str(v).strip() in ("nan", "NaN", "<NA>")) else v
@@ -2488,7 +2582,7 @@ def save_inventory_df(
         )
     if not _skip_sqlite_sync:
         try:
-            from Core.sqlite_store import replace_all_inventory_rows_in_db
+            from Core.inventory_db import replace_all_inventory_rows_in_db
 
             replace_all_inventory_rows_in_db(out, csv_path=inv_file)
         except Exception as exc:

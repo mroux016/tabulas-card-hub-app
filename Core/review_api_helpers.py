@@ -3811,22 +3811,22 @@ def fast_checklist_lookup(
 ) -> dict[str, Any]:
     """Sub-3ms checklist lookup using the mtime_ns-cached RAM index."""
     norm_s = normalize_set_name(set_name) if set_name else ""
-    # Try SQLite WAL index first when a set is specified and indexed on disk
+    # Try catalog.sqlite3 WAL index first when a set is specified and indexed on disk (non-blocking)
     if norm_s and (set_df is None or set_df.empty):
         try:
-            from Core.sqlite_store import query_checklist_lookup_sqlite
+            from Core.catalog_db import query_checklist_lookup_catalog
 
-            sq_res = query_checklist_lookup_sqlite(norm_s, q_txt=q_txt, card_num=card_num, sub_hint=sub_hint, lim=lim)
+            sq_res = query_checklist_lookup_catalog(norm_s, q_txt=q_txt, card_num=card_num, sub_hint=sub_hint, lim=lim, blocking=False)
             if sq_res is not None:
                 return sq_res
         except Exception:
             pass
     if norm_s and set_df is not None and not set_df.empty:
-        # Check if disk checklist is already synced in SQLite (sub-5ms path)
+        # Check if disk checklist is already synced in catalog.sqlite3 (sub-5ms non-blocking path)
         try:
-            from Core.sqlite_store import query_checklist_lookup_sqlite
+            from Core.catalog_db import query_checklist_lookup_catalog
 
-            sq_res = query_checklist_lookup_sqlite(norm_s, q_txt=q_txt, card_num=card_num, sub_hint=sub_hint, lim=lim)
+            sq_res = query_checklist_lookup_catalog(norm_s, q_txt=q_txt, card_num=card_num, sub_hint=sub_hint, lim=lim, blocking=False)
             if sq_res is not None:
                 return sq_res
         except Exception:
@@ -3936,9 +3936,9 @@ def fast_parallel_options(
         # Try SQLite WAL checklist index before falling back to empty payload
         if set_name:
             try:
-                from Core.sqlite_store import query_checklist_rows_for_card_sqlite
+                from Core.catalog_db import query_checklist_rows_for_card_catalog
 
-                sq_rows_only = query_checklist_rows_for_card_sqlite(set_name, card_number=cn_clean)
+                sq_rows_only = query_checklist_rows_for_card_catalog(set_name, card_number=cn_clean, blocking=False)
                 if sq_rows_only:
                     sub_opts_sq = build_guided_subset_options(
                         set_name,
@@ -8469,9 +8469,9 @@ def resolve_card_parallels_map(
                 cnum_subs.append(s_b)
     if not cnum_subs and clean_cn:
         try:
-            from Core.sqlite_store import query_card_parallels_map_sqlite
+            from Core.catalog_db import query_card_parallels_map_catalog
 
-            sq_pm = query_card_parallels_map_sqlite(set_clean, clean_cn)
+            sq_pm = query_card_parallels_map_catalog(set_clean, clean_cn, blocking=False)
             for sq_r in sq_pm:
                 s_val = str(sq_r.get("subset") or "").strip()
                 if s_val and s_val not in cnum_subs:
@@ -8705,12 +8705,12 @@ def resolve_quick_base(
     norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
     if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
         try:
-            from Core.sqlite_store import query_checklist_rows_for_card_sqlite, query_set_subsets_sqlite
+            from Core.catalog_db import query_checklist_rows_for_card_catalog, query_set_subsets_catalog
 
-            sq_card_rows = query_checklist_rows_for_card_sqlite(
-                set_clean, card_number=cn_clean, set_checklists_dir=set_checklists_dir
+            sq_card_rows = query_checklist_rows_for_card_catalog(
+                set_clean, card_number=cn_clean, set_checklists_dir=set_checklists_dir, blocking=False
             ) if cn_clean else []
-            sq_set_subs = query_set_subsets_sqlite(set_clean, set_checklists_dir=set_checklists_dir)
+            sq_set_subs = query_set_subsets_catalog(set_clean, set_checklists_dir=set_checklists_dir, blocking=False)
             combined_sq: list[dict[str, Any]] = []
             if sq_card_rows:
                 combined_sq.extend(sq_card_rows)
@@ -9027,12 +9027,12 @@ def build_guided_subset_options(
     norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
     if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
         try:
-            from Core.sqlite_store import query_checklist_rows_for_card_sqlite, query_set_subsets_sqlite
+            from Core.catalog_db import query_checklist_rows_for_card_catalog, query_set_subsets_catalog
 
-            sq_card_rows = query_checklist_rows_for_card_sqlite(
-                set_clean, card_number=cn_clean, set_checklists_dir=set_checklists_dir
+            sq_card_rows = query_checklist_rows_for_card_catalog(
+                set_clean, card_number=cn_clean, set_checklists_dir=set_checklists_dir, blocking=False
             ) if cn_clean else []
-            sq_set_subs = query_set_subsets_sqlite(set_clean, set_checklists_dir=set_checklists_dir)
+            sq_set_subs = query_set_subsets_catalog(set_clean, set_checklists_dir=set_checklists_dir, blocking=False)
             combined_sq: list[dict[str, Any]] = []
             if sq_card_rows:
                 combined_sq.extend(sq_card_rows)

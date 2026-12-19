@@ -2,6 +2,20 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.31.0-beta.2] — 2026-12-18 — Normalized 3-Database Relational SQLite Architecture, Progressive WebP Reference Thumbnails, Audit Queue & Unmatched Parallel Fix, Authoritative Valuation Pricing, and Multi-Hop Nav Fix
+
+### Database & Concurrency
+- **Normalized 3-DB Relational SQLite Split (`Core/catalog_db.py`, `Core/inventory_db.py`, `Core/sqlite_store.py`, `Core/config.py`)**: Split `tabulas_core.sqlite3` into independent WAL-mode `Data/catalog.sqlite3` (`sets`, `set_subsets`, `catalog_cards`, `catalog_assets`, `store_meta`) and `Data/inventory.sqlite3` (`inventory_cards`, `inventory_grading`, `inventory_files`, `inventory_pricing`, `store_meta`) alongside `valuation_cache.sqlite3`, with `Core/sqlite_store.py` preserved as a thin compatibility facade.
+- **Authoritative SQLite Valuation Pricing (`Core/inventory_db.py`, `Core/database.py`, `cli.py`, `launch_tabulas_hub.py`)**: Made `inventory.sqlite3` authoritative for `load_inventory_df()` and `execute_valuation_pricing_workflow()`, updating pricing via scoped `upsert_inventory_pricing_rows()` so refreshing comps never clobbers recent edits from a stale pre-flush `Inventory.csv`.
+
+### Progressive Reference Thumbnails
+- **Cached WebP Thumbnail API & `RefCardImage` (`launch_tabulas_hub.py`, `frontend/src/components/RefCardImage.jsx`, `App.jsx`)**: Added `GET /api/templates/thumb?path=<rel_or_url>&w=240` (and `?thumb=1&w=240` on `/static/templates/<rel>`) caching `quality=72` WebP thumbnails in `Cache/Ref_Thumbs` with ETag/304 and traversal protection, wired into `SideBySideCardComparison` and `QuickPickParallelPillButton`.
+
+### Attribute Audit, Editor & Navigation Fixes
+- **Fixed 227 False `Unmatched Parallel` Flags (`Core/catalog_db.py`, `Core/database.py`, `Core/config.py`)**: Removed the 5,000-row cap on full-set catalog checklist queries (`2026 Topps Baseball` has 75,470 rows) and added `series_stripped_subset_key()` fallback plus `Audit_Confirmed_At` skip logic.
+- **Audit Queue Walkthrough & Auto-Remove (`launch_tabulas_hub.py`, `AttributeAuditWorkspace.jsx`, `App.jsx`)**: Enabled checkboxes on all rows including `Unmatched Parallel`, added `📝 Review Selected / Filtered`, made `📝 Review` primary, added Individual Editor Audit Queue Mode, added `confirm_audit` and `POST /api/inventory/audit-attributes/dismiss-skus`, and immediately removes confirmed SKUs from `last_attribute_audit.json` and React state.
+- **Multi-Hop Nav Fix, Default Card # Filter, Fast Comp Audit Prefill & Shutdown Toast (`useNavHistory.js`, `CardIdentityEditor.jsx`, `App.jsx`)**: Fixed React 18 batching in `navigateBack()` via `historyStackRef`, defaulted Individual Editor checklist search to the active `Card Number` with a `✕ Clear # filter` toggle, prefetched `/api/batches/parallel-options` on `CompAuditDrawer` open, and made `'🔌 Clean Shutdown Initiated'` a 2.5s transient toast (`toastOnly: true`, `durationMs: 2500`).
+
 ## [v0.31.0-beta.1] — 2026-12-18 — SQLite WAL Live Runtime Store, Pre-Compiled esbuild Frontend, Instant Parallel Attribute Sync, Inline Deep-Dive & Comp Audit Editing, App-Wide Nav History, Non-Reverting Attribute Auditor, and Shutdown Log Sync
 
 ### Architecture & Performance

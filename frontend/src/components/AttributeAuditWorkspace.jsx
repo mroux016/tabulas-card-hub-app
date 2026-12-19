@@ -9,6 +9,44 @@ function isUnmatchedParallelRow(m) {
   return cats.some((c) => String(c || '').toLowerCase().includes('unmatched'));
 }
 
+function matchesTypeFilter(m, typeFilter) {
+  if (!typeFilter || typeFilter === 'All') return true;
+  if (typeFilter === 'Unmatched Parallel') {
+    return isUnmatchedParallelRow(m);
+  }
+  const cats = (Array.isArray(m?.mismatch_categories) ? m.mismatch_categories : []).map((c) =>
+    String(c || '').trim().toLowerCase()
+  );
+  const dKeys = Object.keys(m?.diffs || {}).map((k) => String(k || '').trim().toLowerCase());
+  const all = new Set([...cats, ...dKeys]);
+  const hasAny = (tokens) =>
+    tokens.some((tok) => {
+      const t = tok.toLowerCase();
+      if (all.has(t)) return true;
+      for (const item of all) {
+        if (item.includes(t)) return true;
+      }
+      return false;
+    });
+
+  switch (typeFilter) {
+    case 'Auto':
+      return hasAny(['auto', 'is_auto', 'auto_type', 'autograph']);
+    case 'Print Run / Serial':
+      return hasAny(['print run / serial', 'print run', 'print_run', 'serial', 'sn', 'attributes']);
+    case 'Relic':
+      return hasAny(['relic', 'is_relic', 'relic_type', 'mem', 'memorabilia', 'patch']);
+    case 'Rookie':
+      return hasAny(['rookie', 'is_rookie', 'rc']);
+    case 'Subset':
+      return hasAny(['subset', 'parallel', 'subset / parallel']);
+    case 'Player/Team':
+      return hasAny(['player/team', 'player', 'team']);
+    default:
+      return hasAny([typeFilter]);
+  }
+}
+
 export function AttributeAuditWorkspace({
   skin = {},
   attrAuditData,
@@ -38,6 +76,7 @@ export function AttributeAuditWorkspace({
   onBack,
   backLabel = '← Back to Inventory',
   onOpenDeepDive,
+  onOpenIndividualReview,
 }) {
   const rawMismatches = Array.isArray(attrAuditData?.mismatches) ? attrAuditData.mismatches : [];
   const activeAuditTask = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
@@ -50,25 +89,34 @@ export function AttributeAuditWorkspace({
 
   const filteredMismatches = rawMismatches.filter((m) => {
     if (attrAuditSetFilter !== 'All' && m.set !== attrAuditSetFilter) return false;
-    if (attrAuditTypeFilter !== 'All') {
-      if (attrAuditTypeFilter === 'Unmatched Parallel') {
-        if (!isUnmatchedParallelRow(m)) return false;
-      } else {
-        const cats = Array.isArray(m.mismatch_categories) ? m.mismatch_categories : [];
-        const dKeys = Object.keys(m.diffs || {});
-        if (!cats.includes(attrAuditTypeFilter) && !dKeys.includes(attrAuditTypeFilter)) return false;
-      }
-    }
+    if (!matchesTypeFilter(m, attrAuditTypeFilter)) return false;
     if (qLow) {
-      const blob = `${m.sku || ''} ${m.set || ''} ${m.subset || ''} ${m.card_number || ''} ${m.player || ''}`.toLowerCase();
+      const blob = `${m.sku || ''} ${m.set || ''} ${m.subset || ''} ${m.card_number || ''} ${m.player || ''} ${m.team || ''}`.toLowerCase();
       if (!blob.includes(qLow)) return false;
     }
     return true;
   });
 
-  const selectableFiltered = filteredMismatches.filter((m) => !isUnmatchedParallelRow(m));
-  const selectedFilteredCount = selectableFiltered.filter((m) => attrAuditSelectedSkus[m.sku]).length;
-  const totalSelectedCount = rawMismatches.filter((m) => !isUnmatchedParallelRow(m) && attrAuditSelectedSkus[m.sku]).length;
+  const allSelectedSkusList = rawMismatches
+    .filter((m) => m.sku && attrAuditSelectedSkus[m.sku])
+    .map((m) => m.sku);
+  const selectedFilteredCount = filteredMismatches.filter((m) => attrAuditSelectedSkus[m.sku]).length;
+  const totalSelectedCount = allSelectedSkusList.length;
+  const totalFixableSelectedCount = rawMismatches.filter(
+    (m) => !isUnmatchedParallelRow(m) && attrAuditSelectedSkus[m.sku]
+  ).length;
+  const selectedUnmatchedCount = totalSelectedCount - totalFixableSelectedCount;
+  const filteredSkusList = filteredMismatches.map((m) => m.sku).filter(Boolean);
+  const reviewTargetSkus = totalSelectedCount > 0 ? allSelectedSkusList : filteredSkusList;
+  const handleReviewSkus = (skus) => {
+    const clean = (Array.isArray(skus) ? skus : []).filter(Boolean);
+    if (clean.length === 0) return;
+    if (typeof onOpenIndividualReview === 'function') {
+      onOpenIndividualReview(clean, currentFilterState);
+    } else if (typeof onOpenDeepDive === 'function') {
+      onOpenDeepDive(clean[0], currentFilterState);
+    }
+  };
 
   const currentFilterState = {
     attrAuditSetFilter,
@@ -191,19 +239,31 @@ export function AttributeAuditWorkspace({
             placeholder="Search SKU, player, #..."
             className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1 text-xs text-slate-200 min-w-[180px]"
           />
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {reviewTargetSkus.length > 0 && (
+              <button
+                type="button"
+                data-testid="attr-audit-review-toolbar-btn"
+                onClick={() => handleReviewSkus(reviewTargetSkus)}
+                className="px-2.5 py-1 rounded-lg bg-sky-700 hover:bg-sky-600 text-[11px] font-bold text-white"
+              >
+                {totalSelectedCount > 0
+                  ? `📝 Review Selected in Individual Editor (${totalSelectedCount})`
+                  : `📝 Review Filtered (${filteredSkusList.length})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
                 setAttrAuditSelectedSkus((prev) => {
                   const next = { ...prev };
-                  selectableFiltered.forEach((m) => { if (m.sku) next[m.sku] = true; });
+                  filteredMismatches.forEach((m) => { if (m.sku) next[m.sku] = true; });
                   return next;
                 });
               }}
               className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200"
             >
-              Select All Filtered ({selectableFiltered.length})
+              Select All Filtered ({filteredMismatches.length})
             </button>
             <button
               type="button"
@@ -251,7 +311,7 @@ export function AttributeAuditWorkspace({
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
               <tr>
-                <th className="p-2.5">Fix</th>
+                <th className="p-2.5">Sel</th>
                 <th className="p-2.5">SKU</th>
                 <th className="p-2.5">Card</th>
                 <th className="p-2.5">Field Diffs (Current → Checklist)</th>
@@ -266,9 +326,8 @@ export function AttributeAuditWorkspace({
                     <td className="p-2.5">
                       <input
                         type="checkbox"
-                        disabled={isUnmatched}
-                        title={isUnmatched ? 'Unmatched parallels must be reviewed manually in Deep-Dive' : 'Select for bulk fix'}
-                        checked={!isUnmatched && Boolean(attrAuditSelectedSkus[m.sku])}
+                        title={isUnmatched ? 'Select to review in Individual Editor (excluded from bulk auto-fix)' : 'Select for review or bulk auto-fix'}
+                        checked={Boolean(attrAuditSelectedSkus[m.sku])}
                         onChange={(e) => setAttrAuditSelectedSkus((p) => ({ ...p, [m.sku]: e.target.checked }))}
                       />
                     </td>
@@ -304,10 +363,10 @@ export function AttributeAuditWorkspace({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => keepAsManualOverride(m)}
-                          className="px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[11px] font-bold"
+                          onClick={() => handleReviewSkus([m.sku])}
+                          className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 border border-sky-400/70 text-white text-[11px] font-bold"
                         >
-                          🛡️ Keep as Manual Override
+                          📝 Review
                         </button>
                         <button
                           type="button"
@@ -315,6 +374,13 @@ export function AttributeAuditWorkspace({
                           className="px-2 py-1 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[11px] font-bold"
                         >
                           🔬 Deep-Dive
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => keepAsManualOverride(m)}
+                          className="px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[11px] font-bold"
+                        >
+                          🛡️ Keep Override
                         </button>
                       </div>
                     </td>
@@ -330,20 +396,33 @@ export function AttributeAuditWorkspace({
         <div className="sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md">
           <span className="text-xs text-slate-300 font-semibold">
             Selected: <span className="text-white font-mono">{totalSelectedCount}</span> SKU(s) ({selectedFilteredCount} in current filter)
-            {unmatchedCount > 0 && (
+            {selectedUnmatchedCount > 0 && (
               <span className="ml-2 text-orange-300 text-[11px]">
-                ({unmatchedCount} unmatched excluded from bulk apply)
+                ({selectedUnmatchedCount} unmatched excluded from bulk auto-fix)
               </span>
             )}
           </span>
-          <button
-            type="button"
-            disabled={attrAuditApplying || totalSelectedCount === 0}
-            onClick={() => applyAttrAuditFixes(false)}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
-          >
-            {attrAuditApplying ? '⏳ Applying Fixes...' : `✅ Apply Selected Fixes (${totalSelectedCount})`}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="attr-audit-review-sticky-btn"
+              disabled={reviewTargetSkus.length === 0}
+              onClick={() => handleReviewSkus(reviewTargetSkus)}
+              className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-extrabold text-xs"
+            >
+              {totalSelectedCount > 0
+                ? `📝 Review Selected in Individual Editor (${totalSelectedCount})`
+                : `📝 Review Filtered (${filteredSkusList.length})`}
+            </button>
+            <button
+              type="button"
+              disabled={attrAuditApplying || totalFixableSelectedCount === 0}
+              onClick={() => applyAttrAuditFixes(false)}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
+            >
+              {attrAuditApplying ? '⏳ Applying Fixes...' : `✅ Apply Selected Fixes (${totalFixableSelectedCount})`}
+            </button>
+          </div>
         </div>
       )}
     </div>

@@ -6976,6 +6976,12 @@ def _merge_set_checklist_into_master(set_df: pd.DataFrame, checklist_set_name: s
             set_csv_path,
             lambda tmp_p: set_df.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
         )
+    try:
+        from Core.catalog_db import sync_set_checklists_to_catalog
+
+        sync_set_checklists_to_catalog(checklist_set_name, set_checklists_dir=set_csv_path.parent)
+    except Exception:
+        pass
 
     if _c.is_dev_sandbox_overlay():
         overlay_p = _c.get_sandbox_checklist_overlay_path()

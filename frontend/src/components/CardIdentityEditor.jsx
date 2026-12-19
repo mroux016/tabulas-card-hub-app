@@ -58,14 +58,35 @@ export function CardIdentityEditor({
   onCancel = null,
   pushNotification = null,
   testId = 'card-identity-editor',
+  initialSubsetOptions = null,
+  confirmAudit = true,
 }) {
   const R = getReact();
   const { useState, useEffect, useRef, useCallback, useMemo } = R;
 
+  const normalizeSubsetList = (rawList) => {
+    const arr = Array.isArray(rawList) ? rawList : [];
+    const normalized = arr
+      .map(normalizeOptionFields)
+      .filter((o) => o && o.name);
+    const seen = new Set();
+    const deduped = [];
+    for (const opt of normalized) {
+      const key = `${opt.name.toLowerCase()}::${opt.card_number.toLowerCase()}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        deduped.push(opt);
+      }
+    }
+    return deduped;
+  };
+
   const resolvedSku = String(sku || card?.SKU || card?.sku || '').trim();
 
   const [draft, setDraft] = useState(() => draftFromCard(card));
-  const [subsetOptions, setSubsetOptions] = useState([]);
+  const [subsetOptions, setSubsetOptions] = useState(() =>
+    Array.isArray(initialSubsetOptions) ? normalizeSubsetList(initialSubsetOptions) : []
+  );
   const [lookupLoading, setLookupLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savingRefresh, setSavingRefresh] = useState(false);
@@ -92,6 +113,13 @@ export function CardIdentityEditor({
       setErrorMsg(null);
     }
   }, [resolvedSku, card?.SKU, card?.sku, card?.Set, card?.['Card Number'], card?.['Subset / Parallel'], card?.['Print Run'], card?.Player]);
+
+  // Re-sync seeded subsetOptions when initialSubsetOptions arrives/changes for the current SKU
+  useEffect(() => {
+    if (Array.isArray(initialSubsetOptions) && initialSubsetOptions.length > 0) {
+      setSubsetOptions(normalizeSubsetList(initialSubsetOptions));
+    }
+  }, [resolvedSku, initialSubsetOptions]);
 
   // Debounced parallel-options lookup with AbortController
   useEffect(() => {
@@ -122,19 +150,8 @@ export function CardIdentityEditor({
             : Array.isArray(data.options)
               ? data.options
               : [];
-          const normalized = rawList
-            .map(normalizeOptionFields)
-            .filter((o) => o && o.name);
-          const seen = new Set();
-          const deduped = [];
-          for (const opt of normalized) {
-            const key = `${opt.name.toLowerCase()}::${opt.card_number.toLowerCase()}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              deduped.push(opt);
-            }
-          }
-          setSubsetOptions(deduped);
+          const normalized = normalizeSubsetList(rawList);
+          setSubsetOptions(normalized);
         })
         .catch((err) => {
           if (err && err.name === 'AbortError') return;
@@ -319,6 +336,7 @@ export function CardIdentityEditor({
             updates,
             confirm_deviation: Boolean(manualOverride || manualEditedAfterParallel),
             manual_subset_override: Boolean(manualOverride),
+            confirm_audit: Boolean(confirmAudit),
           }),
         });
         const data = await resp.json().catch(() => ({}));
@@ -353,7 +371,7 @@ export function CardIdentityEditor({
         setSavingRefresh(false);
       }
     },
-    [resolvedSku, draft, manualOverride, manualEditedAfterParallel, card, onSaved, onSaveAndRefreshComps, pushNotification]
+    [resolvedSku, draft, manualOverride, manualEditedAfterParallel, confirmAudit, card, onSaved, onSaveAndRefreshComps, pushNotification]
   );
 
   const gridCols = compact ? 'grid-cols-2' : 'grid-cols-2 md:grid-cols-4';

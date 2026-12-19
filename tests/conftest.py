@@ -63,6 +63,7 @@ def _global_pytest_prod_write_firewall(tmp_path: Path, monkeypatch: pytest.Monke
         base / "Cache" / "Inventory",
         base / "Cache" / "Grading_Diagnostics",
         base / "Cache" / "Grading_Feedback",
+        base / "Cache" / "Ref_Thumbs",
         base / "Logs",
         base / "Updates",
         set_lib / "_My_Collection",
@@ -142,6 +143,9 @@ def _global_pytest_prod_write_firewall(tmp_path: Path, monkeypatch: pytest.Monke
         "EXPENSES_CSV_FILE": base / "Data" / "Bookkeeping" / "Expenses.csv",
         "COLLECTION_HISTORY_FILE": base / "Data" / "Collection" / "Collection_Value_History.csv",
         "CORE_SQLITE_DB_PATH": base / "Data" / "tabulas_core.sqlite3",
+        "CATALOG_SQLITE_DB_PATH": base / "Data" / "catalog.sqlite3",
+        "INVENTORY_SQLITE_DB_PATH": base / "Data" / "inventory.sqlite3",
+        "REF_THUMBS_CACHE_DIR": base / "Cache" / "Ref_Thumbs",
         "TRACKING_FILE": base / "Cache" / "Checklists" / "tracked_sets.json",
         "SET_CART_JSON_FILE": base / "Cache" / "Checklists" / "tcdb_set_cart.json",
         "_DEFAULT_VALUATION_DB_PATH": val_db,
@@ -256,12 +260,22 @@ def _global_pytest_prod_write_firewall(tmp_path: Path, monkeypatch: pytest.Monke
             ),
         )
 
-    sq_mod = sys.modules.get("Core.sqlite_store")
-    if sq_mod is not None and hasattr(sq_mod, "reset_sqlite_store_for_tests"):
-        sq_mod.reset_sqlite_store_for_tests()
+    for _mod_name, _fn_name in (
+        ("Core.inventory_db", "reset_inventory_db_for_tests"),
+        ("Core.catalog_db", "reset_catalog_db_for_tests"),
+        ("Core.sqlite_store", "reset_sqlite_store_for_tests"),
+    ):
+        _m_rst = sys.modules.get(_mod_name)
+        if _m_rst is not None and hasattr(_m_rst, _fn_name):
+            getattr(_m_rst, _fn_name)()
 
     yield iso
 
-    sq_mod_after = sys.modules.get("Core.sqlite_store")
-    if sq_mod_after is not None and hasattr(sq_mod_after, "reset_sqlite_store_for_tests"):
-        sq_mod_after.reset_sqlite_store_for_tests()
+    for _mod_name, _fn_name in (
+        ("Core.inventory_db", "reset_inventory_db_for_tests"),
+        ("Core.catalog_db", "reset_catalog_db_for_tests"),
+        ("Core.sqlite_store", "reset_sqlite_store_for_tests"),
+    ):
+        _m_rst = sys.modules.get(_mod_name)
+        if _m_rst is not None and hasattr(_m_rst, _fn_name):
+            getattr(_m_rst, _fn_name)()

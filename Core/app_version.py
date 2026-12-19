@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.31.0-beta.1"
+DEFAULT_FALLBACK_VERSION = "0.31.0-beta.2"
 DEFAULT_FALLBACK_DATE = "2026-12-18"
 DEFAULT_FALLBACK_TITLE = (
-    "SQLite WAL Live Runtime Store, Pre-Compiled esbuild Frontend, Instant Parallel Attribute Sync, Inline Deep-Dive & Comp Audit Editing, App-Wide Nav History, Non-Reverting Attribute Auditor, and Shutdown Log Sync"
+    "Normalized 3-Database Relational SQLite Architecture, Progressive WebP Reference Thumbnails, Audit Queue & Unmatched Parallel Fix, Authoritative Valuation Pricing, and Multi-Hop Nav Fix"
 )
 
 _PRE_STAGE_RANKS = {

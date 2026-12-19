@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.31.0-beta.1";
+const APP_VERSION = "0.31.0-beta.2";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -1943,6 +1943,41 @@ function ScanViewportRotateOverlay({ onRotate, disabled = false, sideLabel = 'Sc
   );
 }
 
+function renderRefCardImg(props) {
+  const ModComp = (typeof window !== 'undefined' && window.__TABULAS_MODULES__ && window.__TABULAS_MODULES__.RefCardImage) || null;
+  if (ModComp) {
+    return React.createElement(ModComp, props);
+  }
+  const { src, alt = '', className = '', style = {}, eager = false, onError = null, onClick = null, title = '' } = props || {};
+  if (!src) return null;
+  return React.createElement('img', {
+    src,
+    alt,
+    className,
+    style,
+    loading: eager ? 'eager' : 'lazy',
+    decoding: 'async',
+    onError: typeof onError === 'function' ? onError : undefined,
+    onClick: typeof onClick === 'function' ? onClick : undefined,
+    title: title || undefined,
+  });
+}
+
+function buildTemplateThumbUrl(src, thumbWidth = 240) {
+  const raw = String(src || '').trim();
+  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return null;
+  const marker = '/static/templates/';
+  const idx = raw.indexOf(marker);
+  if (idx === -1) return null;
+  const origin = idx > 0 ? raw.slice(0, idx) : '';
+  const pathOnly = raw.slice(idx + marker.length).split('?')[0].split('#')[0];
+  if (!pathOnly) return null;
+  let decodedPath = pathOnly;
+  try { decodedPath = decodeURIComponent(pathOnly); } catch (_) {}
+  const w = Math.max(40, Math.min(2048, Number(thumbWidth) || 240));
+  return `${origin}/api/templates/thumb?path=${encodeURIComponent(decodedPath)}&w=${w}`;
+}
+
 function ZoomableCardImagePane({
   src,
   alt,
@@ -1959,11 +1994,32 @@ function ZoomableCardImagePane({
   const [isDragging, setIsDragging] = useState(false);
   const [presetZoomActive, setPresetZoomActive] = useState(false);
   const [fullLoadedForSrc, setFullLoadedForSrc] = useState('');
+  const [tmplThumbFailed, setTmplThumbFailed] = useState(false);
+  const [tmplFullLoaded, setTmplFullLoaded] = useState(false);
   const containerRef = useRef(null);
   const imgRef = useRef(null);
   const dragRef = useRef(null);
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
+
+  const tmplThumbUrl = useMemo(() => buildTemplateThumbUrl(src, 240), [src]);
+
+  useEffect(() => {
+    setTmplThumbFailed(false);
+    setTmplFullLoaded(false);
+  }, [src, tmplThumbUrl]);
+
+  useEffect(() => {
+    if (!tmplThumbUrl || tmplThumbFailed || !src) return undefined;
+    let cancelled = false;
+    const preloader = new Image();
+    preloader.decoding = 'async';
+    preloader.onload = () => {
+      if (!cancelled) setTmplFullLoaded(true);
+    };
+    preloader.src = src;
+    return () => { cancelled = true; };
+  }, [src, tmplThumbUrl, tmplThumbFailed]);
 
   useEffect(() => {
     zoomRef.current = zoom;
@@ -2115,7 +2171,8 @@ function ZoomableCardImagePane({
   };
 
   const isHdActive = Boolean(enableFullResUpgrade && (zoom > 1.35 || presetZoomActive) && fullLoadedForSrc === src);
-  const activeSrc = isHdActive ? buildBatchFullResUrl(src) : src;
+  const useTmplThumb = Boolean(tmplThumbUrl && !tmplThumbFailed && !tmplFullLoaded && zoom <= 1.35 && !presetZoomActive);
+  const activeSrc = isHdActive ? buildBatchFullResUrl(src) : (useTmplThumb ? tmplThumbUrl : src);
 
   return (
     <div className="w-full flex flex-col items-center gap-1">
@@ -2150,6 +2207,10 @@ function ZoomableCardImagePane({
             loading={lazyLoad ? 'lazy' : 'eager'}
             decoding="async"
             draggable={false}
+            onError={() => {
+              if (useTmplThumb && !tmplThumbFailed) setTmplThumbFailed(true);
+            }}
+            style={tmplThumbUrl ? { transition: 'opacity 180ms ease-in-out' } : undefined}
             className="max-h-full max-w-full w-auto h-full object-contain rounded select-none pointer-events-none"
           />
         </div>
@@ -3387,11 +3448,14 @@ function QuickPickParallelPillButton({
           </div>
         ) : pData?.found && resolvedFrontUrl ? (
           <div className="rounded-xl bg-slate-950 border border-slate-800 p-1.5 flex items-center justify-center">
-            <img
-              src={resolvedFrontUrl}
-              alt={`${parallelName} reference`}
-              className="max-h-56 w-auto object-contain rounded-lg shadow"
-            />
+            {renderRefCardImg({
+              src: resolvedFrontUrl,
+              alt: `${parallelName} reference`,
+              className: 'max-h-56 w-auto object-contain rounded-lg shadow',
+              thumbWidth: 240,
+              upgradeFull: true,
+              eager: true,
+            })}
           </div>
         ) : (
           <div className="py-5 px-2 rounded-xl bg-slate-950/85 border border-slate-800/90 text-center text-[10.5px] text-slate-400 italic">
@@ -6869,7 +6933,9 @@ function InventoryGuidedCardItem({
   imageHeightClass = 'h-48',
   isDeepDive = false,
 }) {
-  const [searchQ, setSearchQ] = useState('');
+  const [searchQ, setSearchQ] = useState(() =>
+    String(card?.['Card Number'] || draft?.['Card Number'] || '').replace(/^#/, '').trim()
+  );
   const [lookupData, setLookupData] = useState({ subsets: ['Base'], matches: [] });
   const [parallelOptsData, setParallelOptsData] = useState({
     options: [],
@@ -6889,6 +6955,7 @@ function InventoryGuidedCardItem({
   });
   useEffect(() => {
     setActiveAttrFilters({ auto: false, relic: false, sn: false, mini: false, sp_var: false });
+    setSearchQ(String(card?.['Card Number'] || draft?.['Card Number'] || '').replace(/^#/, '').trim());
   }, [card.SKU]);
   const [savingOne, setSavingOne] = useState(false);
   const [reprocessingOne, setReprocessingOne] = useState(false);
@@ -7257,7 +7324,29 @@ function InventoryGuidedCardItem({
       {/* CHECKLIST TYPE-AHEAD SEARCH & AUTOFILL BAR */}
       <div className="p-2.5 bg-slate-950/85 border border-sky-700/40 rounded-xl grid grid-cols-1 md:grid-cols-12 gap-2">
         <div className="md:col-span-4">
-          <label className="block text-[10px] text-sky-300 font-bold mb-0.5">🔎 Search Card # or Player in {curSet || 'Checklist'}</label>
+          <div className="flex items-center justify-between gap-1 mb-0.5">
+            <label className="block text-[10px] text-sky-300 font-bold truncate">🔎 Search Card # or Player in {curSet || 'Checklist'}</label>
+            {searchQ ? (
+              <button
+                type="button"
+                data-testid="inv-editor-clear-cnum-filter"
+                onClick={() => setSearchQ('')}
+                className="shrink-0 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600/70 text-[9.5px] font-bold text-amber-200"
+                title="Clear card number filter and show the entire set checklist"
+              >
+                ✕ Clear # filter (Show whole set)
+              </button>
+            ) : curCnum ? (
+              <button
+                type="button"
+                onClick={() => setSearchQ(curCnum)}
+                className="shrink-0 px-1.5 py-0.5 rounded bg-sky-950 hover:bg-sky-900 border border-sky-700/70 text-[9.5px] font-bold text-sky-200"
+                title={`Filter checklist to card #${curCnum}`}
+              >
+                Filter #{curCnum}
+              </button>
+            ) : null}
+          </div>
           <input
             value={searchQ}
             onChange={(e) => setSearchQ(e.target.value)}
@@ -24243,7 +24332,7 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   );
 }
 
-function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationUpdated }) {
+function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationUpdated, onAuditRemoved }) {
   const [audit, setAudit] = useState(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -24258,6 +24347,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const [resettingCircuit, setResettingCircuit] = useState(false);
   const [togglingListingFp, setTogglingListingFp] = useState('');
   const [showInlineCardEditor, setShowInlineCardEditor] = useState(false);
+  const [prefetchedSubsetOptions, setPrefetchedSubsetOptions] = useState(null);
 
   const sku = String(target?.sku || target?.card?.SKU || '').trim();
   const batchName = String(target?.batchName || target?.card?._BatchName || '').trim();
@@ -24284,6 +24374,40 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
       fetchAudit();
     }
   }, [sku, fetchAudit]);
+
+  const cardObj = audit?.card || target?.card || {};
+
+  // Prefetch parallel options immediately when drawer opens for instant editor prefill
+  useEffect(() => {
+    const setName = String(cardObj?.Set || cardObj?.set_name || '').trim();
+    const cardNum = String(cardObj?.['Card Number'] || cardObj?.Card_Number || cardObj?.card_number || '').trim();
+    const playerName = String(cardObj?.Player || cardObj?.player || '').trim();
+    if (!target || !sku || !setName) {
+      setPrefetchedSubsetOptions(null);
+      return undefined;
+    }
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const qs = new URLSearchParams({
+      set_name: setName,
+      card_number: cardNum,
+      player: playerName,
+    });
+    fetch(`/api/batches/parallel-options?${qs.toString()}`, { signal: ctrl ? ctrl.signal : undefined })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || (ctrl && ctrl.signal.aborted)) return;
+        const rawList = Array.isArray(data.subset_options)
+          ? data.subset_options
+          : Array.isArray(data.options)
+            ? data.options
+            : [];
+        setPrefetchedSubsetOptions(rawList);
+      })
+      .catch(() => {});
+    return () => {
+      if (ctrl) try { ctrl.abort(); } catch (_) {}
+    };
+  }, [Boolean(target), sku, cardObj?.Set, cardObj?.['Card Number']]);
 
   if (!target || !sku) return null;
 
@@ -24447,7 +24571,6 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
       .finally(() => setTogglingListingFp(''));
   };
 
-  const cardObj = audit?.card || target?.card || {};
   const accepted = Array.isArray(audit?.accepted_comps) ? audit.accepted_comps : [];
   const activeListings = Array.isArray(audit?.active_listings) ? audit.active_listings : [];
   const v2SourceRows = Array.isArray(audit?.v2_source_rows) ? audit.v2_source_rows : [];
@@ -24578,9 +24701,14 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
               card: cardObj,
               compact: true,
               testId: 'comp-audit-inline-editor',
+              initialSubsetOptions: prefetchedSubsetOptions,
+              confirmAudit: true,
               pushNotification: (level, msg) => pushNotification && pushNotification('Card Updated', msg, 'Valuation', level, { toastOnly: true }),
               onCancel: () => setShowInlineCardEditor(false),
               onSaved: (updatedRow, res) => {
+                if (res?.audit_removed && typeof onAuditRemoved === 'function') {
+                  onAuditRemoved(sku);
+                }
                 fetchAudit();
                 if (onValuationUpdated) onValuationUpdated(res || { ok: true, row: updatedRow });
               },
@@ -26492,7 +26620,7 @@ function CleanShutdownButton({ pushNotification, compact = true }) {
       .then(({ ok, res }) => {
         if (ok && (res?.ok || res?.shutting_down)) {
           if (typeof pushNotification === 'function') {
-            pushNotification('🔌 Clean Shutdown Initiated', res?.message || 'Stopping workers and Hub server cleanly...', 'System', 'warning');
+            pushNotification('🔌 Clean Shutdown Initiated', res?.message || 'Stopping workers and Hub server cleanly...', 'System', 'info', { toastOnly: true, durationMs: 2500 });
           }
         } else {
           _SHUTDOWN_IN_PROGRESS = false;
@@ -26515,7 +26643,7 @@ function CleanShutdownButton({ pushNotification, compact = true }) {
         } catch (_be) {}
         if (beaconSent) {
           if (typeof pushNotification === 'function') {
-            pushNotification('🔌 Clean Shutdown Initiated', 'Shutdown signal dispatched via sendBeacon...', 'System', 'warning');
+            pushNotification('🔌 Clean Shutdown Initiated', 'Shutdown signal dispatched via sendBeacon...', 'System', 'info', { toastOnly: true, durationMs: 2500 });
           }
           return;
         }
@@ -30020,7 +30148,12 @@ function App() {
         ? (nextCount >= 3 ? 2000 : nextCount === 2 ? 2600 : 3500)
         : (nextCount >= 3 ? 2000 : nextCount === 2 ? 2800 : 4000);
       const errBonus = nextCount >= 3 ? 1000 : nextCount === 2 ? 1000 : 1200;
-      const newTtl = extra?.ActionType === 'restart_app' ? 15000 : (sevLow === 'error' ? baseTtl + errBonus : baseTtl);
+      const customDuration = Number(extra?.durationMs);
+      const newTtl = extra?.ActionType === 'restart_app'
+        ? 15000
+        : (Number.isFinite(customDuration) && customDuration > 0
+            ? customDuration
+            : (sevLow === 'error' ? baseTtl + errBonus : baseTtl));
       const acceleratedPrev = prev.map((t) => {
         if (t.ActionType === 'restart_app') return t;
         const capForT = t.Severity === 'error' ? baseTtl + errBonus : baseTtl;
@@ -31442,6 +31575,7 @@ function App() {
   const [reprocessingBatchSkus, setReprocessingBatchSkus] = useState({});
   const activeInvEditorSkuRef = useRef('');
   const [invEditorMode, setInvEditorMode] = useState('individual');
+  const [invEditorAuditQueueMode, setInvEditorAuditQueueMode] = useState(false);
   const [invEditorDrafts, setInvEditorDrafts] = useState({});
   const [invEditorSearchQ, setInvEditorSearchQ] = useState('');
   const [invEditorPage, setInvEditorPage] = useState(1);
@@ -31627,6 +31761,26 @@ function App() {
   const [attrAuditApplying, setAttrAuditApplying] = useState(false);
   const [attrAuditData, setAttrAuditData] = useState(null);
   const [attrAuditSelectedSkus, setAttrAuditSelectedSkus] = useState({});
+  const removeSkuFromAttrAuditState = useCallback((sku) => {
+    const cleanSku = String(sku || '').trim();
+    if (!cleanSku) return;
+    setAttrAuditData((prev) => {
+      if (!prev || !Array.isArray(prev.mismatches)) return prev;
+      const nextMismatches = prev.mismatches.filter((m) => String(m?.sku || '').trim() !== cleanSku);
+      if (nextMismatches.length === prev.mismatches.length) return prev;
+      return {
+        ...prev,
+        mismatches: nextMismatches,
+        mismatch_count: nextMismatches.length,
+      };
+    });
+    setAttrAuditSelectedSkus((prev) => {
+      if (!prev || !prev[cleanSku]) return prev;
+      const next = { ...prev };
+      delete next[cleanSku];
+      return next;
+    });
+  }, []);
   const [attrAuditScopeMode, setAttrAuditScopeMode] = useState('all');
   const [attrAuditScopeSet, setAttrAuditScopeSet] = useState('');
   const [attrAuditSetFilter, setAttrAuditSetFilter] = useState('All');
@@ -35664,6 +35818,7 @@ function App() {
         updates: updates || {},
         confirm_deviation: Boolean(opts.confirmDeviation),
         manual_subset_override: Boolean(opts.manualSubsetOverride),
+        confirm_audit: Boolean(opts.confirmAudit),
       }),
     })
       .then((r) => r.json())
@@ -35672,6 +35827,9 @@ function App() {
           const updatedRow = res.row;
           setInventory((prev) => prev.map((r) => (String(r.SKU) === String(updatedRow.SKU) ? updatedRow : r)));
           setInventoryDirty(false);
+          if (res.audit_removed || opts.confirmAudit) {
+            removeSkuFromAttrAuditState(cleanSku);
+          }
           const msTxt = res.elapsed_ms != null ? ` (${Math.round(res.elapsed_ms)}ms)` : '';
           pushNotification(msgTitle, `Saved SKU ${cleanSku}${msTxt}${res.renamed_files ? ` • ${res.renamed_files} _Cards renamed` : ''}.`, 'Inventory', 'success', { toastOnly: true });
           if (Array.isArray(res.warnings) && res.warnings.length > 0) {
@@ -35689,7 +35847,7 @@ function App() {
       .finally(() => {
         invSaveInFlightRef.current = false;
       });
-  }, [pushNotification]);
+  }, [pushNotification, removeSkuFromAttrAuditState]);
 
   const patchBatchInventorySkus = useCallback((patches, msgTitle = 'Inventory Updated') => {
     if (!Array.isArray(patches) || patches.length === 0 || invSaveInFlightRef.current) return Promise.resolve(false);
@@ -35741,16 +35899,28 @@ function App() {
   }, [activePage, restoredFilterState, consumeRestoredFilterState]);
 
   const openInventoryEditorForSkus = (skus, mode = 'individual', navCtx = null) => {
-    const list = Array.isArray(skus) ? skus : [skus];
+    const list = (Array.isArray(skus) ? skus : [skus]).map((s) => String(s || '').trim()).filter(Boolean);
     if (list.length === 0) return;
-    const first = inventory.find((c) => list.includes(c.SKU));
-    if (!first) return;
+    const first = inventory.find((c) => list.includes(String(c.SKU || '').trim()));
+    if (!first) {
+      if (typeof pushNotification === 'function') {
+        pushNotification(
+          'SKU Not Loaded',
+          `SKU(s) ${list.slice(0, 3).join(', ')} not found in loaded inventory (${inventory.length} rows). Refresh Inventory and try again.`,
+          'Inventory',
+          'warning',
+          { toastOnly: true, durationMs: 3500 }
+        );
+      }
+      return;
+    }
     setSelectedInvSkus(list);
     setInvEditorIdx(0);
     setInvEditorPage(1);
     setInvEditorSearchQ('');
     setInvEditorDrafts({});
     setInvEditorMode(mode || 'individual');
+    setInvEditorAuditQueueMode(Boolean(navCtx && navCtx.fromAudit === true));
     setShowInvEditMenu(false);
     setBulkEditChecks({});
     setBulkEditVals({
@@ -35768,9 +35938,9 @@ function App() {
       Grading_Notes: first.Grading_Notes || '',
     });
     activeInvEditorSkuRef.current = String(first.SKU || '').trim();
-    if (navCtx && typeof navigateTo === 'function') {
-      setUnlockedHiddenPages((prev) => ({ ...prev, inventory_editor: true }));
-      navigateTo('inventory_editor', navCtx);
+    setUnlockedHiddenPages((prev) => ({ ...prev, inventory_editor: true }));
+    if (typeof navigateTo === 'function') {
+      navigateTo('inventory_editor', navCtx || {});
     } else {
       openHiddenPage('inventory_editor');
     }
@@ -43150,11 +43320,18 @@ function App() {
                   || String(updatedRow.Subset || '').trim() !== String(origRow.Subset || '').trim()
                   || String(updatedRow['Card Number'] || '').replace(/^#/, '').trim() !== String(origRow['Card Number'] || '').replace(/^#/, '').trim()
                 );
+                const attrFieldsChanged = (
+                  String(updatedRow.Is_Auto ?? 'False') !== String(origRow.Is_Auto ?? 'False')
+                  || String(updatedRow.Is_Relic ?? 'False') !== String(origRow.Is_Relic ?? 'False')
+                  || String(updatedRow['Print Run'] ?? '').trim() !== String(origRow['Print Run'] ?? '').trim()
+                  || String(updatedRow.Is_Rookie ?? 'False') !== String(origRow.Is_Rookie ?? 'False')
+                );
                 const commitSave = (finalRow) => {
                   const { Subset_Parallel: _ignSP, Parallel: _ignPar, ...cleanUpdates } = finalRow || {};
                   return patchSingleInventorySku(finalRow.SKU, cleanUpdates, {
                     confirmDeviation: confirmedDeviation,
                     manualSubsetOverride: true,
+                    confirmAudit: Boolean(invEditorAuditQueueMode || idChanged || attrFieldsChanged),
                     msgTitle: `Saved SKU ${finalRow.SKU}`,
                   }).then((ok) => {
                     if (ok) {
@@ -43169,12 +43346,6 @@ function App() {
                 if (confirmedDeviation || idChanged) {
                   return commitSave(updatedRow);
                 }
-                const attrFieldsChanged = (
-                  String(updatedRow.Is_Auto ?? 'False') !== String(origRow.Is_Auto ?? 'False')
-                  || String(updatedRow.Is_Relic ?? 'False') !== String(origRow.Is_Relic ?? 'False')
-                  || String(updatedRow['Print Run'] ?? '').trim() !== String(origRow['Print Run'] ?? '').trim()
-                  || String(updatedRow.Is_Rookie ?? 'False') !== String(origRow.Is_Rookie ?? 'False')
-                );
                 if (!attrFieldsChanged) {
                   return commitSave(updatedRow);
                 }
@@ -43314,6 +43485,91 @@ function App() {
                       Select one or more cards from Master Inventory first.
                     </div>
                   ) : invEditorMode === 'individual' ? (
+                    invEditorAuditQueueMode && ddEdCard ? (
+                      <>
+                        <div data-testid="inv-editor-audit-queue-bar" className="sticky top-0 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/60 shadow-xl backdrop-blur-md flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => navigateBack('inventory')}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold text-slate-200"
+                            >
+                              {canGoBack ? navBackLabel : '← Back to Attribute Audit'}
+                            </button>
+                            <span className="px-2.5 py-1 rounded-lg bg-teal-950/90 border border-teal-600/70 font-mono font-bold text-teal-200">
+                              Audit Queue • Card {safeDdEdIdx + 1} of {searchedEdCards.length}
+                            </span>
+                            <span className="font-mono text-sky-300 font-bold">{ddEdCard.SKU}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={safeDdEdIdx <= 0}
+                              onClick={() => setInvEditorIdx((i) => Math.max(0, i - 1))}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold text-slate-200"
+                            >
+                              ← Prev
+                            </button>
+                            <button
+                              type="button"
+                              disabled={safeDdEdIdx >= searchedEdCards.length - 1}
+                              onClick={() => setInvEditorIdx((i) => Math.min(Math.max(0, searchedEdCards.length - 1), i + 1))}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold text-slate-200"
+                            >
+                              Next →
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="audit-queue-save-next-btn"
+                              onClick={() => saveSingleInvCard(invEditorDrafts[ddEdCard.SKU] || ddEdCard, true)}
+                              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold"
+                            >
+                              💾 Save &amp; Next
+                            </button>
+                          </div>
+                        </div>
+                        <InventoryGuidedCardItem
+                          key={ddEdCard.SKU}
+                          card={ddEdRawCard || ddEdCard}
+                          draft={invEditorDrafts[ddEdCard.SKU] || ddEdCard}
+                          skin={skin}
+                          dynamicSets={dynamicSetsNewestFirst}
+                          externalImgBust={invEditorImgBust}
+                          isReprocessingExternal={Boolean(reprocessingInvSkus[ddEdCard.SKU])}
+                          onDraftChange={(updater) =>
+                            setInvEditorDrafts((p) => {
+                              const prevDraft = p[ddEdCard.SKU] || ddEdCard;
+                              const nextCard = typeof updater === 'function' ? updater(prevDraft) : updater;
+                              return { ...p, [ddEdCard.SKU]: nextCard };
+                            })
+                          }
+                          onSaveOne={(upd) => saveSingleInvCard(upd, true)}
+                          onRotateSide={(sName, fName, deg) => rotateInventoryCardImage(sName, fName, deg)}
+                          onReprocessOne={(skuVal, sName) => triggerInventoryReprocess([skuVal], sName)}
+                          onReplaceImages={(cObj) => setReplaceImgTarget({
+                            type: 'inventory',
+                            sku: cObj.SKU,
+                            set: cObj.Set,
+                            subset: cObj.Subset,
+                            cardNumber: cObj['Card Number'],
+                            player: cObj.Player,
+                            Is_Graded: cObj.Is_Graded,
+                            Grading_Company: cObj.Grading_Company,
+                            Graded_Grade: cObj.Graded_Grade,
+                          })}
+                          onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
+                          onEditSku={(cObj) => openEditSkuModalForCard(cObj)}
+                          onAutoAssignPrice={(rowObj) => computeRecommendedPriceForRow(rowObj)}
+                          onOpenCompAudit={handleOpenCompAudit}
+                          onToggleRipStatus={handleToggleCardRipStatus}
+                          onOpenDeepDive={(skuVal) => {
+                            const idxHit = searchedEdCards.findIndex((x) => x.SKU === skuVal);
+                            setInvEditorIdx(idxHit >= 0 ? idxHit : 0);
+                            setInvEditorMode('deep_dive');
+                          }}
+                        />
+                      </>
+                    ) : (
                     <>
                       {edSlice.map((card) => (
                         <InventoryGuidedCardItem
@@ -43371,6 +43627,7 @@ function App() {
                         </div>
                       )}
                     </>
+                    )
                   ) : invEditorMode === 'deep_dive' ? (
                     !ddEdCard ? (
                       <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-6 text-center space-y-3 text-xs text-slate-400`}>
@@ -43413,6 +43670,9 @@ function App() {
                         onInputGradingInfo={(cObj) => setGradingInfoTarget(cObj)}
                         onEditSku={(cObj) => openEditSkuModalForCard(cObj)}
                         onCardUpdated={(res) => {
+                          if (res?.audit_removed && ddEdCard?.SKU) {
+                            removeSkuFromAttrAuditState(ddEdCard.SKU);
+                          }
                           if (Array.isArray(res?.rows)) {
                             setInventory(res.rows);
                           } else if (res?.card) {
@@ -44329,7 +44589,8 @@ function App() {
               formatLocalTimestampWithUtc,
               onBack: () => navigateBack('inventory'),
               backLabel: canGoBack ? navBackLabel : '← Back to Inventory',
-              onOpenDeepDive: (sku, filterState) => openInventoryEditorForSkus([sku], 'deep_dive', { filterState }),
+              onOpenIndividualReview: (skus, filterState) => openInventoryEditorForSkus(skus, 'individual', { filterState, fromAudit: true }),
+              onOpenDeepDive: (sku, filterState) => openInventoryEditorForSkus([sku], 'deep_dive', { filterState, fromAudit: true }),
             })}
 
           {activePage === 'redundant_subsets' && window.__TABULAS_MODULES__?.RedundantSubsetsWorkspace && React.createElement(window.__TABULAS_MODULES__.RedundantSubsetsWorkspace, {
@@ -45667,6 +45928,9 @@ function App() {
                         onSelectCardIndex={(idx) => setInspectorIdx(idx)}
                         onRotateSide={(fileName, deg) => rotateInventoryCardImage(card.Set, fileName, deg)}
                         onCardUpdated={(res) => {
+                          if (res?.audit_removed && card?.SKU) {
+                            removeSkuFromAttrAuditState(card.SKU);
+                          }
                           if (Array.isArray(res?.rows)) {
                             setInventory(res.rows);
                           } else if (res?.card) {
@@ -52240,6 +52504,7 @@ function App() {
         onClose={() => setCompAuditTarget(null)}
         skin={skin}
         pushNotification={pushNotification}
+        onAuditRemoved={removeSkuFromAttrAuditState}
         onValuationUpdated={() => {
           if (compAuditTarget?.batchName) {
             loadBatchesFromDisk(activeBatchName || compAuditTarget.batchName, { manualRefresh: true });

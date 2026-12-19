@@ -4651,8 +4651,20 @@ def execute_valuation_pricing_workflow(
             "summary": summary_d,
         }
 
-    # 3. Committed Inventory.csv + inventory_valuation_meta.json mode
-    if inventory_file is not None and Path(inventory_file).exists():
+    # 3. Authoritative inventory.sqlite3 (for live inventory) or custom CSV path mode
+    from Core.database import get_live_inventory_csv_path
+
+    _live_inv_p = Path(get_live_inventory_csv_path())
+    _is_live_inv = inventory_file is None
+    if not _is_live_inv:
+        try:
+            _is_live_inv = Path(inventory_file).resolve() == _live_inv_p.resolve()
+        except Exception:
+            _is_live_inv = False
+
+    if _is_live_inv:
+        inv_df = load_inventory_df()
+    elif Path(inventory_file).exists():
         inv_df = pd.read_csv(inventory_file, dtype=str, keep_default_na=False)
     else:
         inv_df = load_inventory_df()
@@ -4778,6 +4790,7 @@ def execute_valuation_pricing_workflow(
     updated_skus = []
     final_results = []
     meta_updates_by_sku = {}
+    pricing_updates_by_sku = {}
     upd_df = inv_df.copy()
 
     for idx_c, (r_idx, c_item) in enumerate(zip(selected_indices, selected_cards)):
@@ -4797,10 +4810,35 @@ def execute_valuation_pricing_workflow(
         if sk_s:
             updated_skus.append(sk_s)
             meta_updates_by_sku[sk_s] = ext_u
+            p_upd = {ck: str(cv) for ck, cv in csv_u.items()}
+            for extra_pk in (
+                "Market_Value", "Suggested_List_Price", "Projected_PSA9", "Projected_PSA10",
+                "Shipping_Tier", "Net_Pocket_Profit", "Grading_Net_EV", "Grading_ROI_Pct",
+                "Cache_TTL_Tier", "Comp_Count", "Comp_Confidence", "Last_Priced_At",
+            ):
+                if extra_pk not in p_upd and extra_pk in ext_u and ext_u[extra_pk] is not None:
+                    p_upd[extra_pk] = str(ext_u[extra_pk])
+            pricing_updates_by_sku[sk_s] = p_upd
         final_results.append({**c_item, **raw_pr, **csv_u, **ext_u})
 
     if persist:
-        if inventory_file is not None:
+        if _is_live_inv:
+            from Core.inventory_db import (
+                flush_inventory_csv_mirror,
+                schedule_inventory_csv_mirror_flush,
+                upsert_inventory_pricing_rows,
+            )
+
+            upsert_inventory_pricing_rows(
+                pricing_updates_by_sku,
+                clear_needs_revalue=True,
+                mark_dirty=True,
+            )
+            if inventory_file is not None:
+                flush_inventory_csv_mirror(force=False, inv_path=_live_inv_p)
+            else:
+                schedule_inventory_csv_mirror_flush(5.0, inv_path=_live_inv_p)
+        elif inventory_file is not None:
             lock_inv = Path(inventory_file).with_suffix(".csv.lock")
             with interprocess_file_lock(lock_inv):
                 atomic_write_text(Path(inventory_file), upd_df.to_csv(index=False), encoding="utf-8-sig")

@@ -82,6 +82,8 @@
     activePageRef.current = activePage;
     const currentParamsRef = useRef2(currentParams);
     currentParamsRef.current = currentParams;
+    const historyStackRef = useRef2(historyStack);
+    historyStackRef.current = historyStack;
     const getLabel = useCallback2(
       (pageId) => mergedLabels[pageId] || String(pageId || "Inventory").replace(/_/g, " "),
       [mergedLabels]
@@ -112,13 +114,13 @@
           label: ctx && ctx.fromLabel || getLabel(prevPage),
           timestamp: Date.now()
         };
-        setHistoryStack((prev) => {
-          const next = prev.length > 0 && prev[prev.length - 1].page === prevEntry.page ? [...prev.slice(0, -1), prevEntry] : [...prev, prevEntry];
-          if (next.length > maxEntries) {
-            return next.slice(next.length - maxEntries);
-          }
-          return next;
-        });
+        const prev = historyStackRef.current;
+        let next = prev.length > 0 && prev[prev.length - 1].page === prevEntry.page ? [...prev.slice(0, -1), prevEntry] : [...prev, prevEntry];
+        if (next.length > maxEntries) {
+          next = next.slice(next.length - maxEntries);
+        }
+        historyStackRef.current = next;
+        setHistoryStack(next);
         activePageRef.current = target;
         setActivePageRaw(target);
         setCurrentParams(ctx && ctx.params || null);
@@ -128,12 +130,13 @@
     );
     const navigateBack = useCallback2(
       (fallback = "inventory") => {
-        let targetEntry = null;
-        setHistoryStack((prev) => {
-          if (prev.length === 0) return prev;
-          targetEntry = prev[prev.length - 1];
-          return prev.slice(0, -1);
-        });
+        const prev = historyStackRef.current;
+        const targetEntry = prev.length > 0 ? prev[prev.length - 1] : null;
+        if (prev.length > 0) {
+          const next = prev.slice(0, -1);
+          historyStackRef.current = next;
+          setHistoryStack(next);
+        }
         if (targetEntry && targetEntry.page) {
           activePageRef.current = targetEntry.page;
           setActivePageRaw(targetEntry.page);
@@ -247,13 +250,31 @@
     onSaveAndRefreshComps = null,
     onCancel = null,
     pushNotification = null,
-    testId = "card-identity-editor"
+    testId = "card-identity-editor",
+    initialSubsetOptions = null,
+    confirmAudit = true
   }) {
     const R = getReact2();
     const { useState: useState2, useEffect: useEffect2, useRef: useRef2, useCallback: useCallback2, useMemo: useMemo2 } = R;
+    const normalizeSubsetList = (rawList) => {
+      const arr = Array.isArray(rawList) ? rawList : [];
+      const normalized = arr.map(normalizeOptionFields).filter((o) => o && o.name);
+      const seen = /* @__PURE__ */ new Set();
+      const deduped = [];
+      for (const opt of normalized) {
+        const key = `${opt.name.toLowerCase()}::${opt.card_number.toLowerCase()}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          deduped.push(opt);
+        }
+      }
+      return deduped;
+    };
     const resolvedSku = String(sku || card?.SKU || card?.sku || "").trim();
     const [draft, setDraft] = useState2(() => draftFromCard(card));
-    const [subsetOptions, setSubsetOptions] = useState2([]);
+    const [subsetOptions, setSubsetOptions] = useState2(
+      () => Array.isArray(initialSubsetOptions) ? normalizeSubsetList(initialSubsetOptions) : []
+    );
     const [lookupLoading, setLookupLoading] = useState2(false);
     const [saving, setSaving] = useState2(false);
     const [savingRefresh, setSavingRefresh] = useState2(false);
@@ -279,6 +300,11 @@
       }
     }, [resolvedSku, card?.SKU, card?.sku, card?.Set, card?.["Card Number"], card?.["Subset / Parallel"], card?.["Print Run"], card?.Player]);
     useEffect2(() => {
+      if (Array.isArray(initialSubsetOptions) && initialSubsetOptions.length > 0) {
+        setSubsetOptions(normalizeSubsetList(initialSubsetOptions));
+      }
+    }, [resolvedSku, initialSubsetOptions]);
+    useEffect2(() => {
       const setName = (draft.Set || "").trim();
       const cardNum = (draft["Card Number"] || "").trim();
       if (!setName) {
@@ -303,17 +329,8 @@
         fetch(`/api/batches/parallel-options?${qs.toString()}`, { signal: ctrl.signal }).then((r) => r.ok ? r.json() : null).then((data) => {
           if (!data || ctrl.signal.aborted) return;
           const rawList = Array.isArray(data.subset_options) ? data.subset_options : Array.isArray(data.options) ? data.options : [];
-          const normalized = rawList.map(normalizeOptionFields).filter((o) => o && o.name);
-          const seen = /* @__PURE__ */ new Set();
-          const deduped = [];
-          for (const opt of normalized) {
-            const key = `${opt.name.toLowerCase()}::${opt.card_number.toLowerCase()}`;
-            if (!seen.has(key)) {
-              seen.add(key);
-              deduped.push(opt);
-            }
-          }
-          setSubsetOptions(deduped);
+          const normalized = normalizeSubsetList(rawList);
+          setSubsetOptions(normalized);
         }).catch((err) => {
           if (err && err.name === "AbortError") return;
         }).finally(() => {
@@ -477,7 +494,8 @@
             body: JSON.stringify({
               updates,
               confirm_deviation: Boolean(manualOverride || manualEditedAfterParallel),
-              manual_subset_override: Boolean(manualOverride)
+              manual_subset_override: Boolean(manualOverride),
+              confirm_audit: Boolean(confirmAudit)
             })
           });
           const data = await resp.json().catch(() => ({}));
@@ -509,7 +527,7 @@
           setSavingRefresh(false);
         }
       },
-      [resolvedSku, draft, manualOverride, manualEditedAfterParallel, card, onSaved, onSaveAndRefreshComps, pushNotification]
+      [resolvedSku, draft, manualOverride, manualEditedAfterParallel, confirmAudit, card, onSaved, onSaveAndRefreshComps, pushNotification]
     );
     const gridCols = compact ? "grid-cols-2" : "grid-cols-2 md:grid-cols-4";
     const inputCls = "w-full bg-slate-950 border border-slate-700 focus:border-sky-500 focus:outline-none rounded-lg px-2 py-1 text-xs text-slate-100";
@@ -736,6 +754,41 @@
     const cats = Array.isArray(m.mismatch_categories) ? m.mismatch_categories : [];
     return cats.some((c) => String(c || "").toLowerCase().includes("unmatched"));
   }
+  function matchesTypeFilter(m, typeFilter) {
+    if (!typeFilter || typeFilter === "All") return true;
+    if (typeFilter === "Unmatched Parallel") {
+      return isUnmatchedParallelRow(m);
+    }
+    const cats = (Array.isArray(m?.mismatch_categories) ? m.mismatch_categories : []).map(
+      (c) => String(c || "").trim().toLowerCase()
+    );
+    const dKeys = Object.keys(m?.diffs || {}).map((k) => String(k || "").trim().toLowerCase());
+    const all = /* @__PURE__ */ new Set([...cats, ...dKeys]);
+    const hasAny = (tokens) => tokens.some((tok) => {
+      const t = tok.toLowerCase();
+      if (all.has(t)) return true;
+      for (const item of all) {
+        if (item.includes(t)) return true;
+      }
+      return false;
+    });
+    switch (typeFilter) {
+      case "Auto":
+        return hasAny(["auto", "is_auto", "auto_type", "autograph"]);
+      case "Print Run / Serial":
+        return hasAny(["print run / serial", "print run", "print_run", "serial", "sn", "attributes"]);
+      case "Relic":
+        return hasAny(["relic", "is_relic", "relic_type", "mem", "memorabilia", "patch"]);
+      case "Rookie":
+        return hasAny(["rookie", "is_rookie", "rc"]);
+      case "Subset":
+        return hasAny(["subset", "parallel", "subset / parallel"]);
+      case "Player/Team":
+        return hasAny(["player/team", "player", "team"]);
+      default:
+        return hasAny([typeFilter]);
+    }
+  }
   function AttributeAuditWorkspace({
     skin = {},
     attrAuditData,
@@ -764,7 +817,8 @@
     formatLocalTimestampWithUtc: formatLocalTimestampWithUtc2,
     onBack,
     backLabel = "\u2190 Back to Inventory",
-    onOpenDeepDive
+    onOpenDeepDive,
+    onOpenIndividualReview
   }) {
     const rawMismatches = Array.isArray(attrAuditData?.mismatches) ? attrAuditData.mismatches : [];
     const activeAuditTask = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
@@ -776,24 +830,31 @@
     const qLow = String(attrAuditSearch || "").trim().toLowerCase();
     const filteredMismatches = rawMismatches.filter((m) => {
       if (attrAuditSetFilter !== "All" && m.set !== attrAuditSetFilter) return false;
-      if (attrAuditTypeFilter !== "All") {
-        if (attrAuditTypeFilter === "Unmatched Parallel") {
-          if (!isUnmatchedParallelRow(m)) return false;
-        } else {
-          const cats = Array.isArray(m.mismatch_categories) ? m.mismatch_categories : [];
-          const dKeys = Object.keys(m.diffs || {});
-          if (!cats.includes(attrAuditTypeFilter) && !dKeys.includes(attrAuditTypeFilter)) return false;
-        }
-      }
+      if (!matchesTypeFilter(m, attrAuditTypeFilter)) return false;
       if (qLow) {
-        const blob = `${m.sku || ""} ${m.set || ""} ${m.subset || ""} ${m.card_number || ""} ${m.player || ""}`.toLowerCase();
+        const blob = `${m.sku || ""} ${m.set || ""} ${m.subset || ""} ${m.card_number || ""} ${m.player || ""} ${m.team || ""}`.toLowerCase();
         if (!blob.includes(qLow)) return false;
       }
       return true;
     });
-    const selectableFiltered = filteredMismatches.filter((m) => !isUnmatchedParallelRow(m));
-    const selectedFilteredCount = selectableFiltered.filter((m) => attrAuditSelectedSkus[m.sku]).length;
-    const totalSelectedCount = rawMismatches.filter((m) => !isUnmatchedParallelRow(m) && attrAuditSelectedSkus[m.sku]).length;
+    const allSelectedSkusList = rawMismatches.filter((m) => m.sku && attrAuditSelectedSkus[m.sku]).map((m) => m.sku);
+    const selectedFilteredCount = filteredMismatches.filter((m) => attrAuditSelectedSkus[m.sku]).length;
+    const totalSelectedCount = allSelectedSkusList.length;
+    const totalFixableSelectedCount = rawMismatches.filter(
+      (m) => !isUnmatchedParallelRow(m) && attrAuditSelectedSkus[m.sku]
+    ).length;
+    const selectedUnmatchedCount = totalSelectedCount - totalFixableSelectedCount;
+    const filteredSkusList = filteredMismatches.map((m) => m.sku).filter(Boolean);
+    const reviewTargetSkus = totalSelectedCount > 0 ? allSelectedSkusList : filteredSkusList;
+    const handleReviewSkus = (skus) => {
+      const clean = (Array.isArray(skus) ? skus : []).filter(Boolean);
+      if (clean.length === 0) return;
+      if (typeof onOpenIndividualReview === "function") {
+        onOpenIndividualReview(clean, currentFilterState);
+      } else if (typeof onOpenDeepDive === "function") {
+        onOpenDeepDive(clean[0], currentFilterState);
+      }
+    };
     const currentFilterState = {
       attrAuditSetFilter,
       attrAuditTypeFilter,
@@ -869,14 +930,23 @@
         placeholder: "Search SKU, player, #...",
         className: "bg-slate-950 border border-slate-700 rounded-xl px-3 py-1 text-xs text-slate-200 min-w-[180px]"
       }
-    ), /* @__PURE__ */ React.createElement("div", { className: "ml-auto flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement(
+    ), /* @__PURE__ */ React.createElement("div", { className: "ml-auto flex flex-wrap items-center gap-1.5" }, reviewTargetSkus.length > 0 && /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        "data-testid": "attr-audit-review-toolbar-btn",
+        onClick: () => handleReviewSkus(reviewTargetSkus),
+        className: "px-2.5 py-1 rounded-lg bg-sky-700 hover:bg-sky-600 text-[11px] font-bold text-white"
+      },
+      totalSelectedCount > 0 ? `\u{1F4DD} Review Selected in Individual Editor (${totalSelectedCount})` : `\u{1F4DD} Review Filtered (${filteredSkusList.length})`
+    ), /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
         onClick: () => {
           setAttrAuditSelectedSkus((prev) => {
             const next = { ...prev };
-            selectableFiltered.forEach((m) => {
+            filteredMismatches.forEach((m) => {
               if (m.sku) next[m.sku] = true;
             });
             return next;
@@ -885,7 +955,7 @@
         className: "px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200"
       },
       "Select All Filtered (",
-      selectableFiltered.length,
+      filteredMismatches.length,
       ")"
     ), /* @__PURE__ */ React.createElement(
       "button",
@@ -909,25 +979,24 @@
         },
         isUnmatched ? `\u26A0\uFE0F Unmatched Parallel${unmatchedCount ? ` (${unmatchedCount})` : ""}` : tp
       );
-    }))), filteredMismatches.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "p-8 rounded-2xl bg-emerald-950/30 border border-emerald-700/60 text-center text-emerald-200 font-semibold text-xs" }, attrAuditData ? "\u2705 No mismatches match the current filter." : 'Click "Run Audit" above to scan inventory attributes against checklists.') : /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto rounded-2xl border border-slate-800 bg-slate-950/80" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 border-b border-slate-800" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "Fix"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "SKU"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "Card"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "Field Diffs (Current \u2192 Checklist)"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5 text-right" }, "Actions"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/80" }, filteredMismatches.map((m) => {
+    }))), filteredMismatches.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "p-8 rounded-2xl bg-emerald-950/30 border border-emerald-700/60 text-center text-emerald-200 font-semibold text-xs" }, attrAuditData ? "\u2705 No mismatches match the current filter." : 'Click "Run Audit" above to scan inventory attributes against checklists.') : /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto rounded-2xl border border-slate-800 bg-slate-950/80" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 border-b border-slate-800" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "Sel"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "SKU"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "Card"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5" }, "Field Diffs (Current \u2192 Checklist)"), /* @__PURE__ */ React.createElement("th", { className: "p-2.5 text-right" }, "Actions"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/80" }, filteredMismatches.map((m) => {
       const isUnmatched = isUnmatchedParallelRow(m);
       return /* @__PURE__ */ React.createElement("tr", { key: m.sku, className: `hover:bg-slate-900/60 ${isUnmatched ? "bg-orange-950/15" : ""}` }, /* @__PURE__ */ React.createElement("td", { className: "p-2.5" }, /* @__PURE__ */ React.createElement(
         "input",
         {
           type: "checkbox",
-          disabled: isUnmatched,
-          title: isUnmatched ? "Unmatched parallels must be reviewed manually in Deep-Dive" : "Select for bulk fix",
-          checked: !isUnmatched && Boolean(attrAuditSelectedSkus[m.sku]),
+          title: isUnmatched ? "Select to review in Individual Editor (excluded from bulk auto-fix)" : "Select for review or bulk auto-fix",
+          checked: Boolean(attrAuditSelectedSkus[m.sku]),
           onChange: (e) => setAttrAuditSelectedSkus((p) => ({ ...p, [m.sku]: e.target.checked }))
         }
       )), /* @__PURE__ */ React.createElement("td", { className: "p-2.5 font-mono text-sky-300 font-bold whitespace-nowrap" }, m.sku), /* @__PURE__ */ React.createElement("td", { className: "p-2.5 text-slate-200" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold" }, m.set, " \u2022 #", m.card_number, " ", m.player), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5 mt-0.5" }, /* @__PURE__ */ React.createElement("span", null, "[", m.subset, "]"), isUnmatched && /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.5 rounded bg-orange-950/90 border border-orange-500/80 text-orange-200 font-bold text-[10px]" }, "\u26A0\uFE0F Unmatched Parallel \u2014 Review Manually"))), /* @__PURE__ */ React.createElement("td", { className: "p-2.5 font-mono text-[11px] space-y-0.5" }, isUnmatched && (!m.diffs || Object.keys(m.diffs).length === 0) ? /* @__PURE__ */ React.createElement("div", { className: "text-orange-200/90 font-sans" }, m.reason || m.message || "Subset/Parallel did not match an entry in this set checklist. Open Deep-Dive to pick the correct parallel.") : Object.entries(m.diffs || {}).map(([fld, d]) => /* @__PURE__ */ React.createElement("div", { key: fld }, /* @__PURE__ */ React.createElement("span", { className: "text-slate-400" }, fld, ":"), " ", /* @__PURE__ */ React.createElement("span", { className: "text-rose-300" }, String(d.current ?? "") || '""'), " ", "\u2192", " ", /* @__PURE__ */ React.createElement("span", { className: "text-emerald-300 font-bold" }, String(d.checklist ?? "") || '""')))), /* @__PURE__ */ React.createElement("td", { className: "p-2.5 text-right whitespace-nowrap" }, /* @__PURE__ */ React.createElement("div", { className: "inline-flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement(
         "button",
         {
           type: "button",
-          onClick: () => keepAsManualOverride(m),
-          className: "px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[11px] font-bold"
+          onClick: () => handleReviewSkus([m.sku]),
+          className: "px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 border border-sky-400/70 text-white text-[11px] font-bold"
         },
-        "\u{1F6E1}\uFE0F Keep as Manual Override"
+        "\u{1F4DD} Review"
       ), /* @__PURE__ */ React.createElement(
         "button",
         {
@@ -936,17 +1005,35 @@
           className: "px-2 py-1 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[11px] font-bold"
         },
         "\u{1F52C} Deep-Dive"
+      ), /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => keepAsManualOverride(m),
+          className: "px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[11px] font-bold"
+        },
+        "\u{1F6E1}\uFE0F Keep Override"
       ))));
-    })))), rawMismatches.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs text-slate-300 font-semibold" }, "Selected: ", /* @__PURE__ */ React.createElement("span", { className: "text-white font-mono" }, totalSelectedCount), " SKU(s) (", selectedFilteredCount, " in current filter)", unmatchedCount > 0 && /* @__PURE__ */ React.createElement("span", { className: "ml-2 text-orange-300 text-[11px]" }, "(", unmatchedCount, " unmatched excluded from bulk apply)")), /* @__PURE__ */ React.createElement(
+    })))), rawMismatches.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs text-slate-300 font-semibold" }, "Selected: ", /* @__PURE__ */ React.createElement("span", { className: "text-white font-mono" }, totalSelectedCount), " SKU(s) (", selectedFilteredCount, " in current filter)", selectedUnmatchedCount > 0 && /* @__PURE__ */ React.createElement("span", { className: "ml-2 text-orange-300 text-[11px]" }, "(", selectedUnmatchedCount, " unmatched excluded from bulk auto-fix)")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
-        disabled: attrAuditApplying || totalSelectedCount === 0,
+        "data-testid": "attr-audit-review-sticky-btn",
+        disabled: reviewTargetSkus.length === 0,
+        onClick: () => handleReviewSkus(reviewTargetSkus),
+        className: "px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-extrabold text-xs"
+      },
+      totalSelectedCount > 0 ? `\u{1F4DD} Review Selected in Individual Editor (${totalSelectedCount})` : `\u{1F4DD} Review Filtered (${filteredSkusList.length})`
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        disabled: attrAuditApplying || totalFixableSelectedCount === 0,
         onClick: () => applyAttrAuditFixes(false),
         className: "px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
       },
-      attrAuditApplying ? "\u23F3 Applying Fixes..." : `\u2705 Apply Selected Fixes (${totalSelectedCount})`
-    )));
+      attrAuditApplying ? "\u23F3 Applying Fixes..." : `\u2705 Apply Selected Fixes (${totalFixableSelectedCount})`
+    ))));
   }
 
   // frontend/src/components/RedundantSubsetsWorkspace.jsx
@@ -1116,6 +1203,101 @@
     )));
   }
 
+  // frontend/src/components/RefCardImage.jsx
+  var getReact3 = () => typeof window !== "undefined" && window.React ? window.React : React;
+  function parseTemplateThumbUrl(src, thumbWidth) {
+    const raw = String(src || "").trim();
+    if (!raw || raw.startsWith("data:") || raw.startsWith("blob:")) {
+      return null;
+    }
+    const marker = "/static/templates/";
+    const idx = raw.indexOf(marker);
+    if (idx === -1) return null;
+    const origin = idx > 0 ? raw.slice(0, idx) : "";
+    const after = raw.slice(idx + marker.length);
+    const pathOnly = after.split("?")[0].split("#")[0];
+    if (!pathOnly) return null;
+    let decodedPath = pathOnly;
+    try {
+      decodedPath = decodeURIComponent(pathOnly);
+    } catch (_) {
+    }
+    const w = Math.max(40, Math.min(2048, Number(thumbWidth) || 240));
+    return `${origin}/api/templates/thumb?path=${encodeURIComponent(decodedPath)}&w=${w}`;
+  }
+  function RefCardImage({
+    src,
+    alt = "",
+    className = "",
+    thumbWidth = 240,
+    upgradeFull = true,
+    eager = false,
+    style = {},
+    onError = null,
+    onClick = null,
+    title = ""
+  }) {
+    const R = getReact3();
+    const { useState: useState2, useEffect: useEffect2, useMemo: useMemo2 } = R;
+    const rawSrc = String(src || "").trim();
+    const thumbUrl = useMemo2(
+      () => parseTemplateThumbUrl(rawSrc, thumbWidth),
+      [rawSrc, thumbWidth]
+    );
+    const [thumbFailed, setThumbFailed] = useState2(false);
+    const [fullLoaded, setFullLoaded] = useState2(false);
+    useEffect2(() => {
+      setThumbFailed(false);
+      setFullLoaded(false);
+    }, [rawSrc, thumbUrl]);
+    useEffect2(() => {
+      if (!thumbUrl || !upgradeFull || thumbFailed || !rawSrc) return void 0;
+      let cancelled = false;
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        if (!cancelled) setFullLoaded(true);
+      };
+      img.onerror = () => {
+      };
+      img.src = rawSrc;
+      return () => {
+        cancelled = true;
+      };
+    }, [rawSrc, thumbUrl, upgradeFull, thumbFailed]);
+    if (!rawSrc) return null;
+    const useThumb = Boolean(thumbUrl && !thumbFailed);
+    const displaySrc = useThumb && !fullLoaded ? thumbUrl : rawSrc;
+    const mergedStyle = Object.assign(
+      {},
+      style || {},
+      useThumb ? {
+        transition: "opacity 180ms ease-in-out",
+        opacity: fullLoaded ? 1 : 0.98
+      } : null
+    );
+    const handleError = (e) => {
+      if (useThumb && !fullLoaded && !thumbFailed) {
+        setThumbFailed(true);
+        return;
+      }
+      if (typeof onError === "function") {
+        onError(e);
+      }
+    };
+    return R.createElement("img", {
+      src: displaySrc,
+      alt,
+      className,
+      style: mergedStyle,
+      loading: eager ? "eager" : "lazy",
+      decoding: "async",
+      onError: handleError,
+      onClick: typeof onClick === "function" ? onClick : void 0,
+      title: title || void 0
+    });
+  }
+
   // frontend/src/register_modules.js
   if (typeof window !== "undefined") {
     window.__TABULAS_MODULES__ = Object.assign(
@@ -1125,14 +1307,15 @@
         useNavHistory,
         CardIdentityEditor,
         AttributeAuditWorkspace,
-        RedundantSubsetsWorkspace
+        RedundantSubsetsWorkspace,
+        RefCardImage
       }
     );
   }
 
   // App.jsx
   var { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
-  var APP_VERSION = "0.31.0-beta.1";
+  var APP_VERSION = "0.31.0-beta.2";
   function safeLocalStorageGet(key, fallback = "") {
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -2841,6 +3024,42 @@
       })
     );
   }
+  function renderRefCardImg(props) {
+    const ModComp = typeof window !== "undefined" && window.__TABULAS_MODULES__ && window.__TABULAS_MODULES__.RefCardImage || null;
+    if (ModComp) {
+      return React.createElement(ModComp, props);
+    }
+    const { src, alt = "", className = "", style = {}, eager = false, onError = null, onClick = null, title = "" } = props || {};
+    if (!src) return null;
+    return React.createElement("img", {
+      src,
+      alt,
+      className,
+      style,
+      loading: eager ? "eager" : "lazy",
+      decoding: "async",
+      onError: typeof onError === "function" ? onError : void 0,
+      onClick: typeof onClick === "function" ? onClick : void 0,
+      title: title || void 0
+    });
+  }
+  function buildTemplateThumbUrl(src, thumbWidth = 240) {
+    const raw = String(src || "").trim();
+    if (!raw || raw.startsWith("data:") || raw.startsWith("blob:")) return null;
+    const marker = "/static/templates/";
+    const idx = raw.indexOf(marker);
+    if (idx === -1) return null;
+    const origin = idx > 0 ? raw.slice(0, idx) : "";
+    const pathOnly = raw.slice(idx + marker.length).split("?")[0].split("#")[0];
+    if (!pathOnly) return null;
+    let decodedPath = pathOnly;
+    try {
+      decodedPath = decodeURIComponent(pathOnly);
+    } catch (_) {
+    }
+    const w = Math.max(40, Math.min(2048, Number(thumbWidth) || 240));
+    return `${origin}/api/templates/thumb?path=${encodeURIComponent(decodedPath)}&w=${w}`;
+  }
   function ZoomableCardImagePane({
     src,
     alt,
@@ -2857,11 +3076,31 @@
     const [isDragging, setIsDragging] = useState(false);
     const [presetZoomActive, setPresetZoomActive] = useState(false);
     const [fullLoadedForSrc, setFullLoadedForSrc] = useState("");
+    const [tmplThumbFailed, setTmplThumbFailed] = useState(false);
+    const [tmplFullLoaded, setTmplFullLoaded] = useState(false);
     const containerRef = useRef(null);
     const imgRef = useRef(null);
     const dragRef = useRef(null);
     const zoomRef = useRef(1);
     const panRef = useRef({ x: 0, y: 0 });
+    const tmplThumbUrl = useMemo(() => buildTemplateThumbUrl(src, 240), [src]);
+    useEffect(() => {
+      setTmplThumbFailed(false);
+      setTmplFullLoaded(false);
+    }, [src, tmplThumbUrl]);
+    useEffect(() => {
+      if (!tmplThumbUrl || tmplThumbFailed || !src) return void 0;
+      let cancelled = false;
+      const preloader = new Image();
+      preloader.decoding = "async";
+      preloader.onload = () => {
+        if (!cancelled) setTmplFullLoaded(true);
+      };
+      preloader.src = src;
+      return () => {
+        cancelled = true;
+      };
+    }, [src, tmplThumbUrl, tmplThumbFailed]);
     useEffect(() => {
       zoomRef.current = zoom;
       panRef.current = pan;
@@ -3004,7 +3243,8 @@
       setPan(clampPan(rawX, rawY, targetZoom));
     };
     const isHdActive = Boolean(enableFullResUpgrade && (zoom > 1.35 || presetZoomActive) && fullLoadedForSrc === src);
-    const activeSrc = isHdActive ? buildBatchFullResUrl(src) : src;
+    const useTmplThumb = Boolean(tmplThumbUrl && !tmplThumbFailed && !tmplFullLoaded && zoom <= 1.35 && !presetZoomActive);
+    const activeSrc = isHdActive ? buildBatchFullResUrl(src) : useTmplThumb ? tmplThumbUrl : src;
     return /* @__PURE__ */ React.createElement("div", { className: "w-full flex flex-col items-center gap-1" }, /* @__PURE__ */ React.createElement(
       "div",
       {
@@ -3040,6 +3280,10 @@
             loading: lazyLoad ? "lazy" : "eager",
             decoding: "async",
             draggable: false,
+            onError: () => {
+              if (useTmplThumb && !tmplThumbFailed) setTmplThumbFailed(true);
+            },
+            style: tmplThumbUrl ? { transition: "opacity 180ms ease-in-out" } : void 0,
             className: "max-h-full max-w-full w-auto h-full object-contain rounded select-none pointer-events-none"
           }
         )
@@ -4086,14 +4330,14 @@
         className: "w-60 bg-slate-900/95 backdrop-blur-xl border border-slate-700/90 rounded-2xl shadow-2xl p-2.5 space-y-2 text-left"
       },
       /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-bold text-white truncate" }, parallelName), /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] font-mono text-slate-400 truncate" }, cleanSet || "No Set", cleanCardNum ? ` \u2022 #${cleanCardNum}` : "")), pData?.found && (pData.exact_card_match === true ? /* @__PURE__ */ React.createElement("span", { className: "shrink-0 px-1.5 py-0.5 rounded-md bg-emerald-950/90 border border-emerald-500/80 text-emerald-200 text-[9.5px] font-bold" }, "Exact Card Ref") : /* @__PURE__ */ React.createElement("span", { className: "shrink-0 px-1.5 py-0.5 rounded-md bg-amber-950/90 border border-cyan-500/70 text-amber-200 text-[9.5px] font-bold" }, pData.sample_label || "Set Parallel Sample"))),
-      previewState.loading ? /* @__PURE__ */ React.createElement("div", { className: "h-44 rounded-xl bg-slate-950/90 border border-slate-800 flex items-center justify-center text-[10.5px] text-slate-400 font-mono animate-pulse" }, "Loading Set Library preview...") : pData?.found && resolvedFrontUrl ? /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950 border border-slate-800 p-1.5 flex items-center justify-center" }, /* @__PURE__ */ React.createElement(
-        "img",
-        {
-          src: resolvedFrontUrl,
-          alt: `${parallelName} reference`,
-          className: "max-h-56 w-auto object-contain rounded-lg shadow"
-        }
-      )) : /* @__PURE__ */ React.createElement("div", { className: "py-5 px-2 rounded-xl bg-slate-950/85 border border-slate-800/90 text-center text-[10.5px] text-slate-400 italic" }, "No Set Library image downloaded yet")
+      previewState.loading ? /* @__PURE__ */ React.createElement("div", { className: "h-44 rounded-xl bg-slate-950/90 border border-slate-800 flex items-center justify-center text-[10.5px] text-slate-400 font-mono animate-pulse" }, "Loading Set Library preview...") : pData?.found && resolvedFrontUrl ? /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950 border border-slate-800 p-1.5 flex items-center justify-center" }, renderRefCardImg({
+        src: resolvedFrontUrl,
+        alt: `${parallelName} reference`,
+        className: "max-h-56 w-auto object-contain rounded-lg shadow",
+        thumbWidth: 240,
+        upgradeFull: true,
+        eager: true
+      })) : /* @__PURE__ */ React.createElement("div", { className: "py-5 px-2 rounded-xl bg-slate-950/85 border border-slate-800/90 text-center text-[10.5px] text-slate-400 italic" }, "No Set Library image downloaded yet")
     ));
   }
   function parseQuickPickCandidatePills(card) {
@@ -6954,7 +7198,9 @@
     imageHeightClass = "h-48",
     isDeepDive = false
   }) {
-    const [searchQ, setSearchQ] = useState("");
+    const [searchQ, setSearchQ] = useState(
+      () => String(card?.["Card Number"] || draft?.["Card Number"] || "").replace(/^#/, "").trim()
+    );
     const [lookupData, setLookupData] = useState({ subsets: ["Base"], matches: [] });
     const [parallelOptsData, setParallelOptsData] = useState({
       options: [],
@@ -6974,6 +7220,7 @@
     });
     useEffect(() => {
       setActiveAttrFilters({ auto: false, relic: false, sn: false, mini: false, sp_var: false });
+      setSearchQ(String(card?.["Card Number"] || draft?.["Card Number"] || "").replace(/^#/, "").trim());
     }, [card.SKU]);
     const [savingOne, setSavingOne] = useState(false);
     const [reprocessingOne, setReprocessingOne] = useState(false);
@@ -7280,7 +7527,27 @@
           if (ok !== false) setImgBust(Date.now());
         }) : null
       }
-    ), /* @__PURE__ */ React.createElement("div", { className: "p-2.5 bg-slate-950/85 border border-sky-700/40 rounded-xl grid grid-cols-1 md:grid-cols-12 gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "md:col-span-4" }, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-sky-300 font-bold mb-0.5" }, "\u{1F50E} Search Card # or Player in ", curSet || "Checklist"), /* @__PURE__ */ React.createElement(
+    ), /* @__PURE__ */ React.createElement("div", { className: "p-2.5 bg-slate-950/85 border border-sky-700/40 rounded-xl grid grid-cols-1 md:grid-cols-12 gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "md:col-span-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-1 mb-0.5" }, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-sky-300 font-bold truncate" }, "\u{1F50E} Search Card # or Player in ", curSet || "Checklist"), searchQ ? /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        "data-testid": "inv-editor-clear-cnum-filter",
+        onClick: () => setSearchQ(""),
+        className: "shrink-0 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600/70 text-[9.5px] font-bold text-amber-200",
+        title: "Clear card number filter and show the entire set checklist"
+      },
+      "\u2715 Clear # filter (Show whole set)"
+    ) : curCnum ? /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        onClick: () => setSearchQ(curCnum),
+        className: "shrink-0 px-1.5 py-0.5 rounded bg-sky-950 hover:bg-sky-900 border border-sky-700/70 text-[9.5px] font-bold text-sky-200",
+        title: `Filter checklist to card #${curCnum}`
+      },
+      "Filter #",
+      curCnum
+    ) : null), /* @__PURE__ */ React.createElement(
       "input",
       {
         value: searchQ,
@@ -19233,7 +19500,7 @@ Click to pair orphan scans`,
       resettingCircuit ? "\u23F3 Resetting..." : "\u{1F504} Reset Circuit Breaker"
     )));
   }
-  function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationUpdated }) {
+  function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationUpdated, onAuditRemoved }) {
     const [audit, setAudit] = useState(null);
     const [loading, setLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
@@ -19248,6 +19515,7 @@ Click to pair orphan scans`,
     const [resettingCircuit, setResettingCircuit] = useState(false);
     const [togglingListingFp, setTogglingListingFp] = useState("");
     const [showInlineCardEditor, setShowInlineCardEditor] = useState(false);
+    const [prefetchedSubsetOptions, setPrefetchedSubsetOptions] = useState(null);
     const sku = String(target?.sku || target?.card?.SKU || "").trim();
     const batchName = String(target?.batchName || target?.card?._BatchName || "").trim();
     const fetchAudit = useCallback(() => {
@@ -19268,6 +19536,34 @@ Click to pair orphan scans`,
         fetchAudit();
       }
     }, [sku, fetchAudit]);
+    const cardObj = audit?.card || target?.card || {};
+    useEffect(() => {
+      const setName = String(cardObj?.Set || cardObj?.set_name || "").trim();
+      const cardNum = String(cardObj?.["Card Number"] || cardObj?.Card_Number || cardObj?.card_number || "").trim();
+      const playerName = String(cardObj?.Player || cardObj?.player || "").trim();
+      if (!target || !sku || !setName) {
+        setPrefetchedSubsetOptions(null);
+        return void 0;
+      }
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const qs = new URLSearchParams({
+        set_name: setName,
+        card_number: cardNum,
+        player: playerName
+      });
+      fetch(`/api/batches/parallel-options?${qs.toString()}`, { signal: ctrl ? ctrl.signal : void 0 }).then((r) => r.ok ? r.json() : null).then((data) => {
+        if (!data || ctrl && ctrl.signal.aborted) return;
+        const rawList = Array.isArray(data.subset_options) ? data.subset_options : Array.isArray(data.options) ? data.options : [];
+        setPrefetchedSubsetOptions(rawList);
+      }).catch(() => {
+      });
+      return () => {
+        if (ctrl) try {
+          ctrl.abort();
+        } catch (_) {
+        }
+      };
+    }, [Boolean(target), sku, cardObj?.Set, cardObj?.["Card Number"]]);
     if (!target || !sku) return null;
     const handleForceRefresh = (ripOverride = null) => {
       setRefreshing(true);
@@ -19404,7 +19700,6 @@ Click to pair orphan scans`,
         }
       }).catch((e) => pushNotification("Exclude Toggle Error", e?.message || "Network error", "Valuation", "error")).finally(() => setTogglingListingFp(""));
     };
-    const cardObj = audit?.card || target?.card || {};
     const accepted = Array.isArray(audit?.accepted_comps) ? audit.accepted_comps : [];
     const activeListings = Array.isArray(audit?.active_listings) ? audit.active_listings : [];
     const v2SourceRows = Array.isArray(audit?.v2_source_rows) ? audit.v2_source_rows : [];
@@ -19504,9 +19799,14 @@ Click to pair orphan scans`,
           card: cardObj,
           compact: true,
           testId: "comp-audit-inline-editor",
+          initialSubsetOptions: prefetchedSubsetOptions,
+          confirmAudit: true,
           pushNotification: (level, msg) => pushNotification && pushNotification("Card Updated", msg, "Valuation", level, { toastOnly: true }),
           onCancel: () => setShowInlineCardEditor(false),
           onSaved: (updatedRow, res) => {
+            if (res?.audit_removed && typeof onAuditRemoved === "function") {
+              onAuditRemoved(sku);
+            }
             fetchAudit();
             if (onValuationUpdated) onValuationUpdated(res || { ok: true, row: updatedRow });
           },
@@ -20463,7 +20763,7 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
       }).then((r) => r.json().then((res) => ({ ok: r.ok, res })).catch(() => ({ ok: r.ok, res: {} }))).then(({ ok, res }) => {
         if (ok && (res?.ok || res?.shutting_down)) {
           if (typeof pushNotification === "function") {
-            pushNotification("\u{1F50C} Clean Shutdown Initiated", res?.message || "Stopping workers and Hub server cleanly...", "System", "warning");
+            pushNotification("\u{1F50C} Clean Shutdown Initiated", res?.message || "Stopping workers and Hub server cleanly...", "System", "info", { toastOnly: true, durationMs: 2500 });
           }
         } else {
           _SHUTDOWN_IN_PROGRESS = false;
@@ -20486,7 +20786,7 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
         }
         if (beaconSent) {
           if (typeof pushNotification === "function") {
-            pushNotification("\u{1F50C} Clean Shutdown Initiated", "Shutdown signal dispatched via sendBeacon...", "System", "warning");
+            pushNotification("\u{1F50C} Clean Shutdown Initiated", "Shutdown signal dispatched via sendBeacon...", "System", "info", { toastOnly: true, durationMs: 2500 });
           }
           return;
         }
@@ -22596,7 +22896,8 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
         const nextCount = Math.min(3, prev.length + 1);
         const baseTtl = isToastOnly ? nextCount >= 3 ? 2e3 : nextCount === 2 ? 2600 : 3500 : nextCount >= 3 ? 2e3 : nextCount === 2 ? 2800 : 4e3;
         const errBonus = nextCount >= 3 ? 1e3 : nextCount === 2 ? 1e3 : 1200;
-        const newTtl = extra?.ActionType === "restart_app" ? 15e3 : sevLow === "error" ? baseTtl + errBonus : baseTtl;
+        const customDuration = Number(extra?.durationMs);
+        const newTtl = extra?.ActionType === "restart_app" ? 15e3 : Number.isFinite(customDuration) && customDuration > 0 ? customDuration : sevLow === "error" ? baseTtl + errBonus : baseTtl;
         const acceleratedPrev = prev.map((t) => {
           if (t.ActionType === "restart_app") return t;
           const capForT = t.Severity === "error" ? baseTtl + errBonus : baseTtl;
@@ -23898,6 +24199,7 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
     const [reprocessingBatchSkus, setReprocessingBatchSkus] = useState({});
     const activeInvEditorSkuRef = useRef("");
     const [invEditorMode, setInvEditorMode] = useState("individual");
+    const [invEditorAuditQueueMode, setInvEditorAuditQueueMode] = useState(false);
     const [invEditorDrafts, setInvEditorDrafts] = useState({});
     const [invEditorSearchQ, setInvEditorSearchQ] = useState("");
     const [invEditorPage, setInvEditorPage] = useState(1);
@@ -24089,6 +24391,26 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
     const [attrAuditApplying, setAttrAuditApplying] = useState(false);
     const [attrAuditData, setAttrAuditData] = useState(null);
     const [attrAuditSelectedSkus, setAttrAuditSelectedSkus] = useState({});
+    const removeSkuFromAttrAuditState = useCallback((sku) => {
+      const cleanSku = String(sku || "").trim();
+      if (!cleanSku) return;
+      setAttrAuditData((prev) => {
+        if (!prev || !Array.isArray(prev.mismatches)) return prev;
+        const nextMismatches = prev.mismatches.filter((m) => String(m?.sku || "").trim() !== cleanSku);
+        if (nextMismatches.length === prev.mismatches.length) return prev;
+        return {
+          ...prev,
+          mismatches: nextMismatches,
+          mismatch_count: nextMismatches.length
+        };
+      });
+      setAttrAuditSelectedSkus((prev) => {
+        if (!prev || !prev[cleanSku]) return prev;
+        const next = { ...prev };
+        delete next[cleanSku];
+        return next;
+      });
+    }, []);
     const [attrAuditScopeMode, setAttrAuditScopeMode] = useState("all");
     const [attrAuditScopeSet, setAttrAuditScopeSet] = useState("");
     const [attrAuditSetFilter, setAttrAuditSetFilter] = useState("All");
@@ -27661,13 +27983,17 @@ ${notif.Message || ""}`.trim();
         body: JSON.stringify({
           updates: updates || {},
           confirm_deviation: Boolean(opts.confirmDeviation),
-          manual_subset_override: Boolean(opts.manualSubsetOverride)
+          manual_subset_override: Boolean(opts.manualSubsetOverride),
+          confirm_audit: Boolean(opts.confirmAudit)
         })
       }).then((r) => r.json()).then((res) => {
         if (res && res.success && res.row) {
           const updatedRow = res.row;
           setInventory2((prev) => prev.map((r) => String(r.SKU) === String(updatedRow.SKU) ? updatedRow : r));
           setInventoryDirty2(false);
+          if (res.audit_removed || opts.confirmAudit) {
+            removeSkuFromAttrAuditState(cleanSku);
+          }
           const msTxt = res.elapsed_ms != null ? ` (${Math.round(res.elapsed_ms)}ms)` : "";
           pushNotification(msgTitle, `Saved SKU ${cleanSku}${msTxt}${res.renamed_files ? ` \u2022 ${res.renamed_files} _Cards renamed` : ""}.`, "Inventory", "success", { toastOnly: true });
           if (Array.isArray(res.warnings) && res.warnings.length > 0) {
@@ -27683,7 +28009,7 @@ ${notif.Message || ""}`.trim();
       }).finally(() => {
         invSaveInFlightRef.current = false;
       });
-    }, [pushNotification]);
+    }, [pushNotification, removeSkuFromAttrAuditState]);
     const patchBatchInventorySkus = useCallback((patches, msgTitle = "Inventory Updated") => {
       if (!Array.isArray(patches) || patches.length === 0 || invSaveInFlightRef.current) return Promise.resolve(false);
       invSaveInFlightRef.current = true;
@@ -27727,16 +28053,28 @@ ${notif.Message || ""}`.trim();
       }
     }, [activePage, restoredFilterState, consumeRestoredFilterState]);
     const openInventoryEditorForSkus = (skus, mode = "individual", navCtx = null) => {
-      const list = Array.isArray(skus) ? skus : [skus];
+      const list = (Array.isArray(skus) ? skus : [skus]).map((s) => String(s || "").trim()).filter(Boolean);
       if (list.length === 0) return;
-      const first = inventory.find((c) => list.includes(c.SKU));
-      if (!first) return;
+      const first = inventory.find((c) => list.includes(String(c.SKU || "").trim()));
+      if (!first) {
+        if (typeof pushNotification === "function") {
+          pushNotification(
+            "SKU Not Loaded",
+            `SKU(s) ${list.slice(0, 3).join(", ")} not found in loaded inventory (${inventory.length} rows). Refresh Inventory and try again.`,
+            "Inventory",
+            "warning",
+            { toastOnly: true, durationMs: 3500 }
+          );
+        }
+        return;
+      }
       setSelectedInvSkus(list);
       setInvEditorIdx(0);
       setInvEditorPage(1);
       setInvEditorSearchQ("");
       setInvEditorDrafts({});
       setInvEditorMode(mode || "individual");
+      setInvEditorAuditQueueMode(Boolean(navCtx && navCtx.fromAudit === true));
       setShowInvEditMenu(false);
       setBulkEditChecks({});
       setBulkEditVals({
@@ -27754,9 +28092,9 @@ ${notif.Message || ""}`.trim();
         Grading_Notes: first.Grading_Notes || ""
       });
       activeInvEditorSkuRef.current = String(first.SKU || "").trim();
-      if (navCtx && typeof navigateTo === "function") {
-        setUnlockedHiddenPages((prev) => ({ ...prev, inventory_editor: true }));
-        navigateTo("inventory_editor", navCtx);
+      setUnlockedHiddenPages((prev) => ({ ...prev, inventory_editor: true }));
+      if (typeof navigateTo === "function") {
+        navigateTo("inventory_editor", navCtx || {});
       } else {
         openHiddenPage("inventory_editor");
       }
@@ -33139,11 +33477,13 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         const saveSingleInvCard = (updatedRow, advanceDeepDive = false, confirmedDeviation = false) => {
           const origRow = inventory.find((r) => r.SKU === updatedRow.SKU) || {};
           const idChanged = normalizeSetName(updatedRow.Set || "") !== normalizeSetName(origRow.Set || "") || String(updatedRow.Subset || "").trim() !== String(origRow.Subset || "").trim() || String(updatedRow["Card Number"] || "").replace(/^#/, "").trim() !== String(origRow["Card Number"] || "").replace(/^#/, "").trim();
+          const attrFieldsChanged = String(updatedRow.Is_Auto ?? "False") !== String(origRow.Is_Auto ?? "False") || String(updatedRow.Is_Relic ?? "False") !== String(origRow.Is_Relic ?? "False") || String(updatedRow["Print Run"] ?? "").trim() !== String(origRow["Print Run"] ?? "").trim() || String(updatedRow.Is_Rookie ?? "False") !== String(origRow.Is_Rookie ?? "False");
           const commitSave = (finalRow) => {
             const { Subset_Parallel: _ignSP, Parallel: _ignPar, ...cleanUpdates } = finalRow || {};
             return patchSingleInventorySku(finalRow.SKU, cleanUpdates, {
               confirmDeviation: confirmedDeviation,
               manualSubsetOverride: true,
+              confirmAudit: Boolean(invEditorAuditQueueMode || idChanged || attrFieldsChanged),
               msgTitle: `Saved SKU ${finalRow.SKU}`
             }).then((ok) => {
               if (ok) {
@@ -33162,7 +33502,6 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
           if (confirmedDeviation || idChanged) {
             return commitSave(updatedRow);
           }
-          const attrFieldsChanged = String(updatedRow.Is_Auto ?? "False") !== String(origRow.Is_Auto ?? "False") || String(updatedRow.Is_Relic ?? "False") !== String(origRow.Is_Relic ?? "False") || String(updatedRow["Print Run"] ?? "").trim() !== String(origRow["Print Run"] ?? "").trim() || String(updatedRow.Is_Rookie ?? "False") !== String(origRow.Is_Rookie ?? "False");
           if (!attrFieldsChanged) {
             return commitSave(updatedRow);
           }
@@ -33263,7 +33602,82 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         ), /* @__PURE__ */ React.createElement("select", { value: invEditorPageSize, onChange: (e) => {
           setInvEditorPageSize(parseInt(e.target.value, 10) || 15);
           setInvEditorPage(1);
-        }, className: "bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" }, /* @__PURE__ */ React.createElement("option", { value: 10 }, "10 cards / page"), /* @__PURE__ */ React.createElement("option", { value: 15 }, "15 cards / page"), /* @__PURE__ */ React.createElement("option", { value: 25 }, "25 cards / page"), /* @__PURE__ */ React.createElement("option", { value: 50 }, "50 cards / page")), /* @__PURE__ */ React.createElement("div", { className: "md:col-span-2 flex items-center justify-end gap-1.5 text-xs" }, /* @__PURE__ */ React.createElement("button", { onClick: () => goInvEditorPage(edSafePage - 1), disabled: edSafePage <= 1, className: "px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold" }, "\u25C0 Prev"), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-white" }, "Page ", edSafePage, " / ", edTotalPages), /* @__PURE__ */ React.createElement("button", { onClick: () => goInvEditorPage(edSafePage + 1), disabled: edSafePage >= edTotalPages, className: "px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold" }, "Next \u25B6")))), editorCards.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-6 text-center text-xs text-slate-400` }, "Select one or more cards from Master Inventory first.") : invEditorMode === "individual" ? /* @__PURE__ */ React.createElement(React.Fragment, null, edSlice.map((card) => /* @__PURE__ */ React.createElement(
+        }, className: "bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" }, /* @__PURE__ */ React.createElement("option", { value: 10 }, "10 cards / page"), /* @__PURE__ */ React.createElement("option", { value: 15 }, "15 cards / page"), /* @__PURE__ */ React.createElement("option", { value: 25 }, "25 cards / page"), /* @__PURE__ */ React.createElement("option", { value: 50 }, "50 cards / page")), /* @__PURE__ */ React.createElement("div", { className: "md:col-span-2 flex items-center justify-end gap-1.5 text-xs" }, /* @__PURE__ */ React.createElement("button", { onClick: () => goInvEditorPage(edSafePage - 1), disabled: edSafePage <= 1, className: "px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold" }, "\u25C0 Prev"), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-white" }, "Page ", edSafePage, " / ", edTotalPages), /* @__PURE__ */ React.createElement("button", { onClick: () => goInvEditorPage(edSafePage + 1), disabled: edSafePage >= edTotalPages, className: "px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-semibold" }, "Next \u25B6")))), editorCards.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-6 text-center text-xs text-slate-400` }, "Select one or more cards from Master Inventory first.") : invEditorMode === "individual" ? invEditorAuditQueueMode && ddEdCard ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { "data-testid": "inv-editor-audit-queue-bar", className: "sticky top-0 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/60 shadow-xl backdrop-blur-md flex flex-wrap items-center justify-between gap-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            type: "button",
+            onClick: () => navigateBack("inventory"),
+            className: "px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 font-bold text-slate-200"
+          },
+          canGoBack ? navBackLabel : "\u2190 Back to Attribute Audit"
+        ), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-teal-950/90 border border-teal-600/70 font-mono font-bold text-teal-200" }, "Audit Queue \u2022 Card ", safeDdEdIdx + 1, " of ", searchedEdCards.length), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-sky-300 font-bold" }, ddEdCard.SKU)), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            type: "button",
+            disabled: safeDdEdIdx <= 0,
+            onClick: () => setInvEditorIdx((i) => Math.max(0, i - 1)),
+            className: "px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold text-slate-200"
+          },
+          "\u2190 Prev"
+        ), /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            type: "button",
+            disabled: safeDdEdIdx >= searchedEdCards.length - 1,
+            onClick: () => setInvEditorIdx((i) => Math.min(Math.max(0, searchedEdCards.length - 1), i + 1)),
+            className: "px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 font-bold text-slate-200"
+          },
+          "Next \u2192"
+        ), /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            type: "button",
+            "data-testid": "audit-queue-save-next-btn",
+            onClick: () => saveSingleInvCard(invEditorDrafts[ddEdCard.SKU] || ddEdCard, true),
+            className: "px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold"
+          },
+          "\u{1F4BE} Save & Next"
+        ))), /* @__PURE__ */ React.createElement(
+          InventoryGuidedCardItem,
+          {
+            key: ddEdCard.SKU,
+            card: ddEdRawCard || ddEdCard,
+            draft: invEditorDrafts[ddEdCard.SKU] || ddEdCard,
+            skin,
+            dynamicSets: dynamicSetsNewestFirst,
+            externalImgBust: invEditorImgBust,
+            isReprocessingExternal: Boolean(reprocessingInvSkus[ddEdCard.SKU]),
+            onDraftChange: (updater) => setInvEditorDrafts((p) => {
+              const prevDraft = p[ddEdCard.SKU] || ddEdCard;
+              const nextCard = typeof updater === "function" ? updater(prevDraft) : updater;
+              return { ...p, [ddEdCard.SKU]: nextCard };
+            }),
+            onSaveOne: (upd) => saveSingleInvCard(upd, true),
+            onRotateSide: (sName, fName, deg) => rotateInventoryCardImage(sName, fName, deg),
+            onReprocessOne: (skuVal, sName) => triggerInventoryReprocess([skuVal], sName),
+            onReplaceImages: (cObj) => setReplaceImgTarget({
+              type: "inventory",
+              sku: cObj.SKU,
+              set: cObj.Set,
+              subset: cObj.Subset,
+              cardNumber: cObj["Card Number"],
+              player: cObj.Player,
+              Is_Graded: cObj.Is_Graded,
+              Grading_Company: cObj.Grading_Company,
+              Graded_Grade: cObj.Graded_Grade
+            }),
+            onInputGradingInfo: (cObj) => setGradingInfoTarget(cObj),
+            onEditSku: (cObj) => openEditSkuModalForCard(cObj),
+            onAutoAssignPrice: (rowObj) => computeRecommendedPriceForRow(rowObj),
+            onOpenCompAudit: handleOpenCompAudit,
+            onToggleRipStatus: handleToggleCardRipStatus,
+            onOpenDeepDive: (skuVal) => {
+              const idxHit = searchedEdCards.findIndex((x) => x.SKU === skuVal);
+              setInvEditorIdx(idxHit >= 0 ? idxHit : 0);
+              setInvEditorMode("deep_dive");
+            }
+          }
+        )) : /* @__PURE__ */ React.createElement(React.Fragment, null, edSlice.map((card) => /* @__PURE__ */ React.createElement(
           InventoryGuidedCardItem,
           {
             key: card.SKU,
@@ -33340,6 +33754,9 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
             onInputGradingInfo: (cObj) => setGradingInfoTarget(cObj),
             onEditSku: (cObj) => openEditSkuModalForCard(cObj),
             onCardUpdated: (res) => {
+              if (res?.audit_removed && ddEdCard?.SKU) {
+                removeSkuFromAttrAuditState(ddEdCard.SKU);
+              }
               if (Array.isArray(res?.rows)) {
                 setInventory2(res.rows);
               } else if (res?.card) {
@@ -33998,7 +34415,8 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         formatLocalTimestampWithUtc,
         onBack: () => navigateBack("inventory"),
         backLabel: canGoBack ? navBackLabel : "\u2190 Back to Inventory",
-        onOpenDeepDive: (sku, filterState) => openInventoryEditorForSkus([sku], "deep_dive", { filterState })
+        onOpenIndividualReview: (skus, filterState) => openInventoryEditorForSkus(skus, "individual", { filterState, fromAudit: true }),
+        onOpenDeepDive: (sku, filterState) => openInventoryEditorForSkus([sku], "deep_dive", { filterState, fromAudit: true })
       }), activePage === "redundant_subsets" && window.__TABULAS_MODULES__?.RedundantSubsetsWorkspace && React.createElement(window.__TABULAS_MODULES__.RedundantSubsetsWorkspace, {
         skin,
         subsetCleanupData,
@@ -34811,6 +35229,9 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
               onSelectCardIndex: (idx) => setInspectorIdx(idx),
               onRotateSide: (fileName, deg) => rotateInventoryCardImage(card.Set, fileName, deg),
               onCardUpdated: (res) => {
+                if (res?.audit_removed && card?.SKU) {
+                  removeSkuFromAttrAuditState(card.SKU);
+                }
                 if (Array.isArray(res?.rows)) {
                   setInventory2(res.rows);
                 } else if (res?.card) {
@@ -38392,6 +38813,7 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
         onClose: () => setCompAuditTarget(null),
         skin,
         pushNotification,
+        onAuditRemoved: removeSkuFromAttrAuditState,
         onValuationUpdated: () => {
           if (compAuditTarget?.batchName) {
             loadBatchesFromDisk(activeBatchName || compAuditTarget.batchName, { manualRefresh: true });

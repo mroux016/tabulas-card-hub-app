@@ -143,6 +143,9 @@ def isolated_v030_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             ("CHECKLIST_CLEANUP_RULES_FILE", settings_dir / "checklist_cleanup_rules.json"),
             ("EXPENSES_PRICING_CONFIG_FILE", sales_cache / "pricing_strategy.json"),
             ("VALUATION_HISTORY_FILE", chk_dir / "valuation_history.json"),
+            ("INVENTORY_SQLITE_DB_PATH", base / "Data" / "inventory.sqlite3"),
+            ("CATALOG_SQLITE_DB_PATH", base / "Data" / "catalog.sqlite3"),
+            ("REF_THUMBS_CACHE_DIR", base / "Cache" / "Ref_Thumbs"),
             ("_DEFAULT_VALUATION_DB_PATH", val_db),
             ("DEFAULT_VALUATION_DB_PATH", val_db),
         ):

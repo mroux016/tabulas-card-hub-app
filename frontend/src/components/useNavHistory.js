@@ -76,6 +76,8 @@ export function useNavHistory({
   activePageRef.current = activePage;
   const currentParamsRef = useRef(currentParams);
   currentParamsRef.current = currentParams;
+  const historyStackRef = useRef(historyStack);
+  historyStackRef.current = historyStack;
 
   const getLabel = useCallback(
     (pageId) => mergedLabels[pageId] || String(pageId || 'Inventory').replace(/_/g, ' '),
@@ -115,15 +117,15 @@ export function useNavHistory({
         timestamp: Date.now(),
       };
 
-      setHistoryStack((prev) => {
-        const next = prev.length > 0 && prev[prev.length - 1].page === prevEntry.page
-          ? [...prev.slice(0, -1), prevEntry]
-          : [...prev, prevEntry];
-        if (next.length > maxEntries) {
-          return next.slice(next.length - maxEntries);
-        }
-        return next;
-      });
+      const prev = historyStackRef.current;
+      let next = prev.length > 0 && prev[prev.length - 1].page === prevEntry.page
+        ? [...prev.slice(0, -1), prevEntry]
+        : [...prev, prevEntry];
+      if (next.length > maxEntries) {
+        next = next.slice(next.length - maxEntries);
+      }
+      historyStackRef.current = next;
+      setHistoryStack(next);
 
       activePageRef.current = target;
       setActivePageRaw(target);
@@ -135,12 +137,13 @@ export function useNavHistory({
 
   const navigateBack = useCallback(
     (fallback = 'inventory') => {
-      let targetEntry = null;
-      setHistoryStack((prev) => {
-        if (prev.length === 0) return prev;
-        targetEntry = prev[prev.length - 1];
-        return prev.slice(0, -1);
-      });
+      const prev = historyStackRef.current;
+      const targetEntry = prev.length > 0 ? prev[prev.length - 1] : null;
+      if (prev.length > 0) {
+        const next = prev.slice(0, -1);
+        historyStackRef.current = next;
+        setHistoryStack(next);
+      }
 
       if (targetEntry && targetEntry.page) {
         activePageRef.current = targetEntry.page;

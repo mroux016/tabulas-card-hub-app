@@ -597,6 +597,9 @@ SETTINGS_BACKUP_DIR = DATA_DIR / "Backups" / "Settings"
 UI_PREFS_FILE = SETTINGS_DIR / "ui_preferences.json"
 MAINTENANCE_SCHEDULE_FILE = DATA_DIR / "maintenance_schedule.json"
 UPDATER_CONFIG_FILE = DATA_DIR / "updater_config.json"
+CATALOG_SQLITE_DB_PATH = DATA_DIR / "catalog.sqlite3"
+INVENTORY_SQLITE_DB_PATH = DATA_DIR / "inventory.sqlite3"
+REF_THUMBS_CACHE_DIR = CACHE_DIR / "Ref_Thumbs"
 
 if IS_REORGANIZED_V24 or (SET_LIBRARY_ROOT / "Reference_Library").exists():
     REVIEWED_CARDS_DIR = SET_LIBRARY_ROOT / "_My_Collection"
@@ -1250,6 +1253,7 @@ ATTRIBUTE_AND_REVALUE_COLUMNS = [
     "Manual_Attr_Override",
     "Manual_Attr_Override_Fields",
     "Manual_Attr_Override_Note",
+    "Audit_Confirmed_At",
     "Needs_Revalue",
     "Needs_Revalue_Reason",
 ]
@@ -1749,6 +1753,23 @@ def canonical_subset_key(subset_name: str, set_name: str = "") -> str:
         s = s[5:].strip()
     s = re.sub(r"\s+", " ", s).strip()
     return re.sub(r"[^A-Z0-9]", "", s) or "BASE"
+
+
+_TRAILING_SERIES_PAREN_RE = re.compile(
+    r"(?:\s*\(\s*(?:series\s+(?:one|two|1|2)|update)\s*\))+\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def series_stripped_subset_key(subset_name: Any, set_name: Any = "") -> str:
+    """
+    Strips trailing series/update parenthetical qualifiers such as
+    '(Series One)', '(Series Two)', '(Series 1)', '(Series 2)', or '(Update)'
+    (case-insensitive) and returns `canonical_subset_key(stripped, set_name)`.
+    """
+    raw = str(subset_name or "Base").strip()
+    stripped = _TRAILING_SERIES_PAREN_RE.sub("", raw).strip()
+    return canonical_subset_key(stripped or raw, str(set_name or ""))
 
 
 def build_card_image_stem(set_name: str, subset_name: str, card_number: str, player_name: str) -> str:

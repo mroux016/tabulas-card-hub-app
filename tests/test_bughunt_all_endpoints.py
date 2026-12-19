@@ -1338,6 +1338,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/backup/sync-logs/status",
         "/static/cards/2026_Topps_Baseball/1000001_F.png",
         "/static/templates/2026_Topps_Baseball/sample_tmpl.jpg",
+        "/api/templates/thumb?path=2026_Topps_Baseball/sample_tmpl.jpg&w=240",
         f"/static/batches/{b_name}/2000001_F.png",
         "/static/splitter/split_preview.jpg",
         "/api/scope-filters",
@@ -1727,6 +1728,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/values-comps/direct-edit", {"sku": "1000001", "market_value": 5.0, "rec_sale_price": 7.0})
     hit("POST", "/api/checklist/resolve-attributes", {"set": "2026 Topps Baseball", "card_number": "1", "subset": "Base"})
     hit("POST", "/api/inventory/audit-attributes", {"dry_run": True, "apply_fixes": False, "async_mode": False})
+    hit("POST", "/api/inventory/audit-attributes/dismiss-skus", {"skus": ["1000001"], "mark_confirmed": False})
     hit("POST", "/api/checklists/cleanup-redundant-subsets", {"dry_run": True, "async_mode": False})
     hit("POST", "/api/devtools/sync-logs-now", {})
     hit("POST", "/api/dev/sync-logs", {})

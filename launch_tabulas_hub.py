@@ -2289,12 +2289,47 @@ def _resolve_card_by_sku_across_hub(sku: str, batch_name: str = "") -> tuple[dic
     return None, "", ""
 
 
-def _get_cached_inventory_records() -> list[dict]:
-    """mtime-validated in-memory cache for Inventory.csv enriched with v0.29 valuation sidecar metadata."""
-    if not INVENTORY_FILE.exists():
-        return []
+def _get_inventory_cache_signature() -> tuple[float, float, float, float]:
+    """Computes cache invalidation signature across Inventory.csv, inventory.sqlite3 (+ WAL), and valuation meta sidecar."""
     import cli as _cli_mod
-    from Core.database import normalize_set_name
+    from Core.inventory_db import get_inventory_db_path
+
+    def _safe_mtime_ns(p: Optional[Path]) -> float:
+        if p is None:
+            return -1.0
+        try:
+            return float(p.stat().st_mtime_ns) if p.is_file() else -1.0
+        except OSError:
+            return -1.0
+
+    inv_p = Path(INVENTORY_FILE)
+    try:
+        db_p = get_inventory_db_path()
+    except Exception:
+        db_p = None
+    wal_p = Path(str(db_p) + "-wal") if db_p is not None else None
+    meta_p = _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR)
+    return (
+        _safe_mtime_ns(inv_p),
+        _safe_mtime_ns(db_p),
+        _safe_mtime_ns(wal_p),
+        _safe_mtime_ns(meta_p),
+    )
+
+
+def _get_cached_inventory_records() -> list[dict]:
+    """Authoritative SQLite-backed in-memory cache for inventory records enriched with v0.29 valuation sidecar metadata."""
+    import cli as _cli_mod
+    from Core.database import load_inventory_df, normalize_set_name
+    from Core.inventory_db import get_inventory_db_path
+
+    inv_p = Path(INVENTORY_FILE)
+    try:
+        db_p = get_inventory_db_path()
+    except Exception:
+        db_p = None
+    if not inv_p.exists() and (db_p is None or not db_p.is_file()):
+        return []
 
     meta_p = _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR)
 
@@ -2310,24 +2345,25 @@ def _get_cached_inventory_records() -> list[dict]:
         return rows
 
     try:
-        mt = INVENTORY_FILE.stat().st_mtime
-        meta_mt = meta_p.stat().st_mtime if meta_p.is_file() else -1.0
+        sig = _get_inventory_cache_signature()
         with _MEM_CACHE_LOCK:
-            if _INV_MEM_CACHE["mtime"] == (mt, meta_mt):
+            if _INV_MEM_CACHE["mtime"] == sig:
                 return list(_INV_MEM_CACHE["rows"])
         with _INV_LOAD_LOCK:
-            mt = INVENTORY_FILE.stat().st_mtime
-            meta_mt = meta_p.stat().st_mtime if meta_p.is_file() else -1.0
+            sig = _get_inventory_cache_signature()
             with _MEM_CACHE_LOCK:
-                if _INV_MEM_CACHE["mtime"] == (mt, meta_mt):
+                if _INV_MEM_CACHE["mtime"] == sig:
                     return list(_INV_MEM_CACHE["rows"])
             meta_map_now = _cli_mod.load_inventory_valuation_meta(meta_p)
-            normed = _norm_rows(_read_csv_records(INVENTORY_FILE, max_rows=50000), meta_map_now)
+            df_inv = load_inventory_df()
+            raw_rows = df_inv.to_dict(orient="records") if (df_inv is not None and not df_inv.empty) else []
+            normed = _norm_rows(raw_rows, meta_map_now)
+            sig_after = _get_inventory_cache_signature()
             with _MEM_CACHE_LOCK:
                 _INV_META_MTIME_CACHE["map"] = meta_map_now
-                _INV_META_MTIME_CACHE["mtime"] = meta_mt
+                _INV_META_MTIME_CACHE["mtime"] = sig_after[3]
                 _INV_MEM_CACHE["rows"] = normed
-                _INV_MEM_CACHE["mtime"] = (mt, meta_mt)
+                _INV_MEM_CACHE["mtime"] = sig_after
                 return list(_INV_MEM_CACHE["rows"])
     except Exception:
         return _norm_rows(
@@ -2378,7 +2414,7 @@ def _update_inventory_mem_caches_after_save(saved_df) -> None:
                             if mv is not None:
                                 r[mk] = mv
             _INV_MEM_CACHE["rows"] = rows_now
-            _INV_MEM_CACHE["mtime"] = (mt_s, meta_mt)
+            _INV_MEM_CACHE["mtime"] = _get_inventory_cache_signature()
         else:
             _INV_MEM_CACHE["mtime"] = -1.0
         _COMPLETION_RESP_CACHE.clear()
@@ -2424,23 +2460,61 @@ def _patch_inventory_mem_caches_in_place(updated_rows_by_sku: dict[str, dict[str
         _VALUES_COMPS_LIST_CACHE["bundle"] = None
 
 
+def _remove_skus_from_last_attribute_audit_cache(skus: list[str] | tuple[str, ...] | set[str]) -> int:
+    """Removes specified SKU(s) from `Cache/System/last_attribute_audit.json` atomically."""
+    clean_skus = {str(s or "").strip().upper() for s in (skus or ()) if str(s or "").strip()}
+    if not clean_skus:
+        return 0
+    import Core.config as _cfg_live
+
+    raw_lp = Path(_cfg_live.CACHE_SYSTEM_DIR) / "last_attribute_audit.json"
+    lp = Path(_cfg_live.resolve_sandbox_write_path(raw_lp))
+    _cfg_live.assert_pytest_prod_write_blocked(lp, operation="update_last_attribute_audit")
+    if not lp.is_file():
+        return 0
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8-sig") or "{}")
+    except Exception:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    mm_list = data.get("mismatches")
+    if not isinstance(mm_list, list):
+        return 0
+    kept = [
+        m for m in mm_list
+        if str((m or {}).get("sku") or "").strip().upper() not in clean_skus
+    ]
+    removed = len(mm_list) - len(kept)
+    if removed <= 0:
+        return 0
+    data["mismatches"] = kept
+    data["mismatch_count"] = len(kept)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(lp, json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return removed
+
+
 def _apply_inventory_sku_patches(
     patch_items: list[dict[str, Any]],
     *,
     default_confirm_deviation: bool = False,
     default_manual_subset_override: bool = False,
+    default_confirm_audit: bool = False,
     require_existing_sku: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """
-    Ultra-fast O(K) SQLite WAL inventory patcher (v0.31.0-beta.1):
-    - Reads ONLY target SKU row(s) from `Data/tabulas_core.sqlite3` (zero full 11k-row copy/rewrite!)
+    Ultra-fast O(K) SQLite WAL inventory patcher (v0.31.0-beta.2):
+    - Reads ONLY target SKU row(s) from `Data/inventory.sqlite3` (zero full 11k-row copy/rewrite!)
     - Recalculates ROI/attributes ONLY for patched row(s)
     - NEVER silently overwrites a user-chosen/custom `Subset`
     - Executes single/batch SQLite WAL `UPSERT` (`upsert_inventory_rows`)
+    - Supports `confirm_audit=True` to stamp `Audit_Confirmed_At` and clear audit cache
     - Patches `_INV_DF_MEM_CACHE` & `_INV_MEM_CACHE` in-place
     - Enqueues physical `_Cards` file renames asynchronously off the HTTP thread
     - Schedules a coalesced 5s debounced mirror flush to `Inventory.csv`
     """
+    from datetime import datetime as _dt, timezone as _tz
     import pandas as pd
     import cli as _cli_mod
     from Core.database import (
@@ -2448,7 +2522,7 @@ def _apply_inventory_sku_patches(
         normalize_set_name,
         sync_card_attributes_with_checklist,
     )
-    from Core.sqlite_store import (
+    from Core.inventory_db import (
         enqueue_scoped_card_file_renames,
         ensure_inventory_synced_from_csv,
         get_inventory_rows_by_skus,
@@ -2459,6 +2533,7 @@ def _apply_inventory_sku_patches(
     from Core.vision_grader import recalculate_dataframe_multi_grader_roi
 
     t0 = time.perf_counter()
+    now_iso = _dt.now(_tz.utc).isoformat(timespec="seconds")
     if not patch_items:
         return 400, {"ok": False, "success": False, "error": "No patch updates supplied"}
 
@@ -2470,8 +2545,8 @@ def _apply_inventory_sku_patches(
     if not req_skus:
         return 400, {"ok": False, "success": False, "error": "No SKU identifiers supplied"}
 
-    ensure_inventory_synced_from_csv(inv_path=INVENTORY_FILE)
-    existing_by_sku = get_inventory_rows_by_skus(req_skus, inv_path=INVENTORY_FILE)
+    ensure_inventory_synced_from_csv()
+    existing_by_sku = get_inventory_rows_by_skus(req_skus)
 
     warnings: list[str] = []
     meta_revalue_updates: dict[str, dict] = {}
@@ -2484,6 +2559,8 @@ def _apply_inventory_sku_patches(
     recalc_skus: list[str] = []
     manual_price_overrides: dict[str, tuple[Optional[str], Optional[str]]] = {}
     training_rows_to_record: list[dict[str, Any]] = []
+    audit_confirmed_skus: list[str] = []
+    audit_confirmed_ts: str = ""
     missing_sku = ""
 
     val_affecting_fields = (
@@ -2513,6 +2590,9 @@ def _apply_inventory_sku_patches(
         updates_raw = item.get("updates") if isinstance(item.get("updates"), dict) else item
         confirm_dev = bool(item.get("confirm_deviation", default_confirm_deviation))
         man_sub_ovr = bool(item.get("manual_subset_override", default_manual_subset_override))
+        confirm_audit = bool(
+            item.get("confirm_audit", updates_raw.get("confirm_audit", default_confirm_audit))
+        )
 
         prev_r = dict(patched_rows_by_sku.get(sku_s) or existing_by_sku[sku_s])
         if sku_s not in prev_by_sku_patched:
@@ -2521,13 +2601,22 @@ def _apply_inventory_sku_patches(
 
         has_explicit_sub = "Subset" in updates_raw and str(updates_raw.get("Subset") or "").strip() != ""
         for uk, uv in updates_raw.items():
-            if uk in ("confirm_deviation", "manual_subset_override", "updates", "SKU", "sku"):
+            if uk in ("confirm_deviation", "manual_subset_override", "confirm_audit", "updates", "SKU", "sku"):
                 continue
             if uk in ("Subset_Parallel", "Parallel"):
                 if not has_explicit_sub and uv is not None and str(uv).strip() != "":
                     row_dict_cur["Subset"] = str(uv).strip()
                 continue
             row_dict_cur[uk] = "" if uv is None else str(uv)
+
+        if confirm_audit:
+            row_dict_cur["Audit_Confirmed_At"] = now_iso
+            row_dict_cur["_updated_at"] = now_iso
+            audit_confirmed_ts = now_iso
+            if sku_s not in audit_confirmed_skus:
+                audit_confirmed_skus.append(sku_s)
+        else:
+            row_dict_cur["_updated_at"] = now_iso
 
         row_dict_cur["SKU"] = sku_s
         if "Set" in row_dict_cur:
@@ -2695,6 +2784,11 @@ def _apply_inventory_sku_patches(
     _patch_inventory_mem_caches_in_place(patched_rows_by_sku)
     schedule_inventory_csv_mirror_flush(5.0, inv_path=INVENTORY_FILE)
 
+    audit_removed = False
+    if audit_confirmed_skus:
+        _remove_skus_from_last_attribute_audit_cache(audit_confirmed_skus)
+        audit_removed = True
+
     # Async scoped physical file renames off the HTTP request thread
     if rename_specs:
         enqueue_scoped_card_file_renames(
@@ -2741,6 +2835,8 @@ def _apply_inventory_sku_patches(
         "renamedFiles": 0,
         "elapsed_ms": elapsed_ms,
         "csv_flush_queued": True,
+        "audit_removed": audit_removed,
+        "audit_confirmed_at": audit_confirmed_ts if audit_removed else "",
     }
 
 
@@ -6613,6 +6709,111 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             if not _is_benign_socket_disconnect(exc):
                 raise
 
+    def _serve_template_thumb(self, raw_rel_or_url: str, width_raw: Any = "240"):
+        import hashlib
+        import io
+        import urllib.parse
+        from PIL import Image, ImageOps
+        import Core.config as _cfg_live
+        from Core.review_api_helpers import _resolve_live_reference_templates_dir
+
+        raw_s = urllib.parse.unquote(str(raw_rel_or_url or "").strip())
+        if not raw_s or "\x00" in raw_s:
+            self._send_json({"ok": False, "error": "Invalid template path"}, status=400)
+            return
+        # Strip query string if caller passed a full relative URL
+        if "?" in raw_s:
+            raw_s = raw_s.split("?", 1)[0]
+        raw_norm = raw_s.replace("\\", "/")
+        if raw_norm.startswith("/static/templates/"):
+            raw_norm = raw_norm[len("/static/templates/"):]
+        elif raw_norm.startswith("static/templates/"):
+            raw_norm = raw_norm[len("static/templates/"):]
+        raw_norm = raw_norm.lstrip("/")
+        if not raw_norm or ":" in raw_norm.split("/", 1)[0]:
+            self._send_json({"ok": False, "error": "Invalid template path"}, status=400)
+            return
+        parts = [p for p in raw_norm.split("/") if p]
+        if any(p == ".." for p in parts):
+            self._send_json({"ok": False, "error": "Path traversal blocked"}, status=403)
+            return
+
+        try:
+            w_int = int(str(width_raw or "240").strip())
+        except Exception:
+            w_int = 240
+        w_clamped = max(64, min(640, w_int))
+
+        live_tmpl_root = _resolve_live_reference_templates_dir()
+        try:
+            resolved_root = live_tmpl_root.resolve()
+            resolved_file = (live_tmpl_root / "/".join(parts)).resolve()
+            if not resolved_file.is_relative_to(resolved_root):
+                self._send_json({"ok": False, "error": "Path traversal blocked"}, status=403)
+                return
+        except (OSError, ValueError):
+            self._send_json({"ok": False, "error": "Invalid template path"}, status=400)
+            return
+
+        if not resolved_file.exists() or not resolved_file.is_file():
+            self._send_json({"ok": False, "error": "Template image not found"}, status=404)
+            return
+
+        try:
+            st = resolved_file.stat()
+        except OSError:
+            self._send_json({"ok": False, "error": "Template image unreadable"}, status=404)
+            return
+
+        sha1_hex = hashlib.sha1(
+            f"{resolved_file}|{st.st_mtime_ns}|{st.st_size}|{w_clamped}".encode("utf-8")
+        ).hexdigest()
+        etag_val = f"{sha1_hex[:16]}_{w_clamped}w"
+        if self._check_etag_304(etag_val):
+            return
+
+        thumb_root_raw = getattr(_cfg_live, "REF_THUMBS_CACHE_DIR", Path(_cfg_live.CACHE_DIR) / "Ref_Thumbs")
+        thumb_root = Path(_cfg_live.resolve_sandbox_write_path(thumb_root_raw))
+        thumb_path = thumb_root / f"{sha1_hex}_{w_clamped}w.webp"
+        _cfg_live.assert_pytest_prod_write_blocked(thumb_path, operation="template_thumb_cache")
+
+        data: bytes | None = None
+        if thumb_path.is_file():
+            try:
+                data = thumb_path.read_bytes()
+            except OSError:
+                data = None
+
+        if data is None:
+            try:
+                with Image.open(resolved_file) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode not in ("RGB", "RGBA"):
+                        im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+                    if im.width > w_clamped:
+                        new_h = max(1, int(round(im.height * (w_clamped / float(im.width)))))
+                        im = im.resize((w_clamped, new_h), Image.Resampling.LANCZOS)
+                    buf = io.BytesIO()
+                    im.save(buf, format="WEBP", quality=72, method=4)
+                    data = buf.getvalue()
+            except Exception as exc:
+                self._send_json({"ok": False, "error": f"Failed to encode thumbnail: {exc}"}, status=500)
+                return
+            try:
+                thumb_root.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(thumb_path, lambda tmp_p: tmp_p.write_bytes(data))
+            except Exception as exc:
+                if "PYTEST PROD WRITE BLOCKED" in str(exc):
+                    raise
+
+        self._send_bytes(
+            data,
+            "image/webp",
+            status=200,
+            etag=etag_val,
+            cache_control="public, max-age=86400",
+        )
+
     def _maybe_dispatch_undo_memory_route(self, method: str, route: str, query: dict, payload: dict) -> bool:
         if not any(route.startswith(pfx) for pfx in DEV_AND_UNDO_ROUTE_PREFIXES):
             return False
@@ -6965,8 +7166,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             from Core.review_api_helpers import _resolve_live_reference_templates_dir
 
             rel_part = route[len("/static/templates/"):].lstrip("/\\")
+            if not rel_part:
+                self._send_json({"ok": False, "error": "Template path required"}, status=400)
+                return
+            thumb_flag = (query.get("thumb") or [""])[0].strip().lower() in ("1", "true", "yes")
+            if thumb_flag:
+                w_raw = (query.get("w") or ["240"])[0]
+                self._serve_template_thumb(rel_part, w_raw)
+                return
             live_tmpl_root = _resolve_live_reference_templates_dir()
             self._serve_static_file(live_tmpl_root / rel_part, root_dir=live_tmpl_root)
+            return
+        if route == "/api/templates/thumb":
+            rel_q = (query.get("path") or query.get("url") or [""])[0]
+            w_raw = (query.get("w") or ["240"])[0]
+            self._serve_template_thumb(rel_q, w_raw)
             return
         if route.startswith("/static/batches/"):
             from Core.review_api_helpers import resolve_batch_card_image
@@ -10279,9 +10493,46 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 raw_patches,
                 default_confirm_deviation=bool(payload.get("confirm_deviation", False)),
                 default_manual_subset_override=bool(payload.get("manual_subset_override", False)),
+                default_confirm_audit=bool(payload.get("confirm_audit", False)),
                 require_existing_sku=False,
             )
             self._send_json(res_pb, status=st_pb, no_cache=True)
+            return
+
+        if route == "/api/inventory/audit-attributes/dismiss-skus" and isinstance(payload, dict):
+            raw_skus = payload.get("skus")
+            if not isinstance(raw_skus, list):
+                self._send_json({"ok": False, "success": False, "error": "'skus' list is required"}, status=400)
+                return
+            clean_skus = list(dict.fromkeys(str(s or "").strip() for s in raw_skus if str(s or "").strip()))
+            if not clean_skus:
+                self._send_json({"ok": False, "success": False, "error": "No valid SKUs supplied"}, status=400)
+                return
+            mark_confirmed = bool(payload.get("mark_confirmed", True))
+            confirmed_ts = ""
+            if mark_confirmed:
+                from Core.inventory_db import (
+                    get_inventory_rows_by_skus,
+                    mark_skus_audit_confirmed,
+                    schedule_inventory_csv_mirror_flush,
+                )
+
+                _, confirmed_ts = mark_skus_audit_confirmed(clean_skus, mark_dirty=True)
+                updated_map = get_inventory_rows_by_skus(clean_skus, inv_path=INVENTORY_FILE)
+                if updated_map:
+                    _patch_inventory_mem_caches_in_place(updated_map)
+                schedule_inventory_csv_mirror_flush(5.0, inv_path=INVENTORY_FILE)
+            _remove_skus_from_last_attribute_audit_cache(clean_skus)
+            self._send_json(
+                {
+                    "ok": True,
+                    "success": True,
+                    "dismissed_skus": clean_skus,
+                    "audit_removed": True,
+                    "audit_confirmed_at": confirmed_ts,
+                },
+                no_cache=True,
+            )
             return
 
         if route == "/api/inventory/delete" and isinstance(payload, dict):
@@ -16422,11 +16673,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     detail=f"Running valuation refresh ({scope_desc}, force={force_ref})...",
                     log_slug="valuation_revalue",
                 ) as op:
+                    target_arg = "batch" if b_name else str(payload.get("target") or "inventory")
                     wf_res = _cli_mod.execute_valuation_pricing_workflow(
-                        target="batch" if b_name else str(payload.get("target") or "inventory"),
+                        target=target_arg,
                         batch_name=b_name,
                         batches_dir=BATCHES_DIR,
-                        inventory_file=INVENTORY_FILE if INVENTORY_FILE.exists() else None,
+                        inventory_file=None if target_arg != "batch" else (INVENTORY_FILE if INVENTORY_FILE.exists() else None),
                         meta_sidecar_path=_cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
                         skus=skus_list,
                         cards=ad_hoc_cards,
@@ -16473,8 +16725,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         detail=f"Revalued {len(wf_res.get('results') or [])} card(s) in {el_ms}ms.",
                     )
                 if persist_flag and wf_res.get("updated_skus"):
-                    with _MEM_CACHE_LOCK:
-                        _INV_MEM_CACHE["mtime"] = -1.0
+                    if target_arg != "batch":
+                        try:
+                            from Core.inventory_db import get_inventory_rows_by_skus
+
+                            fresh_rows = get_inventory_rows_by_skus(
+                                list(wf_res.get("updated_skus") or []),
+                                inv_path=INVENTORY_FILE,
+                            )
+                            if fresh_rows:
+                                _patch_inventory_mem_caches_in_place(fresh_rows)
+                        except Exception:
+                            with _MEM_CACHE_LOCK:
+                                _INV_MEM_CACHE["mtime"] = -1.0
+                    else:
+                        with _MEM_CACHE_LOCK:
+                            _INV_MEM_CACHE["mtime"] = -1.0
                     _bump_revision("inventory")
                     _bump_revision("batches")
                 results_arr = wf_res.get("results") or []
@@ -17620,15 +17886,18 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             sku_seg = route[len("/api/inventory/") :].strip("/")
             if sku_seg and "/" not in sku_seg:
                 updates_obj = payload.get("updates") if isinstance(payload.get("updates"), dict) else payload
+                confirm_audit_flag = bool(payload.get("confirm_audit", False))
                 st_p, res_p = _apply_inventory_sku_patches(
                     [{
                         "sku": sku_seg,
                         "updates": updates_obj,
                         "confirm_deviation": bool(payload.get("confirm_deviation", False)),
                         "manual_subset_override": bool(payload.get("manual_subset_override", False)),
+                        "confirm_audit": confirm_audit_flag,
                     }],
                     default_confirm_deviation=bool(payload.get("confirm_deviation", False)),
                     default_manual_subset_override=bool(payload.get("manual_subset_override", False)),
+                    default_confirm_audit=confirm_audit_flag,
                     require_existing_sku=True,
                 )
                 if st_p == 200 and res_p.get("rows"):
@@ -17643,6 +17912,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         "renamedFiles": int(res_p.get("renamed_files") or 0),
                         "elapsed_ms": res_p.get("elapsed_ms", 0.0),
                         "csv_flush_queued": bool(res_p.get("csv_flush_queued", True)),
+                        "audit_removed": bool(res_p.get("audit_removed", False)),
+                        "audit_confirmed_at": str(res_p.get("audit_confirmed_at") or ""),
                     }, status=200, no_cache=True)
                     return
                 self._send_json(res_p, status=st_p, no_cache=True)
