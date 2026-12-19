@@ -2019,7 +2019,7 @@ def start_or_queue_background_job(
     if "batchScopeFilters" in payload and "batch_scope_filters" not in payload:
         payload["batch_scope_filters"] = payload.get("batchScopeFilters")
 
-    with _SLOT_DISPATCH_LOCK, interprocess_file_lock(LOGS_DIR / "slot_dispatch.lock"):
+    with _SLOT_DISPATCH_LOCK, interprocess_file_lock(LOGS_DIR / "slot_dispatch.lock", timeout=5.0):
         # 0. In-flight duplicate-job guard for singleton & identical target-scoped jobs
         if not is_queued_continuation and not allow_duplicate:
             dup = find_inflight_duplicate_job(job_type, payload)

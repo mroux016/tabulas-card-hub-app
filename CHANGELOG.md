@@ -2,6 +2,20 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.30.0-beta.13] — 2026-12-18 — Single-SKU PATCH & Scoped Lock-Free File Sync, Variation-Suffix Matching & Zero Silent Subset Overwrites, Cached/Paginated Values & Comps, and Memoized UI Polling
+
+### Performance & Concurrency
+- **Single-SKU `PATCH /api/inventory/<sku>` & `POST /api/inventory/patch-batch` (`launch_tabulas_hub.py`, `App.jsx`)**: Added targeted patch endpoints updating only the modified SKU(s), refreshing in-memory caches immediately, and returning compact `~2 KB` payloads instead of `36.15 MB` full-inventory round-trips.
+- **Scoped Lock-Free File Sync (`Core/database.py`, `launch_tabulas_hub.py`)**: Always passes `scoped_skus` into `sync_inventory_copy_numbers_and_files(...)` and executes `rename_scoped_inventory_card_files()` strictly outside `Inventory.csv.lock` with zero full-collection `rglob("*")` scans.
+- **Cached & Paginated `GET /api/values-comps/list` & Non-Blocking Reads (`Core/valuation_store.py`, `Core/health_checks.py`, `Core/maintenance_scheduler.py`, `cli.py`, `launch_tabulas_hub.py`)**: Skipped `10.72 MB` `valuation_history.json` reads on list summary builds, added mtime+generation memoization and optional `page`/`page_size` pagination, switched read-only SQLite connects to WAL `mode=ro` with 2s `busy_timeout`, added single-flight locks for cold RAM checklist indexes + warm CSV fast-path, added stale-while-revalidate on `/api/health/full`, lock-free mtime caching on `load_maintenance_schedule()`, cached lanes snapshot checks, and bounded `slot_dispatch.lock` timeout (5s).
+
+### Bug Fixes & Checklist Accuracy
+- **Variation-Suffix Card-Number Matching (`Core/database.py`, `Core/review_api_helpers.py`)**: Added shared `base_card_number_key()` / `expand_card_number_variants()` so plain numbers (`90AS-8`) match variation siblings (`90AS-8a`/`90AS-8b`) with exact matches prioritized across checklist attribute resolution, parallel options, quick base, guided subset options, and card parallels map.
+- **Zero Silent Subset Overwrites & Quick Base Insert Wiring (`Core/database.py`, `App.jsx`)**: Prevented `sync_card_attributes_with_checklist()` from overwriting missing/custom/base subsets with unrelated parallels, preserving user choice with a non-blocking `subset_warning`; wired `InventoryGuidedCardItem` to use `quick_base_target`, `quick_base_label` (`Base Insert`), and `subset_options`.
+
+### UI Responsiveness & Polling
+- **In-Place State Patching, Memoized Flat Rows & Off-Page Poll Pausing (`App.jsx`)**: Patched single-SKU updates in-place, memoized `UnifiedInventoryFlatRow`, paused `/api/scan-staging/state` polling off `scan_ingestion`, and restricted monitor staging polls to visible Live Monitor views.
+
 ## [v0.30.0-beta.12] — 2026-12-17 — Fast O(1) Inventory Save & Async Audit/Cleanup Workspaces, eBay Browse Quota & Tier-1 403 Hardening, Inventory Column Layout Fix, and Valuation Job Queueing
 
 ### Performance & Reliability

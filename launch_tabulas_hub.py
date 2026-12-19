@@ -2241,6 +2241,409 @@ _SET_CHECKLIST_LOAD_LOCK = threading.RLock()
 _INV_DF_MEM_CACHE: dict[str, Any] = {"path": "", "mtime": -1.0, "df": None}
 _COMPLETION_RESP_CACHE: dict[tuple, dict] = {}
 _PURCHASE_PLANNER_CACHE: dict[tuple, dict] = {}
+_VALUES_COMPS_LIST_LOCK = threading.RLock()
+_VALUES_COMPS_LIST_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "bundle": None}
+
+
+def _update_inventory_mem_caches_after_save(saved_df) -> None:
+    """Immediately refreshes in-memory inventory caches after atomic write so reads never re-parse CSV."""
+    inv_p = Path(INVENTORY_FILE)
+    try:
+        st_i = inv_p.stat()
+        mt_s = float(st_i.st_mtime)
+        mt_ns = float(st_i.st_mtime_ns)
+    except OSError:
+        mt_s = -1.0
+        mt_ns = -1.0
+    try:
+        import cli as _cli_mod
+        meta_p = _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR)
+        meta_mt = meta_p.stat().st_mtime if meta_p.is_file() else -1.0
+    except Exception:
+        meta_mt = -1.0
+    try:
+        rows_now = saved_df.to_dict(orient="records") if (saved_df is not None and not saved_df.empty) else []
+    except Exception:
+        rows_now = []
+    with _MEM_CACHE_LOCK:
+        _INV_DF_MEM_CACHE["path"] = str(inv_p)
+        _INV_DF_MEM_CACHE["mtime"] = mt_ns
+        _INV_DF_MEM_CACHE["df"] = saved_df
+        if rows_now:
+            meta_map_now = _INV_META_MTIME_CACHE.get("map") or {}
+            if meta_map_now:
+                for r in rows_now:
+                    sk_k = str(r.get("SKU") or "").strip()
+                    if sk_k and sk_k in meta_map_now:
+                        for mk, mv in meta_map_now[sk_k].items():
+                            if mv is not None:
+                                r[mk] = mv
+            _INV_MEM_CACHE["rows"] = rows_now
+            _INV_MEM_CACHE["mtime"] = (mt_s, meta_mt)
+        else:
+            _INV_MEM_CACHE["mtime"] = -1.0
+        _COMPLETION_RESP_CACHE.clear()
+        _PURCHASE_PLANNER_CACHE.clear()
+        _SALES_LOTS_CACHE.clear()
+    with _VALUES_COMPS_LIST_LOCK:
+        _VALUES_COMPS_LIST_CACHE["key"] = None
+        _VALUES_COMPS_LIST_CACHE["ts"] = 0.0
+        _VALUES_COMPS_LIST_CACHE["bundle"] = None
+
+
+def _apply_inventory_sku_patches(
+    patch_items: list[dict[str, Any]],
+    *,
+    default_confirm_deviation: bool = False,
+    default_manual_subset_override: bool = False,
+    require_existing_sku: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Fast O(K) targeted single-SKU / batch-SKU inventory patcher.
+    - Reads cached inventory DataFrame under short `Inventory.csv.lock`
+    - Recalculates ROI/attributes ONLY for patched row(s)
+    - NEVER silently overwrites a user-chosen/custom `Subset`
+    - Runs scoped Copy_Number update (zero full-collection `rglob("*")`)
+    - Runs physical file renames strictly OUTSIDE `Inventory.csv.lock`
+    - Returns compact `{ok, sku/count, row/rows, warnings, renamed_files, elapsed_ms}` payload
+    """
+    import cli as _cli_mod
+    from Core.database import (
+        _normalize_field_for_diff,
+        load_inventory_df,
+        normalize_set_name,
+        rename_scoped_inventory_card_files,
+        sanitize_inventory_csv_columns,
+        save_inventory_df,
+        sync_card_attributes_with_checklist,
+        sync_inventory_copy_numbers_and_files,
+    )
+    from Core.valuation_engine import build_stack_cache_key, invalidate_stack_cache_key
+    from Core.vision_grader import recalculate_dataframe_multi_grader_roi
+
+    t0 = time.perf_counter()
+    if not patch_items:
+        return 400, {"ok": False, "success": False, "error": "No patch updates supplied"}
+
+    inv_lock = INVENTORY_FILE.with_suffix(".csv.lock")
+    warnings: list[str] = []
+    meta_revalue_updates: dict[str, dict] = {}
+    keys_to_invalidate: set[str] = set()
+    changed_sku_diffs: list[tuple[str, list[str]]] = []
+    changed_identity_skus: list[str] = []
+    rename_specs: list[dict[str, Any]] = []
+    patched_skus_order: list[str] = []
+    training_rows_to_record: list[dict[str, Any]] = []
+    saved_df = None
+    missing_sku = ""
+
+    val_affecting_fields = (
+        "Set", "Subset", "Card Number", "Player", "Print Run",
+        "Is_Auto", "Auto_Type", "Is_Relic", "Relic_Type", "Is_Rookie", "Attributes",
+    )
+    diff_tracked_fields = val_affecting_fields + (
+        "Team", "Raw_Price", "Rec_Sale_Price", "Manual_Attr_Override", "Manual_Attr_Override_Note",
+    )
+    identity_file_fields = (
+        "Set", "Subset", "Card Number", "Player",
+        "Is_Graded", "Grading_Company", "Graded_Grade",
+    )
+
+    with interprocess_file_lock(inv_lock, timeout=30.0):
+        base_df, _ = _get_cached_inventory_df_and_mtime()
+        if base_df is None or (base_df.empty and INVENTORY_FILE.exists() and INVENTORY_FILE.stat().st_size > 0):
+            base_df = load_inventory_df()
+        if base_df is None or base_df.empty:
+            return 404, {"ok": False, "success": False, "error": "Inventory is empty"}
+
+        in_df = base_df.copy()
+        sku_col = in_df["SKU"].fillna("").astype(str).str.strip()
+        sku_to_idx = {sv: idx for idx, sv in zip(in_df.index, sku_col.tolist()) if sv}
+
+        recalc_indices: list[Any] = []
+        manual_price_overrides: dict[Any, tuple[Optional[str], Optional[str]]] = {}
+        prev_by_sku_patched: dict[str, dict[str, Any]] = {}
+
+        for item in patch_items:
+            if not isinstance(item, dict):
+                continue
+            sku_s = str(item.get("sku") or item.get("SKU") or "").strip()
+            if not sku_s:
+                continue
+            if sku_s not in sku_to_idx:
+                if require_existing_sku:
+                    missing_sku = sku_s
+                    break
+                continue
+            updates_raw = item.get("updates") if isinstance(item.get("updates"), dict) else item
+            confirm_dev = bool(item.get("confirm_deviation", default_confirm_deviation))
+            man_sub_ovr = bool(item.get("manual_subset_override", default_manual_subset_override))
+
+            idx_r = sku_to_idx[sku_s]
+            prev_r = in_df.loc[idx_r].to_dict()
+            prev_by_sku_patched[sku_s] = prev_r
+            row_dict_cur = dict(prev_r)
+
+            # Merge updates (drop UI-only aliases while honoring them if Subset not explicitly sent)
+            has_explicit_sub = "Subset" in updates_raw and str(updates_raw.get("Subset") or "").strip() != ""
+            for uk, uv in updates_raw.items():
+                if uk in ("confirm_deviation", "manual_subset_override", "updates", "SKU", "sku"):
+                    continue
+                if uk in ("Subset_Parallel", "Parallel"):
+                    if not has_explicit_sub and uv is not None and str(uv).strip() != "":
+                        row_dict_cur["Subset"] = str(uv).strip()
+                    continue
+                row_dict_cur[uk] = "" if uv is None else str(uv)
+
+            row_dict_cur["SKU"] = sku_s
+            if "Set" in row_dict_cur:
+                row_dict_cur["Set"] = normalize_set_name(row_dict_cur.get("Set"))
+            if "Card Number" in row_dict_cur:
+                row_dict_cur["Card Number"] = str(row_dict_cur.get("Card Number") or "").strip().lstrip("#")
+
+            in_raw = _normalize_field_for_diff("Raw_Price", row_dict_cur.get("Raw_Price"))
+            in_rec = _normalize_field_for_diff("Rec_Sale_Price", row_dict_cur.get("Rec_Sale_Price"))
+
+            id_triple_changed = (
+                _normalize_field_for_diff("Set", row_dict_cur.get("Set")) != _normalize_field_for_diff("Set", prev_r.get("Set"))
+                or _normalize_field_for_diff("Subset", row_dict_cur.get("Subset")) != _normalize_field_for_diff("Subset", prev_r.get("Subset"))
+                or _normalize_field_for_diff("Card Number", row_dict_cur.get("Card Number")) != _normalize_field_for_diff("Card Number", prev_r.get("Card Number"))
+            )
+            manual_ovr_confirmed = confirm_dev or bool(_normalize_field_for_diff("Manual_Attr_Override", row_dict_cur.get("Manual_Attr_Override")))
+            if id_triple_changed and not manual_ovr_confirmed:
+                sync_res = sync_card_attributes_with_checklist(
+                    row_dict_cur,
+                    prev_row=prev_r,
+                    confirm_deviation=confirm_dev,
+                    manual_subset_override=man_sub_ovr,
+                )
+                if sync_res.get("subset_warning"):
+                    warnings.append(str(sync_res["subset_warning"]))
+                if sync_res.get("synced_from_checklist"):
+                    synced_r = sync_res["row"]
+                    for sk_col in (
+                        "Subset", "Print Run", "Is_Auto", "Auto_Type", "Is_Relic",
+                        "Relic_Type", "Is_Rookie", "Attributes", "Player", "Team",
+                        "Manual_Attr_Override", "Manual_Attr_Override_Fields", "Manual_Attr_Override_Note",
+                    ):
+                        s_val = "" if synced_r.get(sk_col) is None else str(synced_r.get(sk_col))
+                        row_dict_cur[sk_col] = s_val
+            elif id_triple_changed and man_sub_ovr and not confirm_dev:
+                # Still check for subset_warning without mutating anything
+                sync_res = sync_card_attributes_with_checklist(
+                    row_dict_cur,
+                    prev_row=prev_r,
+                    confirm_deviation=False,
+                    manual_subset_override=True,
+                )
+                if sync_res.get("subset_warning"):
+                    warnings.append(str(sync_res["subset_warning"]))
+
+            # Preserve Print Label / Label_Printed semantics
+            if "Print Label" in updates_raw and _normalize_field_for_diff("Print Label", row_dict_cur.get("Print Label")):
+                in_pl = _normalize_field_for_diff("Print Label", row_dict_cur.get("Print Label"))
+                prev_pl = _normalize_field_for_diff("Print Label", prev_r.get("Print Label"))
+                if in_pl != prev_pl:
+                    pl_is_no = in_pl.lower() in ("no", "false", "0", "n")
+                    row_dict_cur["Print Label"] = "No" if pl_is_no else "Yes"
+                    row_dict_cur["Label_Printed"] = "True" if pl_is_no else "False"
+            elif "Label_Printed" in updates_raw:
+                lp_true = bool(_normalize_field_for_diff("Label_Printed", row_dict_cur.get("Label_Printed")))
+                row_dict_cur["Print Label"] = "No" if lp_true else "Yes"
+                row_dict_cur["Label_Printed"] = "True" if lp_true else "False"
+            else:
+                prev_lp = _normalize_field_for_diff("Label_Printed", prev_r.get("Label_Printed"))
+                row_dict_cur["Print Label"] = _normalize_field_for_diff("Print Label", prev_r.get("Print Label")) or ("No" if prev_lp else "Yes")
+                row_dict_cur["Label_Printed"] = "True" if prev_lp else "False"
+
+            for col_k, col_v in row_dict_cur.items():
+                if col_k not in in_df.columns:
+                    in_df[col_k] = ""
+                in_df.at[idx_r, col_k] = "" if col_v is None else str(col_v)
+
+            raw_edited = in_raw != _normalize_field_for_diff("Raw_Price", prev_r.get("Raw_Price"))
+            rec_edited = in_rec != _normalize_field_for_diff("Rec_Sale_Price", prev_r.get("Rec_Sale_Price"))
+            label_fields_changed = any(
+                _normalize_field_for_diff(cf, row_dict_cur.get(cf)) != _normalize_field_for_diff(cf, prev_r.get(cf))
+                for cf in ("Set", "Subset", "Card Number", "Player", "Team", "Print Run")
+            )
+            id_changed = label_fields_changed or (
+                _normalize_field_for_diff("Hold_Tag", row_dict_cur.get("Hold_Tag")) != _normalize_field_for_diff("Hold_Tag", prev_r.get("Hold_Tag"))
+            )
+            if id_changed or not in_rec:
+                recalc_indices.append(idx_r)
+            if raw_edited or rec_edited or not in_rec:
+                manual_price_overrides[idx_r] = (
+                    in_raw if (raw_edited or (not in_rec and in_raw)) else None,
+                    in_rec if rec_edited else None,
+                )
+
+            id_file_changed = any(
+                _normalize_field_for_diff(cf, row_dict_cur.get(cf)) != _normalize_field_for_diff(cf, prev_r.get(cf))
+                for cf in identity_file_fields
+            )
+            if id_file_changed:
+                changed_identity_skus.append(sku_s)
+                rename_specs.append({
+                    "sku": sku_s,
+                    "old_set": prev_r.get("Set") or "",
+                    "new_set": row_dict_cur.get("Set") or "",
+                    "subset": row_dict_cur.get("Subset") or "Base",
+                    "card_number": row_dict_cur.get("Card Number") or "0",
+                    "player": row_dict_cur.get("Player") or "Unknown Player",
+                    "front_file": prev_r.get("Front_File") or row_dict_cur.get("Front_File") or "",
+                    "back_file": prev_r.get("Back_File") or row_dict_cur.get("Back_File") or "",
+                    "corners_file": prev_r.get("Corners_File") or row_dict_cur.get("Corners_File") or "",
+                    "Is_Graded": row_dict_cur.get("Is_Graded") or "False",
+                    "Grading_Company": row_dict_cur.get("Grading_Company") or "",
+                    "Graded_Grade": row_dict_cur.get("Graded_Grade") or "",
+                    "identity_changed": id_triple_changed,
+                })
+
+            if sku_s not in patched_skus_order:
+                patched_skus_order.append(sku_s)
+
+        if missing_sku:
+            return 404, {"ok": False, "success": False, "error": f"SKU '{missing_sku}' not found"}
+        if not patched_skus_order:
+            return 400, {"ok": False, "success": False, "error": "No matching SKUs found to patch"}
+
+        if recalc_indices:
+            uniq_recalc = list(dict.fromkeys(recalc_indices))
+            sub_recalc = recalculate_dataframe_multi_grader_roi(in_df.loc[uniq_recalc].copy())
+            for col_c in sub_recalc.columns:
+                if col_c not in in_df.columns:
+                    in_df[col_c] = ""
+                in_df.loc[uniq_recalc, col_c] = sub_recalc[col_c]
+
+        for idx_r, (keep_raw, keep_rec) in manual_price_overrides.items():
+            if keep_raw is not None:
+                in_df.at[idx_r, "Raw_Price"] = keep_raw
+                try:
+                    raw_f = float(re.sub(r"[^0-9.\-]", "", str(keep_raw)) or "0")
+                except Exception:
+                    raw_f = 0.0
+                in_df.at[idx_r, "Valuation_Source"] = "Manual" if raw_f > 0 else "Uncomped"
+            if keep_rec is not None:
+                in_df.at[idx_r, "Rec_Sale_Price"] = keep_rec
+
+        for sku_s in patched_skus_order:
+            idx_r = sku_to_idx[sku_s]
+            row_dict_after = in_df.loc[idx_r].to_dict()
+            prev_r = prev_by_sku_patched[sku_s]
+            diffs_list: list[str] = []
+            val_changed_cols: list[str] = []
+            for df_col in diff_tracked_fields:
+                norm_old = _normalize_field_for_diff(df_col, prev_r.get(df_col))
+                norm_new = _normalize_field_for_diff(df_col, row_dict_after.get(df_col))
+                if norm_old != norm_new:
+                    diffs_list.append(f"{df_col}: {norm_old!r} -> {norm_new!r}")
+                    if df_col in val_affecting_fields:
+                        val_changed_cols.append(df_col)
+            if diffs_list:
+                changed_sku_diffs.append((sku_s, diffs_list))
+            if val_changed_cols:
+                reason_s = f"Edited: {', '.join(val_changed_cols)}"
+                if "Needs_Revalue" not in in_df.columns:
+                    in_df["Needs_Revalue"] = "False"
+                if "Needs_Revalue_Reason" not in in_df.columns:
+                    in_df["Needs_Revalue_Reason"] = ""
+                in_df.at[idx_r, "Needs_Revalue"] = "True"
+                in_df.at[idx_r, "Needs_Revalue_Reason"] = reason_s
+                meta_revalue_updates[sku_s] = {"Needs_Revalue": True, "Needs_Revalue_Reason": reason_s}
+                try:
+                    sk_old = build_stack_cache_key(prev_r)
+                    sk_new = build_stack_cache_key(row_dict_after)
+                    if sk_old:
+                        keys_to_invalidate.add(sk_old)
+                    if sk_new:
+                        keys_to_invalidate.add(sk_new)
+                except Exception:
+                    pass
+                training_rows_to_record.append(row_dict_after)
+
+        if changed_identity_skus:
+            in_df, _ = sync_inventory_copy_numbers_and_files(
+                in_df,
+                previous_inv_df=base_df,
+                scoped_skus=changed_identity_skus,
+            )
+
+        saved_df = save_inventory_df(sanitize_inventory_csv_columns(in_df))
+        _update_inventory_mem_caches_after_save(saved_df)
+
+    # OUTSIDE Inventory.csv.lock: scoped physical file renames, cache invalidation, sidecar & logging
+    renamed_cnt = 0
+    if rename_specs:
+        renamed_cnt, path_updates = rename_scoped_inventory_card_files(rename_specs)
+        if path_updates:
+            with interprocess_file_lock(inv_lock, timeout=15.0):
+                base_df2, _ = _get_cached_inventory_df_and_mtime()
+                if base_df2 is not None and not base_df2.empty:
+                    in_df2 = base_df2.copy()
+                    sku_col2 = in_df2["SKU"].fillna("").astype(str).str.strip()
+                    sku_to_idx2 = {sv: idx for idx, sv in zip(in_df2.index, sku_col2.tolist()) if sv}
+                    dirty_paths = False
+                    for u_sku, u_cols in path_updates.items():
+                        if u_sku not in sku_to_idx2:
+                            continue
+                        ir2 = sku_to_idx2[u_sku]
+                        for ck, cv in u_cols.items():
+                            if ck not in in_df2.columns:
+                                in_df2[ck] = ""
+                            if str(in_df2.at[ir2, ck] or "") != str(cv or ""):
+                                in_df2.at[ir2, ck] = str(cv or "")
+                                dirty_paths = True
+                    if dirty_paths:
+                        saved_df = save_inventory_df(sanitize_inventory_csv_columns(in_df2))
+                        _update_inventory_mem_caches_after_save(saved_df)
+
+    for sk_inv in keys_to_invalidate:
+        try:
+            invalidate_stack_cache_key(sk_inv, db_path=_DEFAULT_VALUATION_DB_PATH)
+        except Exception:
+            pass
+    if meta_revalue_updates:
+        try:
+            _cli_mod.upsert_inventory_valuation_meta(
+                meta_revalue_updates,
+                _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR),
+            )
+        except Exception:
+            pass
+    for tr_row in training_rows_to_record:
+        try:
+            from Core.vision_grader import record_attribute_training_label
+            is_a = bool(_normalize_field_for_diff("Is_Auto", tr_row.get("Is_Auto")))
+            is_rel = bool(_normalize_field_for_diff("Is_Relic", tr_row.get("Is_Relic")))
+            has_pr = bool(_normalize_field_for_diff("Print Run", tr_row.get("Print Run")))
+            if is_a or is_rel or has_pr:
+                record_attribute_training_label(tr_row, source="inventory_edit")
+        except Exception:
+            pass
+    if 1 <= len(changed_sku_diffs) <= 20:
+        for c_sku, c_diffs in changed_sku_diffs:
+            _log_ui_action_to_file("Inventory", f"Patched SKU {c_sku}", ", ".join(c_diffs))
+
+    updated_rows: list[dict[str, Any]] = []
+    if saved_df is not None and not saved_df.empty:
+        s_col = saved_df["SKU"].fillna("").astype(str).str.strip()
+        s_idx_map = {sv: idx for idx, sv in zip(saved_df.index, s_col.tolist()) if sv}
+        for ps in patched_skus_order:
+            if ps in s_idx_map:
+                updated_rows.append(saved_df.loc[s_idx_map[ps]].to_dict())
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return 200, {
+        "ok": True,
+        "success": True,
+        "count": len(updated_rows),
+        "rows": updated_rows,
+        "warnings": warnings,
+        "renamed_files": renamed_cnt,
+        "renamedFiles": renamed_cnt,
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 def _get_cached_inventory_df_and_mtime():
@@ -3078,6 +3481,23 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
     from Core.checklist_cleaner import build_canonical_set_name_lookup, normalize_set_name_casing
     from Core.config import CHECKLIST_COLUMNS, CHECKLIST_PATH, MASTER_DIRECTORY_CSV_FILE, SET_CHECKLISTS_DIR, sanitize_filename_part
     from Core.database import normalize_set_name
+
+    # Fast path for warm per-set CSV cache hit (avoids scanning Set_Checklists/ dir on every lookup)
+    if set_name:
+        norm_fast = normalize_set_name(set_name)
+        if norm_fast:
+            try:
+                fast_csv = SET_CHECKLISTS_DIR / f"{sanitize_filename_part(norm_fast)}.csv"
+                if fast_csv.is_file():
+                    fast_mt = int(fast_csv.stat().st_mtime_ns)
+                    fast_key = str(fast_csv)
+                    with _MEM_CACHE_LOCK:
+                        fast_hit = _CHK_SET_CACHE.get(fast_key)
+                        if fast_hit is not None and fast_hit[0] == fast_mt:
+                            _CHK_SET_CACHE.move_to_end(fast_key)
+                            return fast_hit[1], fast_mt
+            except OSError:
+                pass
 
     if not set_name and CHECKLIST_PATH.exists():
         import Core.config as _cfg_fast
@@ -6163,7 +6583,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization")
             self.send_header("Access-Control-Expose-Headers", "ETag, X-Tabulas-Revision")
             if extra_headers:
@@ -6284,7 +6704,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
         try:
             self.send_response(200)
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization")
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -6487,7 +6907,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route in ("/api/health/full", "/api/sandbox/status", "/api/market/active-supply"):
             # v0.29.0-beta.9 ops routes (C1 / C3 / C4 / C7) dispatched via Core.health_checks
-            from Core.health_checks import handle_ops_http_request
+            from Core.health_checks import handle_ops_http_request, sandbox_status as _sb_status_fn
+
+            if route == "/api/sandbox/status":
+                _ln_pair = _LANES_SNAPSHOT_PAIR
+                _ln_snap = _ln_pair[1] if (isinstance(_ln_pair, tuple) and len(_ln_pair) == 2 and isinstance(_ln_pair[1], dict)) else None
+                self._send_json(_sb_status_fn(cached_lanes=_ln_snap), status=200, no_cache=True)
+                return
 
             ops_res = handle_ops_http_request("GET", route, query, {})
             if ops_res is not None:
@@ -6761,44 +7187,95 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/values-comps/list":
-            from Core.database import load_inventory_df
-            from Core.valuation_store import build_values_comps_list, get_v2_audit_summaries_by_skus
-            inv_df = load_inventory_df()
-            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
-            all_rows = build_values_comps_list(records)
-            sku_rec_map = {str(r.get("SKU") or "").strip().upper(): r for r in records if str(r.get("SKU") or "").strip()}
-            try:
-                v2_map = get_v2_audit_summaries_by_skus(
-                    [str(r.get("highest_sku") or "").strip() for r in all_rows if r.get("highest_sku")],
-                    db_path=_DEFAULT_VALUATION_DB_PATH,
-                )
-            except Exception:
-                v2_map = {}
-            for r in all_rows:
-                h_sku = str(r.get("highest_sku") or "").strip()
-                v2_s = v2_map.get(h_sku) or {}
-                rec_m = sku_rec_map.get(h_sku.upper()) or {}
-                r["sold_median_usd"] = v2_s.get("sold_median_usd")
-                r["sold_stale_warning"] = bool(v2_s.get("sold_stale_warning", False))
-                r["active_floor_usd"] = v2_s.get("active_floor_usd")
-                r["str_pct"] = v2_s.get("str_pct")
-                r["liquidity_tier"] = v2_s.get("liquidity_tier") or ""
-                r["tier_a_usd"] = v2_s.get("tier_a_usd")
-                r["tier_b_usd"] = v2_s.get("tier_b_usd")
-                r["tier_c_usd"] = v2_s.get("tier_c_usd")
-                r["ival_usd"] = v2_s.get("ival_usd")
-                r["fallback_tier"] = v2_s.get("fallback_tier") or ""
-                r["pop_dilution_risk"] = v2_s.get("pop_dilution_risk") or ""
-                r["gyr_ratio"] = v2_s.get("gyr_ratio")
-                r["rec_sale_price"] = rec_m.get("Rec_Sale_Price") or v2_s.get("tier_b_usd")
-                r["recommended_action"] = rec_m.get("Recommended_Action") or ""
-                r["needs_revalue"] = str(rec_m.get("Needs_Revalue") or "").strip().lower() in ("true", "1", "yes")
-                r["needs_revalue_reason"] = str(rec_m.get("Needs_Revalue_Reason") or "").strip()
-                r["priced_at_utc"] = str(v2_s.get("updated_at") or rec_m.get("Last_Priced_At") or "").strip()
+            from Core.valuation_store import (
+                build_values_comps_list,
+                get_v2_audit_summaries_by_skus,
+                get_valuation_cache_db_path,
+                load_valuation_overrides,
+            )
 
-            sets_opt = sorted({str(r.get("set_name") or "").strip() for r in all_rows if r.get("set_name")})
-            subsets_opt = sorted({str(r.get("subset") or "").strip() for r in all_rows if r.get("subset")})
-            sources_opt = sorted({str(r.get("value_source") or "").strip() for r in all_rows if r.get("value_source")})
+            inv_p = Path(INVENTORY_FILE)
+            try:
+                inv_mt_ns = int(inv_p.stat().st_mtime_ns) if inv_p.is_file() else 0
+            except OSError:
+                inv_mt_ns = 0
+            try:
+                from Core.valuation_store import _resolve_overrides_path
+                ovr_p = _resolve_overrides_path(None)
+                ovr_mt_ns = int(ovr_p.stat().st_mtime_ns) if ovr_p.is_file() else 0
+            except Exception:
+                ovr_mt_ns = 0
+            try:
+                vdb_p = get_valuation_cache_db_path(_DEFAULT_VALUATION_DB_PATH)
+                vdb_mt_ns = int(vdb_p.stat().st_mtime_ns) if vdb_p.is_file() else 0
+                vdb_wal = Path(str(vdb_p) + "-wal")
+                vdb_wal_mt = int(vdb_wal.stat().st_mtime_ns) if vdb_wal.is_file() else 0
+            except OSError:
+                vdb_mt_ns = 0
+                vdb_wal_mt = 0
+
+            vc_cache_key = (inv_mt_ns, ovr_mt_ns, vdb_mt_ns, vdb_wal_mt)
+            now_vc = time.monotonic()
+            bundle = None
+            with _VALUES_COMPS_LIST_LOCK:
+                if (
+                    _VALUES_COMPS_LIST_CACHE.get("key") == vc_cache_key
+                    and _VALUES_COMPS_LIST_CACHE.get("bundle") is not None
+                    and (now_vc - float(_VALUES_COMPS_LIST_CACHE.get("ts") or 0.0)) < 15.0
+                ):
+                    bundle = _VALUES_COMPS_LIST_CACHE["bundle"]
+
+            if bundle is None:
+                with _VALUES_COMPS_LIST_LOCK:
+                    now_vc2 = time.monotonic()
+                    if (
+                        _VALUES_COMPS_LIST_CACHE.get("key") == vc_cache_key
+                        and _VALUES_COMPS_LIST_CACHE.get("bundle") is not None
+                        and (now_vc2 - float(_VALUES_COMPS_LIST_CACHE.get("ts") or 0.0)) < 15.0
+                    ):
+                        bundle = _VALUES_COMPS_LIST_CACHE["bundle"]
+                    else:
+                        records = _get_cached_inventory_records()
+                        overrides = load_valuation_overrides()
+                        all_rows = build_values_comps_list(records, overrides=overrides)
+                        sku_rec_map = {str(r.get("SKU") or "").strip().upper(): r for r in records if str(r.get("SKU") or "").strip()}
+                        try:
+                            v2_map = get_v2_audit_summaries_by_skus(
+                                [str(r.get("highest_sku") or "").strip() for r in all_rows if r.get("highest_sku")],
+                                db_path=_DEFAULT_VALUATION_DB_PATH,
+                            )
+                        except Exception:
+                            v2_map = {}
+                        for r in all_rows:
+                            h_sku = str(r.get("highest_sku") or "").strip()
+                            v2_s = v2_map.get(h_sku) or {}
+                            rec_m = sku_rec_map.get(h_sku.upper()) or {}
+                            r["sold_median_usd"] = v2_s.get("sold_median_usd")
+                            r["sold_stale_warning"] = bool(v2_s.get("sold_stale_warning", False))
+                            r["active_floor_usd"] = v2_s.get("active_floor_usd")
+                            r["str_pct"] = v2_s.get("str_pct")
+                            r["liquidity_tier"] = v2_s.get("liquidity_tier") or ""
+                            r["tier_a_usd"] = v2_s.get("tier_a_usd")
+                            r["tier_b_usd"] = v2_s.get("tier_b_usd")
+                            r["tier_c_usd"] = v2_s.get("tier_c_usd")
+                            r["ival_usd"] = v2_s.get("ival_usd")
+                            r["fallback_tier"] = v2_s.get("fallback_tier") or ""
+                            r["pop_dilution_risk"] = v2_s.get("pop_dilution_risk") or ""
+                            r["gyr_ratio"] = v2_s.get("gyr_ratio")
+                            r["rec_sale_price"] = rec_m.get("Rec_Sale_Price") or v2_s.get("tier_b_usd")
+                            r["recommended_action"] = rec_m.get("Recommended_Action") or ""
+                            r["needs_revalue"] = str(rec_m.get("Needs_Revalue") or "").strip().lower() in ("true", "1", "yes")
+                            r["needs_revalue_reason"] = str(rec_m.get("Needs_Revalue_Reason") or "").strip()
+                            r["priced_at_utc"] = str(v2_s.get("updated_at") or rec_m.get("Last_Priced_At") or "").strip()
+                        sets_opt = sorted({str(r.get("set_name") or "").strip() for r in all_rows if r.get("set_name")})
+                        subsets_opt = sorted({str(r.get("subset") or "").strip() for r in all_rows if r.get("subset")})
+                        sources_opt = sorted({str(r.get("value_source") or "").strip() for r in all_rows if r.get("value_source")})
+                        bundle = (all_rows, sets_opt, subsets_opt, sources_opt)
+                        _VALUES_COMPS_LIST_CACHE["key"] = vc_cache_key
+                        _VALUES_COMPS_LIST_CACHE["ts"] = time.monotonic()
+                        _VALUES_COMPS_LIST_CACHE["bundle"] = bundle
+
+            all_rows, sets_opt, subsets_opt, sources_opt = bundle
 
             search_q = (query.get("search") or [""])[0].strip().lower()
             set_f = (query.get("set") or [""])[0].strip()
@@ -6844,10 +7321,21 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             else:
                 filtered.sort(key=lambda r: str(r.get(sort_by) or "").lower(), reverse=reverse)
 
-            self._send_json({
+            total_filtered = len(filtered)
+            try:
+                page_size_q = int((query.get("page_size") or ["0"])[0] or 0)
+            except (TypeError, ValueError):
+                page_size_q = 0
+            try:
+                page_q = max(1, int((query.get("page") or ["1"])[0] or 1))
+            except (TypeError, ValueError):
+                page_q = 1
+
+            resp_payload = {
                 "success": True,
                 "rows": filtered,
-                "total": len(filtered),
+                "total": total_filtered,
+                "total_count": total_filtered,
                 "total_all": len(all_rows),
                 "filters": {
                     "sets": sets_opt,
@@ -6855,7 +7343,16 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                     "sources": sources_opt,
                     "value_kinds": ["value", "comp"],
                 },
-            })
+            }
+            if page_size_q > 0:
+                total_pages = max(1, (total_filtered + page_size_q - 1) // page_size_q)
+                safe_page = min(page_q, total_pages)
+                start_i = (safe_page - 1) * page_size_q
+                resp_payload["rows"] = filtered[start_i : start_i + page_size_q]
+                resp_payload["page"] = safe_page
+                resp_payload["page_size"] = page_size_q
+                resp_payload["total_pages"] = total_pages
+            self._send_json(resp_payload)
             return
 
         if route == "/api/values-comps/detail":
@@ -7829,7 +8326,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/maintenance/schedule":
             from Core.maintenance_scheduler import is_worker_pool_busy, load_maintenance_schedule
-            busy, reason = is_worker_pool_busy()
+            _ln_pair_m = _LANES_SNAPSHOT_PAIR
+            _ln_snap_m = _ln_pair_m[1] if (isinstance(_ln_pair_m, tuple) and len(_ln_pair_m) == 2 and isinstance(_ln_pair_m[1], dict)) else None
+            busy, reason = is_worker_pool_busy(lanes_snapshot=_ln_snap_m)
             self._send_json({
                 "schedule": load_maintenance_schedule(),
                 "worker_busy": busy,
@@ -9512,10 +10011,50 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
 
-                from Core.database import sanitize_inventory_csv_columns
+                from Core.database import rename_scoped_inventory_card_files, sanitize_inventory_csv_columns
 
-                synced_df, renamed_cnt = sync_inventory_copy_numbers_and_files(in_df, previous_inv_df=prev_df)
+                changed_id_skus: list[str] = []
+                legacy_rename_specs: list[dict[str, Any]] = []
+                if not in_df.empty:
+                    _id_cols = ("Set", "Subset", "Card Number", "Player", "Is_Graded", "Grading_Company", "Graded_Grade")
+                    for idx_r, row_dict_chk in zip(list(in_df.index), in_df.to_dict(orient="records")):
+                        sku_s = str(row_dict_chk.get("SKU") or "").strip()
+                        prev_r = prev_by_sku.get(sku_s)
+                        if not sku_s:
+                            continue
+                        id_diff = (prev_r is None) or any(
+                            _normalize_field_for_diff(cf, row_dict_chk.get(cf)) != _normalize_field_for_diff(cf, prev_r.get(cf))
+                            for cf in _id_cols
+                        )
+                        if id_diff:
+                            changed_id_skus.append(sku_s)
+                            if prev_r is not None:
+                                legacy_rename_specs.append({
+                                    "sku": sku_s,
+                                    "old_set": prev_r.get("Set") or "",
+                                    "new_set": row_dict_chk.get("Set") or "",
+                                    "subset": row_dict_chk.get("Subset") or "Base",
+                                    "card_number": row_dict_chk.get("Card Number") or "0",
+                                    "player": row_dict_chk.get("Player") or "Unknown Player",
+                                    "front_file": prev_r.get("Front_File") or row_dict_chk.get("Front_File") or "",
+                                    "back_file": prev_r.get("Back_File") or row_dict_chk.get("Back_File") or "",
+                                    "corners_file": prev_r.get("Corners_File") or row_dict_chk.get("Corners_File") or "",
+                                    "Is_Graded": row_dict_chk.get("Is_Graded") or "False",
+                                    "Grading_Company": row_dict_chk.get("Grading_Company") or "",
+                                    "Graded_Grade": row_dict_chk.get("Graded_Grade") or "",
+                                    "identity_changed": True,
+                                })
+
+                if changed_id_skus:
+                    synced_df, _ = sync_inventory_copy_numbers_and_files(
+                        in_df,
+                        previous_inv_df=prev_df,
+                        scoped_skus=changed_id_skus,
+                    )
+                else:
+                    synced_df = in_df
                 saved_df = save_inventory_df(sanitize_inventory_csv_columns(synced_df))
+                _update_inventory_mem_caches_after_save(saved_df)
                 if meta_revalue_updates:
                     try:
                         _cli_mod.upsert_inventory_valuation_meta(
@@ -9524,9 +10063,45 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         )
                     except Exception:
                         pass
-                with _MEM_CACHE_LOCK:
-                    _INV_MEM_CACHE["mtime"] = -1.0
+            renamed_cnt = 0
+            if legacy_rename_specs:
+                renamed_cnt, path_updates = rename_scoped_inventory_card_files(legacy_rename_specs)
+                if path_updates:
+                    with interprocess_file_lock(inv_lock, timeout=15.0):
+                        cur_df2, _ = _get_cached_inventory_df_and_mtime()
+                        if cur_df2 is not None and not cur_df2.empty:
+                            in_df2 = cur_df2.copy()
+                            sku_col2 = in_df2["SKU"].fillna("").astype(str).str.strip()
+                            sku_to_idx2 = {sv: idx for idx, sv in zip(in_df2.index, sku_col2.tolist()) if sv}
+                            dirty_p2 = False
+                            for u_sku, u_cols in path_updates.items():
+                                if u_sku not in sku_to_idx2:
+                                    continue
+                                ir2 = sku_to_idx2[u_sku]
+                                for ck, cv in u_cols.items():
+                                    if ck not in in_df2.columns:
+                                        in_df2[ck] = ""
+                                    if str(in_df2.at[ir2, ck] or "") != str(cv or ""):
+                                        in_df2.at[ir2, ck] = str(cv or "")
+                                        dirty_p2 = True
+                            if dirty_p2:
+                                saved_df = save_inventory_df(sanitize_inventory_csv_columns(in_df2))
+                                _update_inventory_mem_caches_after_save(saved_df)
             self._send_json({"success": True, "count": len(saved_df), "renamedFiles": renamed_cnt, "rows": saved_df.to_dict(orient="records")})
+            return
+
+        if route == "/api/inventory/patch-batch" and isinstance(payload, dict):
+            raw_patches = payload.get("patches")
+            if not isinstance(raw_patches, list):
+                self._send_json({"ok": False, "success": False, "error": "'patches' list is required"}, status=400)
+                return
+            st_pb, res_pb = _apply_inventory_sku_patches(
+                raw_patches,
+                default_confirm_deviation=bool(payload.get("confirm_deviation", False)),
+                default_manual_subset_override=bool(payload.get("manual_subset_override", False)),
+                require_existing_sku=False,
+            )
+            self._send_json(res_pb, status=st_pb, no_cache=True)
             return
 
         if route == "/api/inventory/delete" and isinstance(payload, dict):
@@ -16808,6 +17383,85 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"success": False, "error": f"Not found: {route}"}, status=404)
+
+    def do_PATCH(self):
+        t0, route_p, query_s, client_ip = self._begin_request_log_context()
+        try:
+            self._do_patch_inner()
+        except Exception as exc:
+            if _is_benign_socket_disconnect(exc):
+                return
+            self._last_http_status = 500
+            tb_s = traceback.format_exc()
+            traceback.print_exc()
+            _log_backend_exception_safe(f"HTTP PATCH {route_p}", exc, tb_str=tb_s)
+            try:
+                self._send_json({"ok": False, "success": False, "error": f"Internal server error: {exc}"}, status=500)
+            except Exception:
+                pass
+        finally:
+            self._finish_request_log(t0, route_p, query_s, client_ip, default_method="PATCH")
+
+    def _do_patch_inner(self):
+        if not self._enforce_remote_bearer_auth():
+            return
+        parsed = urlparse(self.path)
+        route = unquote(parsed.path)
+        try:
+            from Core.maintenance_scheduler import record_user_activity
+
+            record_user_activity(route, source="http")
+        except Exception:
+            pass
+        payload = {}
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except Exception:
+            length = 0
+        if length > 0:
+            try:
+                raw_body = self.rfile.read(length).decode("utf-8")
+                if raw_body.strip():
+                    payload = json.loads(raw_body)
+            except Exception:
+                self._send_json({"ok": False, "success": False, "error": "Invalid JSON body"}, status=400)
+                return
+        if not isinstance(payload, dict):
+            self._send_json({"ok": False, "success": False, "error": "JSON object body required"}, status=400)
+            return
+
+        if route.startswith("/api/inventory/"):
+            sku_seg = route[len("/api/inventory/") :].strip("/")
+            if sku_seg and "/" not in sku_seg:
+                updates_obj = payload.get("updates") if isinstance(payload.get("updates"), dict) else payload
+                st_p, res_p = _apply_inventory_sku_patches(
+                    [{
+                        "sku": sku_seg,
+                        "updates": updates_obj,
+                        "confirm_deviation": bool(payload.get("confirm_deviation", False)),
+                        "manual_subset_override": bool(payload.get("manual_subset_override", False)),
+                    }],
+                    default_confirm_deviation=bool(payload.get("confirm_deviation", False)),
+                    default_manual_subset_override=bool(payload.get("manual_subset_override", False)),
+                    require_existing_sku=True,
+                )
+                if st_p == 200 and res_p.get("rows"):
+                    row_out = res_p["rows"][0]
+                    self._send_json({
+                        "ok": True,
+                        "success": True,
+                        "sku": sku_seg,
+                        "row": row_out,
+                        "warnings": res_p.get("warnings") or [],
+                        "renamed_files": int(res_p.get("renamed_files") or 0),
+                        "renamedFiles": int(res_p.get("renamed_files") or 0),
+                        "elapsed_ms": res_p.get("elapsed_ms", 0.0),
+                    }, status=200, no_cache=True)
+                    return
+                self._send_json(res_p, status=st_p, no_cache=True)
+                return
+
+        self._send_json({"ok": False, "success": False, "error": f"Not found: {route}"}, status=404)
 
     def do_PUT(self):
         t0, route_p, query_s, client_ip = self._begin_request_log_context()

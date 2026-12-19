@@ -3,6 +3,29 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.30.0-beta.13",
+      "date": "2026-12-18",
+      "title": "Single-SKU PATCH & Scoped Lock-Free File Sync, Variation-Suffix Matching & Zero Silent Subset Overwrites, Cached/Paginated Values & Comps, and Memoized UI Polling",
+      "summary": "Replaces 36.15 MB full-inventory saves and 184s rglob('*') lock stalls with targeted PATCH /api/inventory/<sku> and POST /api/inventory/patch-batch plus lock-free scoped file renames; fixes SKU 1019429 variation-suffix matching (90AS-8 <-> 90AS-8a/90AS-8b), Quick Base Insert wiring, and eliminates silent subset overwrites; cuts Values & Comps list loads, edit lookups, and job starts via caching, skipped history reads, single-flight indexes, and non-blocking health/schedule checks; memoizes inventory rows and pauses off-page staging polls.",
+      "sections": {
+        "Performance & Concurrency": [
+          "Single-SKU `PATCH /api/inventory/<sku>` & `POST /api/inventory/patch-batch` (`launch_tabulas_hub.py`, `App.jsx`): Added targeted patch endpoints updating only the modified SKU(s), recalculating ROI only on affected row(s), refreshing `_INV_DF_MEM_CACHE` and `_INV_MEM_CACHE` in-place, invalidating only affected stack cache keys, and returning compact `{ok, sku, row, warnings, renamed_files, elapsed_ms}` (~2 KB instead of 36.15 MB).",
+          "Eliminated 184s `_My_Collection` `rglob(\"*\")` Lock Stall (`Core/database.py`, `launch_tabulas_hub.py`): Always passes `scoped_skus` into `sync_inventory_copy_numbers_and_files(...)` on both PATCH and legacy POST, and added `rename_scoped_inventory_card_files()` to rename only each SKU's known image files strictly outside `Inventory.csv.lock`.",
+          "Cached & Paginated `GET /api/values-comps/list` & Non-Blocking Reads (`Core/valuation_store.py`, `Core/health_checks.py`, `Core/maintenance_scheduler.py`, `cli.py`, `launch_tabulas_hub.py`): Switched Values & Comps to cached inventory records, skipped 10.72 MB `valuation_history.json` parsing on list summary builds (`include_history=False`), added mtime+generation memoization and optional `page`/`page_size` pagination, switched read-only SQLite connections to WAL `mode=ro` with 2s `busy_timeout`, added single-flight locking on cold per-set RAM checklist indexes and warm CSV fast-path, added stale-while-revalidate on `/api/health/full`, lock-free mtime cache on `load_maintenance_schedule()`, cached lanes probing for `/api/sandbox/status` & `/api/maintenance/schedule`, and bounded `slot_dispatch.lock` timeout (5s) in `cli.py`."
+        ],
+        "Bug Fixes & Checklist Accuracy": [
+          "Variation-Suffix Card-Number Matching (`Core/database.py`, `Core/review_api_helpers.py`): Added shared `base_card_number_key()` and `expand_card_number_variants()` so plain card numbers like `90AS-8` match letter-suffixed variation siblings (`90AS-8a`/`90AS-8b`) with exact matches prioritized across `resolve_checklist_attributes()`, `_resolve_from_set_index()`, `fast_parallel_options()`, `resolve_quick_base()`, `build_guided_subset_options()`, and `resolve_card_parallels_map()`.",
+          "Zero Silent Subset Overwrites & Quick Base Insert Wiring (`Core/database.py`, `App.jsx`): Stopped `sync_card_attributes_with_checklist()` from silently snapping missing/custom/base subsets (like `'Base'` or `'My Custom Variant'`) to an unrelated parallel (`...Pink`), preserving the user's `Subset` verbatim with a non-blocking `subset_warning`. Wired `InventoryGuidedCardItem` to store and use `quick_base_target`, `quick_base_label` (`Base Insert`), and `subset_options` from `/api/batches/parallel-options`."
+        ],
+        "UI Responsiveness & Polling": [
+          "In-Place State Patching, Memoized Flat Rows & Off-Page Poll Pausing (`App.jsx`): Replaced `setInventory(res.rows)` on single-SKU edits with in-place row replacement, wrapped flat inventory rows in `React.memo` (`UnifiedInventoryFlatRow`) with stabilized callbacks, paused `MultiSetScopeFilterBar` `/api/scan-staging/state` polling when not on `scan_ingestion`, and kept `/api/scan-staging/state:monitor` active only while Live Monitor is open and tab is visible."
+        ],
+        "Tests": [
+          "Beta.13 Verification Suite (`tests/test_v030_beta13_fast_patch_locks_and_variation_base.py`, `tests/test_bughunt_all_endpoints.py`): Added `%TEMP%`-isolated offline tests verifying `PATCH /api/inventory/<sku>`, `POST /api/inventory/patch-batch`, zero `_index_reviewed_cards_by_sku()` calls, `90AS-8`/`90AS-8a`/`90AS-8b` matching & zero silent subset overwrites, cached/paginated `/api/values-comps/list`, fast O(1) checklist/parallel lookups, and registered `PATCH` in `test_bughunt_all_endpoints.py`."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.12",
       "date": "2026-12-17",
       "title": "Fast O(1) Inventory Save & Async Audit/Cleanup Workspaces, eBay Browse Quota & Tier-1 403 Hardening, Inventory Column Layout Fix, and Valuation Job Queueing",

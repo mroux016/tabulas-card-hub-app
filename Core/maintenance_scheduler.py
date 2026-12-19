@@ -831,20 +831,45 @@ def _resolve_schedule_path(schedule_path: Optional[Path] = None) -> Path:
     return Path(schedule_path) if schedule_path is not None else MAINTENANCE_SCHEDULE_FILE
 
 
+_MAINT_SCHED_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
 def load_maintenance_schedule(schedule_path: Optional[Path] = None) -> dict[str, Any]:
-    """Loads `Data/maintenance_schedule.json` safely under interprocess lock."""
+    """Loads `Data/maintenance_schedule.json` with lock-free mtime-cached fast path."""
     path = _resolve_schedule_path(schedule_path)
+    p_key = str(path)
+    if path.exists():
+        try:
+            mt_ns = int(path.stat().st_mtime_ns)
+            hit = _MAINT_SCHED_CACHE.get(p_key)
+            if hit is not None and hit[0] == mt_ns:
+                return json.loads(json.dumps(hit[1]))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            norm = _normalize_schedule_dict(data)
+            _MAINT_SCHED_CACHE[p_key] = (mt_ns, norm)
+            return json.loads(json.dumps(norm))
+        except Exception:
+            pass
     lock_path = path.with_suffix(".json.lock")
     with interprocess_file_lock(lock_path):
         if path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
-                return _normalize_schedule_dict(data)
+                norm = _normalize_schedule_dict(data)
+                try:
+                    _MAINT_SCHED_CACHE[p_key] = (int(path.stat().st_mtime_ns), norm)
+                except OSError:
+                    pass
+                return norm
             except Exception:
                 pass
         default_cfg = build_default_schedule()
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(path, json.dumps(default_cfg, indent=2), encoding="utf-8")
+        try:
+            _MAINT_SCHED_CACHE[p_key] = (int(path.stat().st_mtime_ns), default_cfg)
+        except OSError:
+            pass
         return default_cfg
 
 
@@ -905,6 +930,8 @@ def update_maintenance_schedule(
 
 def is_worker_pool_busy(
     busy_checker: Optional[Callable[[], tuple[bool, str]]] = None,
+    *,
+    lanes_snapshot: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, str]:
     """
     Returns `(True, reason)` if any worker slot (`slot_1`..`slot_8` or parallel subslots)
@@ -919,6 +946,19 @@ def is_worker_pool_busy(
                 return True, f"Stop signal active ({flag.name})"
     except Exception:
         pass
+
+    if isinstance(lanes_snapshot, dict):
+        lanes_map = lanes_snapshot.get("lanes") if isinstance(lanes_snapshot.get("lanes"), dict) else lanes_snapshot
+        for lane_key, st in (lanes_map or {}).items():
+            if isinstance(st, dict):
+                if str(st.get("status") or "").upper() == "RUNNING":
+                    job_title = st.get("title") or st.get("job_type") or "Active job"
+                    return True, f"{lane_key}: {job_title}"
+                for pw in (st.get("parallel_workers") or []):
+                    if isinstance(pw, dict) and str(pw.get("status") or "").upper() == "RUNNING":
+                        job_title = pw.get("title") or pw.get("job_type") or "Active job"
+                        return True, f"{pw.get('lane') or lane_key}: {job_title}"
+        return False, ""
 
     try:
         import cli

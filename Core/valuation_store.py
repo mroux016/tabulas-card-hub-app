@@ -661,6 +661,8 @@ def _build_copy_entry(
     card_key: str,
     overrides_norm: dict[str, Any],
     history_norm: dict[str, Any],
+    *,
+    include_history: bool = True,
 ) -> dict[str, Any]:
     sku = _get_first(rec, ("SKU", "sku"))
     graded = is_card_graded(rec)
@@ -732,23 +734,26 @@ def _build_copy_entry(
     back_file = _get_first(rec, ("Back_File", "back_file"))
     corners_file = _get_first(rec, ("Corners_File", "corners_file"))
 
-    saved_hist = _collect_history_entries(history_norm, sku, card_key)
-    if saved_hist:
-        copy_history = saved_hist
+    if include_history:
+        saved_hist = _collect_history_entries(history_norm, sku, card_key)
+        if saved_hist:
+            copy_history = saved_hist
+        else:
+            copy_history = [
+                {
+                    "timestamp": _get_first(rec, ("Date_Added", "date_added")) or _now_iso(),
+                    "raw_value": raw_value,
+                    "psa_value": psa_value,
+                    "bgs_value": bgs_value,
+                    "active_value": active_value,
+                    "value_kind": value_kind,
+                    "source": value_source,
+                    "grade_label": est_grade,
+                    "note": "Baseline",
+                }
+            ]
     else:
-        copy_history = [
-            {
-                "timestamp": _get_first(rec, ("Date_Added", "date_added")) or _now_iso(),
-                "raw_value": raw_value,
-                "psa_value": psa_value,
-                "bgs_value": bgs_value,
-                "active_value": active_value,
-                "value_kind": value_kind,
-                "source": value_source,
-                "grade_label": est_grade,
-                "note": "Baseline",
-            }
-        ]
+        copy_history = []
 
     return {
         "sku": sku,
@@ -801,16 +806,27 @@ def _group_inventory_cards(
     inventory_records: list[dict[str, Any]],
     overrides: Optional[dict[str, Any]] = None,
     history: Optional[dict[str, Any]] = None,
+    *,
+    include_history: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     overrides_norm = _normalize_overrides_payload(overrides if overrides is not None else load_valuation_overrides())
-    history_norm = _normalize_history_payload(history if history is not None else load_valuation_history())
+    if include_history:
+        history_norm = _normalize_history_payload(history if history is not None else load_valuation_history())
+    else:
+        history_norm = {"by_sku": {}, "by_card_key": {}}
 
     groups: dict[str, dict[str, Any]] = {}
     for rec in inventory_records or []:
         if not isinstance(rec, Mapping):
             continue
         card_key = build_values_card_key(rec)
-        copy_entry = _build_copy_entry(rec, card_key, overrides_norm, history_norm)
+        copy_entry = _build_copy_entry(
+            rec,
+            card_key,
+            overrides_norm,
+            history_norm,
+            include_history=include_history,
+        )
         if card_key not in groups:
             groups[card_key] = {
                 "card_key": card_key,
@@ -891,7 +907,12 @@ def build_values_comps_list(
     `has_unallocated_siblings`, applies valuation overrides, identifies the
     highest-value copy, and returns summary rows for the Values & Comps list view.
     """
-    rows, _ = _group_inventory_cards(inventory_records, overrides=overrides, history=history)
+    rows, _ = _group_inventory_cards(
+        inventory_records,
+        overrides=overrides,
+        history=history,
+        include_history=False,
+    )
     return rows
 
 
@@ -1452,10 +1473,18 @@ def _connect_valuation_cache(
 ) -> Iterator[sqlite3.Connection]:
     target = get_valuation_cache_db_path(db_path)
     if read_only:
-        conn = sqlite3.connect(str(target), timeout=30.0)
+        conn = None
+        if target.is_file():
+            try:
+                ro_uri = f"file:{target.resolve().as_posix()}?mode=ro"
+                conn = sqlite3.connect(ro_uri, uri=True, timeout=3.0)
+            except sqlite3.OperationalError:
+                conn = None
+        if conn is None:
+            conn = sqlite3.connect(str(target), timeout=3.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA busy_timeout=2000;")
             conn.execute("PRAGMA query_only=ON;")
             yield conn
         finally:

@@ -718,12 +718,10 @@ def _app_mode() -> str:
         return "prod"
 
 
-def run_full_health(force: bool = False) -> dict[str, Any]:
-    """C1 payload. 30 s in-memory cache (`force=True` bypasses); network probes keep their own 15-min cache."""
-    with _LOCK:
-        cached = _FULL_CACHE.get("data")
-        if not force and cached is not None and (time.time() - float(_FULL_CACHE.get("ts") or 0.0)) < FULL_CACHE_TTL_S:
-            return dict(cached)
+_FULL_REFRESH_IN_FLIGHT = False
+
+
+def _refresh_full_health_sync() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     for cid in CHECK_IDS:
         if cid in BACKGROUND_CHECK_IDS:
@@ -746,6 +744,34 @@ def run_full_health(force: bool = False) -> dict[str, Any]:
     with _LOCK:
         _FULL_CACHE["ts"] = time.time()
         _FULL_CACHE["data"] = payload
+    return payload
+
+
+def run_full_health(force: bool = False) -> dict[str, Any]:
+    """C1 payload. 30 s in-memory cache with non-blocking stale-while-revalidate refresh."""
+    global _FULL_REFRESH_IN_FLIGHT
+    with _LOCK:
+        cached = _FULL_CACHE.get("data")
+        age = time.time() - float(_FULL_CACHE.get("ts") or 0.0)
+        if not force and cached is not None:
+            if age < FULL_CACHE_TTL_S:
+                return dict(cached)
+            if not _FULL_REFRESH_IN_FLIGHT:
+                _FULL_REFRESH_IN_FLIGHT = True
+
+                def _bg_refresh() -> None:
+                    global _FULL_REFRESH_IN_FLIGHT
+                    try:
+                        _refresh_full_health_sync()
+                    except Exception:
+                        pass
+                    finally:
+                        with _LOCK:
+                            _FULL_REFRESH_IN_FLIGHT = False
+
+                threading.Thread(target=_bg_refresh, name="tabulas-health-swr", daemon=True).start()
+            return dict(cached)
+    payload = _refresh_full_health_sync()
     return dict(payload)
 
 
@@ -1107,7 +1133,7 @@ def any_prod_job_running(cli_mod: Any = None) -> bool:
 # ==============================================================================
 # C3 — SANDBOX STATUS / TOGGLE
 # ==============================================================================
-def sandbox_status(cli_mod: Any = None) -> dict[str, Any]:
+def sandbox_status(cli_mod: Any = None, cached_lanes: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     c = _cfg()
     desired = str(c.get_app_mode())
     active = bool(getattr(c, "SANDBOX_ACTIVE_AT_IMPORT", False))
@@ -1121,6 +1147,20 @@ def sandbox_status(cli_mod: Any = None) -> dict[str, Any]:
     inv_file = str(c.get_live_inventory_file()) if hasattr(c, "get_live_inventory_file") else str(getattr(c, "INVENTORY_FILE", ""))
     in_scans = str(c.get_live_input_path()) if hasattr(c, "get_live_input_path") else str(getattr(c, "INPUT_PATH", ""))
     batches_d = str(c.get_live_batches_dir()) if hasattr(c, "get_live_batches_dir") else str(getattr(c, "BATCHES_DIR", ""))
+    if active:
+        prod_running = False
+    elif isinstance(cached_lanes, dict):
+        lanes_map = cached_lanes.get("lanes") if isinstance(cached_lanes.get("lanes"), dict) else cached_lanes
+        prod_running = any(
+            (isinstance(st, dict) and str(st.get("status") or "").upper() == "RUNNING")
+            or any(
+                isinstance(pw, dict) and str(pw.get("status") or "").upper() == "RUNNING"
+                for pw in ((st.get("parallel_workers") or []) if isinstance(st, dict) else [])
+            )
+            for st in (lanes_map or {}).values()
+        )
+    else:
+        prod_running = any_prod_job_running(cli_mod)
     return {
         "ok": True,
         "app_mode": "sandbox" if active else "prod",
@@ -1139,7 +1179,7 @@ def sandbox_status(cli_mod: Any = None) -> dict[str, Any]:
         "batches_dir": batches_d,
         "inventory_file": inv_file,
         "seeded": bool(c.is_sandbox_seeded(sb_root)),
-        "prod_job_running": (not active) and any_prod_job_running(cli_mod),
+        "prod_job_running": prod_running,
         "restart_required": (desired == "sandbox") != active,
         "env_override": str(os.environ.get("APP_MODE") or "").strip().lower() or None,
     }

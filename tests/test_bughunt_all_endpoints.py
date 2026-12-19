@@ -73,9 +73,10 @@ def extract_all_server_routes() -> dict[str, set[str]]:
         "_do_get_inner": "GET",
         "_do_post_inner": "POST",
         "_do_put_inner": "PUT",
+        "_do_patch_inner": "PATCH",
         "_do_delete_inner": "DELETE",
     }
-    routes: dict[str, set[str]] = {"GET": set(), "POST": set(), "PUT": set(), "DELETE": set()}
+    routes: dict[str, set[str]] = {"GET": set(), "POST": set(), "PUT": set(), "PATCH": set(), "DELETE": set()}
 
     route_cond_re = re.compile(r"\broute\b\s*(?:==|!=|\bin\b|\.startswith\()")
     lit_re = re.compile(r"""(['"])(/(?:api|static|index\.html|favicon\.ico)[^'"{}]*)\1""")
@@ -1305,7 +1306,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     assert len(extracted["PUT"]) >= 3
     assert len(extracted["DELETE"]) >= 5
 
-    exercised: dict[str, list[str]] = {"GET": [], "POST": [], "PUT": [], "DELETE": []}
+    exercised: dict[str, list[str]] = {"GET": [], "POST": [], "PUT": [], "PATCH": [], "DELETE": []}
     unexpected_500s: list[tuple[str, str, int, Any]] = []
 
     def hit(method: str, path: str, payload: Any = None, **kw: Any) -> tuple[int, Any]:
@@ -1489,6 +1490,11 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     # Inventory & Batch routes (non-destructive / dry-run / isolated temp copies)
     cur_inv = core_database.load_inventory_df().to_dict(orient="records")
     hit("POST", "/api/inventory", cur_inv)
+    hit("POST", "/api/inventory/patch-batch", {"patches": [{"sku": "1000001", "updates": {"Hold_Tag": "For Sale"}}], "manual_subset_override": True})
+    st_patch_ok, _ = hit("PATCH", "/api/inventory/1000001", {"updates": {"Hold_Tag": "For Sale"}, "manual_subset_override": True})
+    assert st_patch_ok == 200
+    st_patch_404, _ = hit("PATCH", "/api/inventory/NON_EXISTENT_SKU_999999", {"updates": {"Hold_Tag": "For Sale"}})
+    assert st_patch_404 == 404
     hit("POST", "/api/inventory/delete", {"skus": ["NON_EXISTENT_SKU"], "deleteCardImages": False})
     hit("POST", "/api/inventory/backfill-stage2", {})
     hit("POST", "/api/inventory/reprocess", {"skus": ["1000001"]})

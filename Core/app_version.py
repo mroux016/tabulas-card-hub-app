@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.30.0-beta.12"
-DEFAULT_FALLBACK_DATE = "2026-12-17"
+DEFAULT_FALLBACK_VERSION = "0.30.0-beta.13"
+DEFAULT_FALLBACK_DATE = "2026-12-18"
 DEFAULT_FALLBACK_TITLE = (
-    "Fast O(1) Inventory Save & Async Audit/Cleanup Workspaces, eBay Browse Quota & Tier-1 403 Hardening, Inventory Column Layout Fix, and Valuation Job Queueing"
+    "Single-SKU PATCH & Scoped Lock-Free File Sync, Variation-Suffix Matching & Zero Silent Subset Overwrites, Cached/Paginated Values & Comps, and Memoized UI Polling"
 )
 
 _PRE_STAGE_RANKS = {

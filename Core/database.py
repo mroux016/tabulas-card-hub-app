@@ -957,6 +957,36 @@ def _load_set_checklist_df_for_attrs(set_name: str, checklist_df: Optional[pd.Da
     return pd.DataFrame()
 
 
+_CARD_NUM_VAR_SUFFIX_RE = re.compile(r"^(.+?\d)[a-z]$")
+
+
+def base_card_number_key(card_num: Any) -> str:
+    """
+    Canonical lowercase base stem for variation-suffixed card numbers:
+      - `90AS-8a` -> `90as8`
+      - `90AS-8b` -> `90as8`
+      - `90AS-8`  -> `90as8`
+      - `T90`     -> `t90`
+      - `90AS-80` -> `90as80`
+    """
+    cn_n = norm(str(card_num or "").strip().lstrip("#")).lower()
+    if not cn_n:
+        return ""
+    m = _CARD_NUM_VAR_SUFFIX_RE.match(cn_n)
+    return m.group(1) if m else cn_n
+
+
+def expand_card_number_variants(card_num: Any) -> tuple[str, ...]:
+    """Returns deduplicated lowercase `(exact_norm, base_stem)` keys (exact first)."""
+    cn_n = norm(str(card_num or "").strip().lstrip("#")).lower()
+    if not cn_n:
+        return ()
+    stem = base_card_number_key(cn_n)
+    if stem and stem != cn_n:
+        return (cn_n, stem)
+    return (cn_n,)
+
+
 def resolve_checklist_attributes(
     set_name: str,
     card_number: str,
@@ -966,9 +996,10 @@ def resolve_checklist_attributes(
 ) -> dict[str, Any]:
     """
     Card-Number-First Checklist Attribute Resolver:
-    Anchors on `(Set, Card_Number)` first, validates whether `subset_parallel` exists for that
-    `Card_Number` (correcting invalid subsets such as `#ICE-18` -> `2025 Stadium Club In Case of Emergency`
-    or `#BDC-77` -> `Chrome`), and derives canonical attributes strictly from the matched checklist row.
+    Anchors on `(Set, Card_Number)` first (including letter-suffixed variation siblings such as
+    `90AS-8` <-> `90AS-8a`/`90AS-8b` with exact matches at highest priority), validates whether
+    `subset_parallel` exists for that `Card_Number`, and derives canonical attributes strictly
+    from the matched checklist row.
     """
     clean_set = normalize_set_name(set_name)
     clean_cnum = str(card_number or "").strip().lstrip("#")
@@ -1004,6 +1035,19 @@ def resolve_checklist_attributes(
     if exact_cnum.empty:
         n_cnum = norm(clean_cnum)
         exact_cnum = set_slice[cnum_series.map(norm) == n_cnum]
+
+    # Include variation-stem siblings (e.g. 90AS-8 <-> 90AS-8a / 90AS-8b), keeping exact rows first
+    base_key = base_card_number_key(clean_cnum)
+    if base_key:
+        var_siblings = set_slice[cnum_series.map(base_card_number_key) == base_key]
+        if not var_siblings.empty:
+            if exact_cnum.empty:
+                exact_cnum = var_siblings
+            else:
+                extra_siblings = var_siblings[~var_siblings.index.isin(exact_cnum.index)]
+                if not extra_siblings.empty:
+                    exact_cnum = pd.concat([exact_cnum, extra_siblings])
+
     if exact_cnum.empty:
         return empty_out
 
@@ -1100,13 +1144,18 @@ def sync_card_attributes_with_checklist(
     *,
     checklist_df: Optional[pd.DataFrame] = None,
     confirm_deviation: bool = False,
+    manual_subset_override: bool = False,
     override_note: str = "",
 ) -> dict[str, Any]:
     """
     Synchronizes a card row's attributes with checklist truth:
-    - When `Set`, `Card Number`, or `Subset` changes (unless `confirm_deviation=True`),
-      automatically resets & syncs `Subset` (if invalid), `Is_Auto`, `Auto_Type`,
-      `Is_Relic`, `Relic_Type`, `Is_Rookie`, `Print Run`, `Attributes`, and clears `Manual_Attr_Override`.
+    - When `Set`, `Card Number`, or `Subset` changes (unless `confirm_deviation=True`):
+      * If the requested `Subset` matches a checklist row (including variation-stem siblings),
+        automatically syncs `Is_Auto`, `Auto_Type`, `Is_Relic`, `Relic_Type`, `Is_Rookie`,
+        `Print Run`, `Attributes`, and clears `Manual_Attr_Override`.
+      * NEVER silently overwrites a user-chosen/custom `Subset` with an unrelated checklist
+        parallel (e.g. snapping `'Base'` to `'...All Stars Pink'`). Instead preserves the
+        user's `Subset` verbatim and returns a non-blocking `subset_warning`.
     - When attribute fields contradict checklist truth without `confirm_deviation`,
       returns `requires_deviation_confirm=True` with `deviations`.
     """
@@ -1126,11 +1175,26 @@ def sync_card_attributes_with_checklist(
     if not chk.get("found"):
         return {"row": out, "checklist_attrs": chk, "deviations": [], "requires_deviation_confirm": False}
 
+    # NEVER silently overwrite a user-selected or custom Subset that is absent from this card number's checklist rows
+    if chk.get("subset_corrected"):
+        warn_msg = (
+            f"Subset '{sub_s}' not found in checklist for #{cnum_s} — "
+            "saved as custom/manual override"
+        )
+        out["Subset"] = sub_s
+        if "Subset_Parallel" in out:
+            out["Subset_Parallel"] = sub_s
+        if id_changed or manual_subset_override or confirm_deviation:
+            return {
+                "row": out,
+                "checklist_attrs": chk,
+                "deviations": [],
+                "requires_deviation_confirm": False,
+                "synced_from_checklist": False,
+                "subset_warning": warn_msg,
+            }
+
     if id_changed and not confirm_deviation:
-        if chk.get("subset_corrected"):
-            out["Subset"] = chk["subset_parallel"]
-            if "Subset_Parallel" in out:
-                out["Subset_Parallel"] = chk["subset_parallel"]
         out["Is_Auto"] = "True" if chk["Is_Auto"] else "False"
         out["Auto_Type"] = chk["Auto_Type"]
         out["Is_Relic"] = "True" if chk["Is_Relic"] else "False"
@@ -1169,6 +1233,7 @@ def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame
     clean_set = normalize_set_name(set_name)
     by_cnum_lower: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_cnum_norm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_cnum_base: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_cnum_sub_exact: dict[tuple[str, str], dict[str, Any]] = {}
     by_cnum_sub_canon: dict[tuple[str, str], dict[str, Any]] = {}
     derived_cache: dict[int, dict[str, Any]] = {}
@@ -1180,12 +1245,15 @@ def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame
         sub_raw = str(rec.get("Subset") or rec.get("Subset_Parallel") or "Base").strip() or "Base"
         c_low = cnum_raw.lower()
         c_n = norm(cnum_raw)
+        c_base = base_card_number_key(cnum_raw)
         rec_copy = dict(rec)
         rec_copy["_sub_resolved"] = sub_raw
         rec_copy["_pr_fmt"] = format_print_run(rec.get("Print Run") or rec.get("Print_Run") or "")
         by_cnum_lower[c_low].append(rec_copy)
         if c_n:
             by_cnum_norm[c_n].append(rec_copy)
+        if c_base:
+            by_cnum_base[c_base].append(rec_copy)
         sk_ex = (c_low, sub_raw.lower())
         if sk_ex not in by_cnum_sub_exact:
             by_cnum_sub_exact[sk_ex] = rec_copy
@@ -1197,6 +1265,7 @@ def _build_set_checklist_attr_index(set_name: str, set_df: Optional[pd.DataFrame
         "set_name": clean_set,
         "by_cnum_lower": by_cnum_lower,
         "by_cnum_norm": by_cnum_norm,
+        "by_cnum_base": by_cnum_base,
         "by_cnum_sub_exact": by_cnum_sub_exact,
         "by_cnum_sub_canon": by_cnum_sub_canon,
         "derived_cache": derived_cache,
@@ -1213,9 +1282,18 @@ def _resolve_from_set_index(
     if idx_obj is None or not clean_cnum:
         return {"found": False}
     c_low = clean_cnum.lower()
-    matches = idx_obj["by_cnum_lower"].get(c_low)
-    if not matches:
-        matches = idx_obj["by_cnum_norm"].get(norm(clean_cnum))
+    exact_matches = list(idx_obj["by_cnum_lower"].get(c_low) or [])
+    if not exact_matches:
+        exact_matches = list(idx_obj["by_cnum_norm"].get(norm(clean_cnum)) or [])
+    c_base = base_card_number_key(clean_cnum)
+    base_matches = list((idx_obj.get("by_cnum_base") or {}).get(c_base) or []) if c_base else []
+    if not exact_matches:
+        matches = base_matches
+    elif base_matches:
+        seen_ids = {id(m) for m in exact_matches}
+        matches = exact_matches + [m for m in base_matches if id(m) not in seen_ids]
+    else:
+        matches = exact_matches
     if not matches:
         return {"found": False}
 
@@ -3343,6 +3421,155 @@ def sync_inventory_copy_numbers_and_files(
                 except Exception:
                     pass
             raise
+
+
+def rename_scoped_inventory_card_files(
+    rename_specs: list[dict[str, Any]],
+) -> tuple[int, dict[str, dict[str, str]]]:
+    """
+    O(K) lock-free scoped image rename helper for single-SKU and small batch edits.
+    NEVER calls `_index_reviewed_cards_by_sku()` or `rglob("*")` across the full
+    `_My_Collection` directory tree — looks up ONLY each target SKU's known filenames
+    inside its `old_set` / `new_set` subfolder.
+
+    Returns `(renamed_count, path_updates_by_sku)` where each entry in
+    `path_updates_by_sku[sku]` contains only the updated filename columns
+    (`Front_File`, `Back_File`, `Corners_File`, and/or `Matched_Template_Front`,
+    `Matched_Template_Back`).
+    """
+    if not rename_specs:
+        return 0, {}
+    ensure_directories()
+    renamed_count = 0
+    path_updates: dict[str, dict[str, str]] = {}
+
+    for spec in rename_specs:
+        if not isinstance(spec, dict):
+            continue
+        sku_str = str(spec.get("sku") or "").strip()
+        if not sku_str:
+            continue
+        old_set = normalize_set_name(spec.get("old_set") or spec.get("new_set") or "") or "Unknown_Set"
+        new_set = normalize_set_name(spec.get("new_set") or old_set) or "Unknown_Set"
+        sub_name = str(spec.get("subset") or "Base").strip() or "Base"
+        cnum_str = str(spec.get("card_number") or "0").strip().lstrip("#") or "0"
+        player_name = str(spec.get("player") or "Unknown Player").strip() or "Unknown Player"
+
+        old_f_raw = str(spec.get("front_file") or "").strip()
+        old_b_raw = str(spec.get("back_file") or "").strip()
+        old_c_raw = str(spec.get("corners_file") or "").strip()
+        old_f = old_f_raw if _file_allowed_for_sku(old_f_raw, sku_str) else ""
+        old_b = old_b_raw if _file_allowed_for_sku(old_b_raw, sku_str) else ""
+        old_c = old_c_raw if _file_allowed_for_sku(old_c_raw, sku_str) else ""
+
+        updates_for_sku: dict[str, str] = {}
+        if old_f_raw and not old_f:
+            updates_for_sku["Front_File"] = ""
+        if old_b_raw and not old_b:
+            updates_for_sku["Back_File"] = ""
+        if old_c_raw and not old_c:
+            updates_for_sku["Corners_File"] = ""
+
+        # Refresh matched template refs on identity change
+        if spec.get("identity_changed"):
+            try:
+                tmpl_ref = resolve_template_reference_paths(new_set, sub_name, cnum_str)
+                updates_for_sku["Matched_Template_Front"] = str(tmpl_ref.get("front_rel") or "")
+                updates_for_sku["Matched_Template_Back"] = str(tmpl_ref.get("back_rel") or "")
+            except Exception:
+                pass
+
+        if not (old_f or old_b or old_c):
+            if updates_for_sku:
+                path_updates[sku_str] = updates_for_sku
+            continue
+
+        candidate_dirs: list[Path] = []
+        seen_dirs: set[str] = set()
+        for sn in (old_set, new_set):
+            d_cand = REVIEWED_CARDS_DIR / sanitize_filename_part(sn)
+            dk = os.path.normcase(str(d_cand))
+            if dk not in seen_dirs:
+                seen_dirs.add(dk)
+                candidate_dirs.append(d_cand)
+
+        def _find_known_file(fname: str) -> Optional[Path]:
+            if not fname or not _file_allowed_for_sku(fname, sku_str):
+                return None
+            for cd in candidate_dirs:
+                p = cd / fname
+                if p.is_file():
+                    return p
+            return None
+
+        src_f = _find_known_file(old_f)
+        src_b = _find_known_file(old_b)
+        src_c = _find_known_file(old_c)
+
+        f_ext = _extract_card_image_ext(src_f.name if src_f is not None else old_f)
+        b_ext = _extract_card_image_ext(src_b.name if src_b is not None else (old_b or f_ext))
+        new_f, new_b, new_c = build_card_image_filenames(
+            new_set, sub_name, cnum_str, player_name, sku_str, ext=f_ext
+        )
+        if b_ext != f_ext:
+            _, new_b, _ = build_card_image_filenames(
+                new_set, sub_name, cnum_str, player_name, sku_str, ext=b_ext
+            )
+        target_set_dir = REVIEWED_CARDS_DIR / sanitize_filename_part(new_set)
+
+        card_renamed = False
+        for src_path, new_fname, side_tag, col_name, old_val in (
+            (src_f, new_f, "F", "Front_File", old_f),
+            (src_b, new_b, "B", "Back_File", old_b),
+            (src_c, new_c, "C", "Corners_File", old_c),
+        ):
+            if src_path is not None and src_path.exists():
+                if not _file_allowed_for_sku(src_path.name, sku_str):
+                    continue
+                target_set_dir.mkdir(parents=True, exist_ok=True)
+                if os.name == "nt" and target_set_dir.name != src_path.parent.name and target_set_dir.name.lower() == src_path.parent.name.lower():
+                    try:
+                        case_safe_rename_path(src_path.parent, target_set_dir)
+                    except OSError:
+                        pass
+                dst_path = target_set_dir / new_fname
+                needs_move = (src_path.resolve() != dst_path.resolve()) or (src_path.name != dst_path.name)
+                if needs_move:
+                    moved_ok = False
+                    if os.name == "nt" and src_path.parent.resolve() == dst_path.parent.resolve() and src_path.name.lower() == dst_path.name.lower():
+                        try:
+                            moved_ok = case_safe_rename_path(src_path, dst_path)
+                        except OSError:
+                            moved_ok = False
+                    else:
+                        moved_ok = _safe_move_file(src_path, dst_path)
+                    if moved_ok:
+                        card_renamed = True
+                        if side_tag in ("F", "B"):
+                            try:
+                                _carry_raw_original_image(
+                                    src_path.parent,
+                                    src_path.name,
+                                    target_set_dir,
+                                    new_fname,
+                                    move_file=True,
+                                )
+                            except Exception:
+                                pass
+                        updates_for_sku[col_name] = new_fname
+            elif old_val and ((not is_card_graded(spec)) if side_tag == "C" else True):
+                if old_val != new_fname:
+                    updates_for_sku[col_name] = new_fname
+
+        if is_card_graded(spec) and old_c:
+            updates_for_sku["Corners_File"] = ""
+
+        if card_renamed:
+            renamed_count += 1
+        if updates_for_sku:
+            path_updates[sku_str] = updates_for_sku
+
+    return renamed_count, path_updates
 
 
 def _sync_inventory_copy_numbers_and_files_inner(

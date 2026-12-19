@@ -36,6 +36,8 @@ from Core.config import (
 from Core.database import (
     _is_card_image_file,
     assign_missing_skus,
+    base_card_number_key,
+    expand_card_number_variants,
     lookup_card_details,
     normalize_set_name,
     resolve_manual_override_subset,
@@ -3431,6 +3433,7 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
             "by_cn_prefix": {},
             "by_player_token": {},
             "exact_rows_by_cn": {},
+            "rows_by_base_cn": {},
             "all_roots_options": {},
             "cid_by_key": {},
             "has_row_by_key": set(),
@@ -3466,6 +3469,7 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
     exact_rows_by_cn: dict[str, list[dict[str, str]]] = {}
+    rows_by_base_cn: dict[str, list[dict[str, str]]] = {}
     all_roots_options: dict[str, tuple[bool, list[tuple[str, str]]]] = {}
     cid_by_key: dict[tuple[str, str], str] = {}
     has_row_by_key: set[tuple[str, str]] = set()
@@ -3521,7 +3525,7 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
                 ram_tax_memo[tmk] = cached_t
             fam_s, tier_s = cached_t
         if cn_norm:
-            exact_rows_by_cn.setdefault(cn_norm, []).append({
+            row_entry = {
                 "set": row_set_s,
                 "card_number": cn,
                 "player": plr,
@@ -3536,7 +3540,11 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
                 "tcdb_cid": cid_norm,
                 "subset_family": fam_s,
                 "subset_tier": tier_s,
-            })
+            }
+            exact_rows_by_cn.setdefault(cn_norm, []).append(row_entry)
+            cn_base = base_card_number_key(cn)
+            if cn_base:
+                rows_by_base_cn.setdefault(cn_base, []).append(row_entry)
             has_row_by_key.add((cn_norm, sub_ck))
             has_row_by_key.add((cn_norm, raw_sub_ck))
             if cid_norm:
@@ -3640,6 +3648,7 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
         "by_cn_prefix": by_cn_prefix,
         "by_player_token": by_player_token,
         "exact_rows_by_cn": exact_rows_by_cn,
+        "rows_by_base_cn": rows_by_base_cn,
         "all_roots_options": all_roots_options,
         "cid_by_key": cid_by_key,
         "has_row_by_key": has_row_by_key,
@@ -3648,12 +3657,40 @@ def _build_set_checklist_ram_index(set_df, set_name: str = "") -> dict[str, Any]
     }
 
 
+def _collect_rows_for_card_number(
+    idx: dict[str, Any],
+    card_num: str,
+) -> list[dict[str, Any]]:
+    """Returns exact card-number rows first, plus variation-stem siblings (e.g. 90AS-8 <-> 90AS-8a/b)."""
+    cn_clean = str(card_num or "").strip().lstrip("#")
+    if not cn_clean or not idx or idx.get("empty"):
+        return []
+    cn_norm = norm(cn_clean)
+    exact_rows = list((idx.get("exact_rows_by_cn") or {}).get(cn_norm) or [])
+    cn_base = base_card_number_key(cn_clean)
+    base_rows = list((idx.get("rows_by_base_cn") or {}).get(cn_base) or []) if cn_base else []
+    if not exact_rows:
+        return base_rows
+    if not base_rows:
+        return exact_rows
+    out = list(exact_rows)
+    seen_ids = {id(r) for r in exact_rows}
+    for r in base_rows:
+        if id(r) not in seen_ids:
+            seen_ids.add(id(r))
+            out.append(r)
+    return out
+
+
+_SET_CHECKLIST_INDEX_CACHE = _CHECKLIST_RAM_INDEX_CACHE
+
+
 def get_or_build_checklist_ram_index(
     set_df,
     set_name: str = "",
     mtime_ns: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Returns an mtime_ns-cached RAM checklist index for sub-3ms lookups."""
+    """Returns an mtime_ns-cached RAM checklist index for sub-3ms lookups (single-flight per cold key)."""
     norm_s = normalize_set_name(set_name) if set_name else ""
     cache_key = f"set::{norm_s.lower()}" if norm_s else "__master__"
     version_tok: Any = (
@@ -3666,10 +3703,15 @@ def get_or_build_checklist_ram_index(
         if cached is not None and cached[0] == version_tok:
             return cached[1]
 
-    built = _build_set_checklist_ram_index(set_df, set_name=norm_s)
-    with _CHECKLIST_RAM_INDEX_LOCK:
-        _CHECKLIST_RAM_INDEX_CACHE[cache_key] = (version_tok, built)
-    return built
+    with _get_singleflight_lock("ram_idx", (cache_key, version_tok)):
+        with _CHECKLIST_RAM_INDEX_LOCK:
+            cached = _CHECKLIST_RAM_INDEX_CACHE.get(cache_key)
+            if cached is not None and cached[0] == version_tok:
+                return cached[1]
+        built = _build_set_checklist_ram_index(set_df, set_name=norm_s)
+        with _CHECKLIST_RAM_INDEX_LOCK:
+            _CHECKLIST_RAM_INDEX_CACHE[cache_key] = (version_tok, built)
+        return built
 
 
 def _resolve_exact_card_from_ram_index(
@@ -3690,8 +3732,7 @@ def _resolve_exact_card_from_ram_index(
     if not clean_cnum or idx.get("empty"):
         return default_out
 
-    cn_n = norm(clean_cnum)
-    rows = idx["exact_rows_by_cn"].get(cn_n, [])
+    rows = _collect_rows_for_card_number(idx, clean_cnum)
     if not rows:
         return default_out
 
@@ -3860,7 +3901,7 @@ def fast_parallel_options(
     )
 
     cn_norm = norm(cn_clean)
-    matched_rows = idx["exact_rows_by_cn"].get(cn_norm, []) if cn_norm else []
+    matched_rows = _collect_rows_for_card_number(idx, cn_clean) if cn_norm else []
     if matched_rows:
         if plr_clean:
             plr_low = plr_clean.lower()
@@ -7122,6 +7163,9 @@ def _build_cid_index_from_raw_rows(
     root_by_sub_cnum: dict[tuple[str, str], str] = {}
     subset_taxonomy: dict[str, dict[str, Any]] = {}
     rows_by_cnum: dict[str, list[dict[str, Any]]] = {}
+    rows_by_base_cnum: dict[str, list[dict[str, Any]]] = {}
+    subsets_by_base_cnum: dict[str, list[str]] = {}
+    subsets_by_base_cnum_seen: dict[str, set[str]] = {}
     decomp_cache: dict[tuple[str, str], tuple[str, str, bool, str]] = {}
     tax_memo: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
 
@@ -7200,18 +7244,24 @@ def _build_cid_index_from_raw_rows(
             if eff_sub not in cn_seen:
                 cn_seen.add(eff_sub)
                 subsets_by_cnum.setdefault(cn_norm, []).append(eff_sub)
-            rows_by_cnum.setdefault(cn_norm, []).append(
-                {
-                    "subset": eff_sub,
-                    "raw_subset": sub_s,
-                    "card_number": cn,
-                    "player": plr,
-                    "print_run": pr_s,
-                    "attributes": attr_s,
-                    "subset_family": sub_fam,
-                    "subset_tier": sub_tier,
-                }
-            )
+            c_rec_idx = {
+                "subset": eff_sub,
+                "raw_subset": sub_s,
+                "card_number": cn,
+                "player": plr,
+                "print_run": pr_s,
+                "attributes": attr_s,
+                "subset_family": sub_fam,
+                "subset_tier": sub_tier,
+            }
+            rows_by_cnum.setdefault(cn_norm, []).append(c_rec_idx)
+            cn_base = base_card_number_key(cn)
+            if cn_base:
+                bn_seen = subsets_by_base_cnum_seen.setdefault(cn_base, set())
+                if eff_sub not in bn_seen:
+                    bn_seen.add(eff_sub)
+                    subsets_by_base_cnum.setdefault(cn_base, []).append(eff_sub)
+                rows_by_base_cnum.setdefault(cn_base, []).append(c_rec_idx)
             has_row_sub_cnum.add((eff_canon, cn_norm))
             has_row_sub_cnum.add((raw_canon, cn_norm))
             root_by_sub_cnum.setdefault((eff_canon, cn_norm), sub_fam or root_key)
@@ -7242,6 +7292,7 @@ def _build_cid_index_from_raw_rows(
         "set_name": set_clean,
         "subsets": subsets_order,
         "subsets_by_cnum": subsets_by_cnum,
+        "subsets_by_base_cnum": subsets_by_base_cnum,
         "cid_by_sub_cnum": cid_by_sub_cnum,
         "has_row_sub_cnum": has_row_sub_cnum,
         "row_by_cid": row_by_cid,
@@ -7250,6 +7301,7 @@ def _build_cid_index_from_raw_rows(
         "root_by_sub_cnum": root_by_sub_cnum,
         "subset_taxonomy": subset_taxonomy,
         "rows_by_cnum": rows_by_cnum,
+        "rows_by_base_cnum": rows_by_base_cnum,
         "base_cnums": base_cnums,
         "known_insert_roots": known_roots,
     }
@@ -8269,7 +8321,12 @@ def resolve_card_parallels_map(
             seen_sub_low.add(kl)
             candidate_subsets.append(s_c)
 
-    cnum_subs = (cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or [] if target_cnum_norm else []
+    target_base_norm = base_card_number_key(clean_cn)
+    cnum_subs = list((cid_idx.get("subsets_by_cnum") or {}).get(target_cnum_norm) or []) if target_cnum_norm else []
+    if target_base_norm:
+        for s_b in (cid_idx.get("subsets_by_base_cnum") or {}).get(target_base_norm) or []:
+            if s_b not in cnum_subs:
+                cnum_subs.append(s_b)
     if cnum_subs:
         for s_c in cnum_subs:
             _add_sub(s_c)
@@ -8491,6 +8548,7 @@ def resolve_quick_base(
     set_clean = normalize_set_name(str(set_name or "").strip())
     cn_clean = str(card_number or "").strip().lstrip("#")
     cn_norm = norm(cn_clean)
+    cn_base = base_card_number_key(cn_clean)
     sub_clean = str(current_subset or "").strip() or "Base"
 
     norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
@@ -8508,11 +8566,24 @@ def resolve_quick_base(
             all_subs.append(r["subset"])
             if r["cnum_norm"] and (canonical_subset_key(r["subset"], set_clean) == "BASE" or r.get("subset_tier") == 0):
                 base_cnums.add(r["cnum_norm"])
-            if not cn_norm or not r["cnum_norm"] or r["cnum_norm"] == cn_norm:
+            if (
+                not cn_norm
+                or not r["cnum_norm"]
+                or r["cnum_norm"] == cn_norm
+                or (cn_base and base_card_number_key(r["cnum_norm"]) == cn_base)
+            ):
                 card_rows.append(r)
     elif isinstance(cid_idx, dict) and not cid_idx.get("empty"):
         base_cnums = set(cid_idx.get("base_cnums") or set())
-        card_rows = list((cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or [])
+        exact_cr = list((cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or [])
+        base_cr = list((cid_idx.get("rows_by_base_cnum") or {}).get(cn_base) or []) if cn_base else []
+        if not exact_cr:
+            card_rows = base_cr
+        elif base_cr:
+            seen_cr = {id(x) for x in exact_cr}
+            card_rows = exact_cr + [x for x in base_cr if id(x) not in seen_cr]
+        else:
+            card_rows = exact_cr
         if "known_insert_roots" in cid_idx:
             known_roots = set(cid_idx.get("known_insert_roots") or set())
         else:
@@ -8559,6 +8630,41 @@ def resolve_quick_base(
         )
         sub_family = str(tax["subset_family"])
         sub_tier = int(tax["subset_tier"])
+
+    # Resolve insert-only card numbers when caller passes `subset='Base'` (e.g. #90AS-8)
+    if (
+        sub_clean.strip().lower() in ("base", "base set")
+        and card_rows
+        and matched_row is None
+    ):
+        has_main_base = False
+        best_tier3 = None
+        first_insert = None
+        for r in card_rows:
+            rt_raw = r.get("subset_tier")
+            rf_raw = str(r.get("subset_family") or "").strip()
+            if rt_raw is None or not rf_raw:
+                r_tax = classify_subset_taxonomy(
+                    r["subset"],
+                    set_name=set_clean,
+                    card_numbers=[r["card_number"]] if r.get("card_number") else None,
+                    base_card_numbers=base_cnums,
+                    known_insert_roots=known_roots,
+                )
+                rt_i = int(r_tax["subset_tier"])
+                rf_raw = str(r_tax["subset_family"])
+            else:
+                rt_i = int(rt_raw)
+            if rt_i in (0, 1, 2) or canonical_subset_key(r["subset"], set_clean) == "BASE":
+                has_main_base = True
+                break
+            if rt_i == 3 and best_tier3 is None:
+                best_tier3 = (rf_raw, rt_i)
+            if first_insert is None:
+                first_insert = (rf_raw, rt_i)
+        chosen_insert_row = best_tier3 or first_insert
+        if not has_main_base and chosen_insert_row is not None:
+            sub_family, sub_tier = chosen_insert_row
 
     # Resolve target at Tier 0 (Base) or Tier 3 (Base Insert)
     if sub_family.strip().lower() == "base" or sub_tier in (0, 1, 2):
@@ -8735,6 +8841,7 @@ def build_guided_subset_options(
     set_clean = normalize_set_name(str(set_name or "").strip())
     cn_clean = str(card_number or "").strip().lstrip("#")
     cn_norm = norm(cn_clean)
+    cn_base = base_card_number_key(cn_clean)
 
     norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
     if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
@@ -8765,7 +8872,7 @@ def build_guided_subset_options(
                 base_cnums.add(r["cnum_norm"])
             if s_nm not in set_sub_meta:
                 set_sub_meta[s_nm] = dict(r)
-            if cn_norm and r["cnum_norm"] == cn_norm:
+            if cn_norm and (r["cnum_norm"] == cn_norm or (cn_base and base_card_number_key(r["cnum_norm"]) == cn_base)):
                 card_match_meta[s_nm] = dict(r)
     elif isinstance(cid_idx, dict) and not cid_idx.get("empty"):
         base_cnums = set(cid_idx.get("base_cnums") or set())
@@ -8774,7 +8881,14 @@ def build_guided_subset_options(
         for s_nm, t_info in (cid_idx.get("subset_taxonomy") or {}).items():
             set_sub_meta[s_nm] = {"subset": s_nm, **t_info}
         if cn_norm:
-            for r in (cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or []:
+            matched_cid_rows = list((cid_idx.get("rows_by_cnum") or {}).get(cn_norm) or [])
+            if cn_base:
+                seen_cr_ids = {id(x) for x in matched_cid_rows}
+                for r_b in (cid_idx.get("rows_by_base_cnum") or {}).get(cn_base) or []:
+                    if id(r_b) not in seen_cr_ids:
+                        seen_cr_ids.add(id(r_b))
+                        matched_cid_rows.append(r_b)
+            for r in matched_cid_rows:
                 s_nm = str(r.get("subset") or "").strip()
                 if s_nm:
                     _add_sub(s_nm)
