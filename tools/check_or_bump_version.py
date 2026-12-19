@@ -45,8 +45,28 @@ def _read_app_jsx_version() -> str:
     return m.group(1).strip().lstrip("vV")
 
 
-def verify_version_sync() -> tuple[bool, str]:
-    """Verifies Core/app_version.py, CHANGELOG.json[0], and App.jsx APP_VERSION all match."""
+def verify_bundle_freshness() -> tuple[bool, str]:
+    """Verifies frontend/dist/app.bundle.js exists and is newer than App.jsx and frontend/src/**."""
+    bundle_path = REPO_ROOT / "frontend" / "dist" / "app.bundle.js"
+    if not bundle_path.is_file() or bundle_path.stat().st_size == 0:
+        return False, "Missing or empty frontend/dist/app.bundle.js. Run: python tools/build_frontend.py"
+    bundle_mtime = bundle_path.stat().st_mtime
+    sources: list[Path] = []
+    if APP_JSX_PATH.is_file():
+        sources.append(APP_JSX_PATH)
+    src_dir = REPO_ROOT / "frontend" / "src"
+    if src_dir.is_dir():
+        for ext in ("*.js", "*.jsx"):
+            sources.extend(src_dir.rglob(ext))
+    stale = [p for p in sources if p.stat().st_mtime > bundle_mtime + 1e-6]
+    if stale:
+        names = ", ".join(str(p.relative_to(REPO_ROOT)).replace("\\", "/") for p in stale[:5])
+        return False, f"Stale frontend bundle (older than: {names}). Run: python tools/build_frontend.py"
+    return True, "Frontend bundle fresh."
+
+
+def verify_version_sync(*, check_bundle: bool = True) -> tuple[bool, str]:
+    """Verifies Core/app_version.py, CHANGELOG.json[0], and App.jsx APP_VERSION all match (and bundle freshness)."""
     manifest = _read_changelog()
     releases = manifest.get("releases") or []
     if not releases:
@@ -61,6 +81,11 @@ def verify_version_sync() -> tuple[bool, str]:
         return False, f"Version mismatch: Core/app_version.py={py_ver} != CHANGELOG.json[0]={top_ver}"
     if jsx_ver != top_ver:
         return False, f"Version mismatch: App.jsx={jsx_ver} != CHANGELOG.json[0]={top_ver}"
+    if check_bundle:
+        b_ok, b_msg = verify_bundle_freshness()
+        if not b_ok:
+            return False, b_msg
+        return True, f"Version sync OK: {top_ver} ({b_msg})"
     return True, f"Version sync OK: {top_ver}"
 
 

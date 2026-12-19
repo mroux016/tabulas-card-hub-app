@@ -1,0 +1,13 @@
+{
+  "name": "tabulas-card-hub-frontend",
+  "private": true,
+  "version": "0.31.0-beta.1",
+  "description": "Pre-compiled esbuild frontend bundle for Tabulas Card Hub",
+  "scripts": {
+    "build": "esbuild src/entry.jsx --bundle --format=iife --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment --sourcemap --target=es2020 --outfile=dist/app.bundle.js",
+    "build:min": "esbuild src/entry.jsx --bundle --format=iife --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment --sourcemap --minify --target=es2020 --outfile=dist/app.bundle.js"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

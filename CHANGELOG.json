@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.31.0-beta.1",
+      "date": "2026-12-18",
+      "title": "SQLite WAL Live Runtime Store, Pre-Compiled esbuild Frontend, Instant Parallel Attribute Sync, Inline Deep-Dive & Comp Audit Editing, App-Wide Nav History, Non-Reverting Attribute Auditor, and Shutdown Log Sync",
+      "summary": "Upgrades runtime storage to embedded SQLite WAL (`Data/tabulas_core.sqlite3`) for sub-25ms single-SKU PATCH edits and sub-15ms indexed checklist lookups with debounced CSV mirroring; pre-compiles modular JSX via standalone `esbuild` (~141ms) removing runtime `babel.min.js` transpilation; enriches `parallel-options` for instant attribute auto-sync on parallel/insert selection; embeds `CardIdentityEditor` inside Deep-Dive and Values & Comps `CompAuditDrawer`; adds app-wide `useNavHistory` multi-hop Back stack; stops the Attribute Auditor from reverting assigned parallels to Base (flagging missing parallels as informational `Unmatched Parallel`); moves `Sync Logs Now` to Settings → Updates & Backup with forced digest regeneration and detached shutdown log sync.",
+      "sections": {
+        "Architecture & Performance": [
+          "SQLite WAL Live Runtime Store (`Core/sqlite_store.py`, `Core/database.py`, `launch_tabulas_hub.py`): Added `Data/tabulas_core.sqlite3` with `store_meta`, `inventory_skus` (8 indexes), `checklist_file_meta`, and `checklist_rows` (8 indexes), WAL pragmas, `?mode=ro` read connections, and Prod/Sandbox write firewalls. Single-SKU `PATCH /api/inventory/<sku>` and `POST /api/inventory/patch-batch` execute scoped SQLite updates and in-place mem-cache patches without rewriting the full `Inventory.csv` synchronously, scheduling coalesced 5s debounced CSV mirror flushes (still enforcing the 50% catastrophic shrink guard) and async scoped `_Cards` file renames.",
+          "Pre-Compiled Modular `esbuild` Frontend (`frontend/`, `tools/build_frontend.py`, `launch_tabulas_hub.py`, `tools/check_or_bump_version.py`): Added standalone native `esbuild` build pipeline compiling `frontend/src/entry.jsx` + modular components (`CardIdentityEditor.jsx`, `AttributeAuditWorkspace.jsx`, `RedundantSubsetsWorkspace.jsx`, `useNavHistory.js`) + `App.jsx` into `frontend/dist/app.bundle.js` (+ source map) in ~141ms. Served directly on `GET /` via `/static/dist/app.bundle.js?v=<mtime_ns>` with zero runtime `babel.min.js` compilation (keeping Babel fallback if bundle is absent) and added bundle freshness enforcement in `tools/check_or_bump_version.py`."
+        ],
+        "Editor, Deep-Dive & Audit Workflows": [
+          "Enriched Parallel Options & Instant Attribute Auto-Sync (`Core/review_api_helpers.py`, `frontend/src/components/CardIdentityEditor.jsx`, `App.jsx`): Powered `GET /api/checklists/lookup`, `GET /api/batches/parallel-options`, and `GET /api/templates/card-parallels-map` from SQLite WAL (`checklist_rows`). Enriched every option with `print_run`, `attributes` / `attributes_text`, `is_auto`, `auto_type`, `is_relic`, `relic_type`, and `is_rookie` so selecting a parallel/insert or clicking Quick Base immediately syncs attributes live (with `POST /api/checklist/resolve-attributes` fallback, 120ms debounce, and `AbortController`).",
+          "Inline Card Identity Editor in Deep-Dive & Values & Comps (`App.jsx`, `frontend/src/components/CardIdentityEditor.jsx`): Embedded collapsible `CardIdentityEditor` inside `GradingDeepDiveStudio` updating header/inventory/preview in-place via `PATCH /api/inventory/<sku>`. Made Card Number cells in Values & Comps clickable to open `CompAuditDrawer` with a collapsible `Edit Card & Parallel` panel featuring `Save` and `Save & Refresh Comps`.",
+          "App-Wide Navigation History Stack (`frontend/src/components/useNavHistory.js`, `App.jsx`): Replaced hardcoded Back targets with a 50-entry `navHistory` stack preserving `{page, params, filterState, scrollTop}` and dynamic labels (`← Back to Attribute Audit`, `← Back to Values & Comps`, etc.) across multi-hop flows (`Inventory → Attribute Audit → Deep-Dive → Back`).",
+          "Non-Reverting Attribute Auditor & Unmatched Parallel Filter (`Core/database.py`, `frontend/src/components/AttributeAuditWorkspace.jsx`): Refactored `audit_inventory_attributes_against_checklist()` to NEVER propose reverting an assigned non-empty parallel/subset to `Base`. Compares attribute fields against the exact assigned parallel row (or emits informational `unmatched_parallel` rows excluded from bulk auto-apply) and adds an `Unmatched Parallel` filter chip."
+        ],
+        "Settings, Log Sync & Clean Shutdown": [
+          "Settings → Updates & Backup Log Sync & Detached Shutdown Sync (`Core/settings_backup.py`, `Core/maintenance_scheduler.py`, `Core/memory_manager.py`, `Core/undo_memory_routes.py`, `cli.py`, `launch_tabulas_hub.py`, `App.jsx`): Moved `☁️ Sync Logs Now` into Settings → Updates & Backup (`POST /api/backup/sync-logs`, `/api/dev/sync-logs`, `GET /api/backup/sync-logs/status`), regenerating `YYYYMMDD_tabulas_digest.txt` from live `master.log` before staging/`rclone`. Added `POST /api/shutdown` alias, immediate SQLite CSV mirror flush on shutdown, and detached windowless `cli.py --bg-shutdown-log-sync` helper (disabled in pytest/sandbox)."
+        ],
+        "Tests & Safety": [
+          "v0.31.0-beta.1 Verification Suite (`tests/conftest.py`, `tests/test_bughunt_all_endpoints.py`, `tests/test_v030_beta13_fast_patch_locks_and_variation_base.py`, `tests/test_v031_beta1_sqlite_esbuild_audit_and_nav.py`): Extended pytest Prod-write firewall to `Data/tabulas_core.sqlite3`, registered new routes, and added isolated offline tests for 5,000-row WAL PATCH latency & 50% shrink guard, SQLite checklist lookups, non-reverting attribute audit, digest-regenerating log sync, and detached shutdown helper."
+        ]
+      }
+    },
+    {
       "version": "0.30.0-beta.13",
       "date": "2026-12-18",
       "title": "Single-SKU PATCH & Scoped Lock-Free File Sync, Variation-Suffix Matching & Zero Silent Subset Overwrites, Cached/Paginated Values & Comps, and Memoized UI Polling",

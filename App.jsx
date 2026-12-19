@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.30.0-beta.13";
+const APP_VERSION = "0.31.0-beta.1";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -6975,16 +6975,17 @@ function InventoryGuidedCardItem({
       return () => {};
     }
     let active = true;
+    const controller = new AbortController();
     setParallelOptsData((prev) => ({ ...prev, loading: true }));
     const p = new URLSearchParams({
       set: setVal,
       cardNumber: String(cnVal || '').replace(/^#/, ''),
       subset: subVal || 'Base',
     });
-    fetch(`${NODE_API_BASE}/batches/parallel-options?${p.toString()}`)
+    fetch(`${NODE_API_BASE}/batches/parallel-options?${p.toString()}`, { signal: controller.signal })
       .then((r) => r.json())
       .then((d) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         if (d && (Array.isArray(d.options) || Array.isArray(d.parallels) || Array.isArray(d.subset_options))) {
           setParallelOptsData({
             options: Array.isArray(d.options) ? d.options : [],
@@ -6999,10 +7000,14 @@ function InventoryGuidedCardItem({
           setParallelOptsData((prev) => ({ ...prev, loading: false }));
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return;
         if (active) setParallelOptsData((prev) => ({ ...prev, loading: false }));
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      try { controller.abort(); } catch (_) {}
+    };
   };
 
   useEffect(() => {
@@ -7345,11 +7350,24 @@ function InventoryGuidedCardItem({
                 autofillSeqRef.current += 1;
                 setSavingOne(true);
                 const { Subset_Parallel: _ignSP, Parallel: _ignPar, ...cleanCurDraft } = draftRef.current || draft || {};
-                const basePayload = { ...card, ...cleanCurDraft, Subset: quickBaseTarget, 'Print Run': '', Needs_Review: 'False' };
+                const baseOpt = (Array.isArray(parallelOptsData.subset_options) ? parallelOptsData.subset_options : [])
+                  .find((o) => String(o?.subset_name || o?.name || o?.subset || '').trim().toLowerCase() === quickBaseTarget.toLowerCase());
+                const baseAttrs = baseOpt
+                  ? {
+                      'Print Run': String(baseOpt.print_run ?? baseOpt.printRun ?? '').trim(),
+                      Attributes: typeof baseOpt.attributes === 'string' ? baseOpt.attributes : String(baseOpt.attributes_text || baseOpt.attributes_str || ''),
+                      Is_Auto: baseOpt.is_auto ? 'True' : 'False',
+                      Auto_Type: String(baseOpt.auto_type || ''),
+                      Is_Relic: baseOpt.is_relic ? 'True' : 'False',
+                      Relic_Type: String(baseOpt.relic_type || ''),
+                      Is_Rookie: baseOpt.is_rookie ? 'True' : 'False',
+                    }
+                  : { 'Print Run': '' };
+                const basePayload = { ...card, ...cleanCurDraft, ...baseAttrs, Subset: quickBaseTarget, Needs_Review: 'False' };
                 applyDraftPatch({ ...basePayload, Subset_Parallel: quickBaseTarget, Parallel: quickBaseTarget });
                 Promise.resolve(onSaveOne(basePayload)).finally(() => setSavingOne(false));
               }}
-              title={`Set Subset to '${quickBaseTarget}', clear Print Run, and save immediately`}
+              title={`Set Subset to '${quickBaseTarget}', sync attributes, and save immediately`}
               className={`px-2 py-0.5 rounded-full text-[10px] font-bold leading-none border transition disabled:opacity-40 ${
                 String(curSub || '').trim().toLowerCase() !== quickBaseTarget.toLowerCase()
                   ? 'bg-emerald-950/90 hover:bg-emerald-600 border-emerald-500/80 text-emerald-200 hover:text-white'
@@ -7367,15 +7385,63 @@ function InventoryGuidedCardItem({
             onSelect={(nextPar, knownPrintRun, optObj) => {
               const canonSub = String(optObj?.subset || nextPar || 'Base').trim() || 'Base';
               const prVal = resolveChecklistOptionPrintRun(canonSub, knownPrintRun, parallelOptsData, optObj);
-              applyDraftPatch((prev) => ({
-                ...prev,
+              const subOpts = Array.isArray(parallelOptsData.subset_options) ? parallelOptsData.subset_options : [];
+              const allOpts = Array.isArray(parallelOptsData.options) ? parallelOptsData.options : [];
+              const matchedEnriched = optObj && (optObj.attributes !== undefined || optObj.is_auto !== undefined)
+                ? optObj
+                : subOpts.find((o) => String(o?.name || o?.subset_name || o?.subset || '').trim().toLowerCase() === canonSub.toLowerCase() && o.matches_card_number)
+                  || subOpts.find((o) => String(o?.name || o?.subset_name || o?.subset || '').trim().toLowerCase() === canonSub.toLowerCase())
+                  || allOpts.find((o) => String(o?.name || o?.subset_name || o?.subset || '').trim().toLowerCase() === canonSub.toLowerCase());
+              const syncPatch = {
                 Subset: canonSub,
                 Subset_Parallel: canonSub,
                 Parallel: canonSub,
                 'Print Run': prVal,
                 Needs_Review: 'False',
+              };
+              if (matchedEnriched) {
+                if (matchedEnriched.print_run !== undefined || matchedEnriched.printRun !== undefined) {
+                  syncPatch['Print Run'] = String(matchedEnriched.print_run ?? matchedEnriched.printRun ?? prVal ?? '').trim();
+                }
+                if (matchedEnriched.attributes !== undefined || matchedEnriched.attributes_text !== undefined || matchedEnriched.attributes_str !== undefined) {
+                  syncPatch.Attributes = typeof matchedEnriched.attributes === 'string'
+                    ? matchedEnriched.attributes
+                    : String(matchedEnriched.attributes_text || matchedEnriched.attributes_str || '');
+                }
+                if (matchedEnriched.is_auto !== undefined) syncPatch.Is_Auto = matchedEnriched.is_auto ? 'True' : 'False';
+                if (matchedEnriched.auto_type !== undefined) syncPatch.Auto_Type = String(matchedEnriched.auto_type || '');
+                if (matchedEnriched.is_relic !== undefined) syncPatch.Is_Relic = matchedEnriched.is_relic ? 'True' : 'False';
+                if (matchedEnriched.relic_type !== undefined) syncPatch.Relic_Type = String(matchedEnriched.relic_type || '');
+                if (matchedEnriched.is_rookie !== undefined) syncPatch.Is_Rookie = matchedEnriched.is_rookie ? 'True' : 'False';
+              }
+              applyDraftPatch((prev) => ({
+                ...prev,
+                ...syncPatch,
               }));
-              handleExactCardNumAutofill(curCnum, canonSub, { preservePrintRun: prVal });
+              if (!matchedEnriched && curSet && canonSub) {
+                fetch(`${NODE_API_BASE}/checklist/resolve-attributes`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ set_name: curSet, card_number: curCnum, subset: canonSub, player: draft.Player || '' }),
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((res) => {
+                    const attrs = res?.attributes || res?.resolved || res;
+                    if (!attrs || typeof attrs !== 'object') return;
+                    applyDraftPatch((prev) => ({
+                      ...prev,
+                      'Print Run': String(attrs.print_run ?? prev['Print Run'] ?? '').trim(),
+                      Attributes: typeof attrs.attributes === 'string' ? attrs.attributes : String(attrs.attributes_text ?? attrs.attributes_str ?? prev.Attributes ?? ''),
+                      Is_Auto: attrs.is_auto !== undefined ? (attrs.is_auto ? 'True' : 'False') : prev.Is_Auto,
+                      Auto_Type: attrs.auto_type !== undefined ? String(attrs.auto_type || '') : prev.Auto_Type,
+                      Is_Relic: attrs.is_relic !== undefined ? (attrs.is_relic ? 'True' : 'False') : prev.Is_Relic,
+                      Relic_Type: attrs.relic_type !== undefined ? String(attrs.relic_type || '') : prev.Relic_Type,
+                      Is_Rookie: attrs.is_rookie !== undefined ? (attrs.is_rookie ? 'True' : 'False') : prev.Is_Rookie,
+                    }));
+                  })
+                  .catch(() => {});
+              }
+              handleExactCardNumAutofill(curCnum, canonSub, { preservePrintRun: syncPatch['Print Run'] });
             }}
             onChangeText={(nextTxt) =>
               applyDraftPatch((prev) => ({
@@ -8455,6 +8521,7 @@ function GradingDeepDiveStudio({
   const [isolatedDefectId, setIsolatedDefectId] = useState('');
   const [loupeZoom, setLoupeZoom] = useState(() => initPrefs.loupeZoom);
   const [showFlagModal, setShowFlagModal] = useState(false);
+  const [showIdentityEditor, setShowIdentityEditor] = useState(false);
   const [flagPresetId, setFlagPresetId] = useState('');
   const [naturalSize, setNaturalSize] = useState({ w: 1500, h: 2100 });
   const canvasWrapRef = useRef(null);
@@ -10330,6 +10397,21 @@ function GradingDeepDiveStudio({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {targetType === 'inventory' && window.__TABULAS_MODULES__?.CardIdentityEditor && (
+            <button
+              type="button"
+              data-testid="deep-dive-edit-identity-btn"
+              onClick={() => setShowIdentityEditor((v) => !v)}
+              className={`px-2 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
+                showIdentityEditor
+                  ? 'bg-sky-700 border-sky-400 text-white'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-200'
+              }`}
+              title="Toggle inline Card Identity & Parallel editor"
+            >
+              ✏️ Edit Card
+            </button>
+          )}
           {onReplaceImages && (
             <button
               type="button"
@@ -10399,6 +10481,23 @@ function GradingDeepDiveStudio({
           </div>
         </div>
       </div>
+
+      {/* COLLAPSIBLE INLINE CARD IDENTITY & PARALLEL EDITOR */}
+      {showIdentityEditor && targetType === 'inventory' && window.__TABULAS_MODULES__?.CardIdentityEditor && (
+        <div className="shrink-0">
+          {React.createElement(window.__TABULAS_MODULES__.CardIdentityEditor, {
+            sku,
+            card,
+            compact: false,
+            testId: 'deep-dive-card-identity-editor',
+            pushNotification: (level, msg) => pushNotification && pushNotification('Card Updated', msg, 'Inventory', level, { toastOnly: true }),
+            onCancel: () => setShowIdentityEditor(false),
+            onSaved: (updatedRow) => {
+              if (onCardUpdated) onCardUpdated({ card: updatedRow });
+            },
+          })}
+        </div>
+      )}
 
       {/* MAIN SPLIT PANE */}
       <div className="flex-1 min-h-0 overflow-hidden grid grid-cols-1 lg:grid-cols-12 gap-2.5">
@@ -17849,7 +17948,7 @@ function ValuesCompsHistoryChart({ history = [] }) {
   );
 }
 
-function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pushNotification, onInventoryUpdated, triggerJob, pendingActionKeys = {} }) {
+function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, onOpenCompAudit, pushNotification, onInventoryUpdated, triggerJob, pendingActionKeys = {} }) {
   const [rows, setRows] = useState([]);
   const [filterOpts, setFilterOpts] = useState({ sets: [], subsets: [], sources: [], value_kinds: ['value', 'comp'] });
   const [loadingList, setLoadingList] = useState(false);
@@ -20060,7 +20159,39 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, pus
                 >
                   <td className="p-2.5 text-slate-200 font-medium">{r.set_name}</td>
                   <td className="p-2.5 text-slate-300">{r.subset}{r.parallel ? ` • ${r.parallel}` : ''}</td>
-                  <td className="p-2.5 font-mono text-sky-300">#{r.card_number}</td>
+                  <td className="p-2.5 font-mono text-sky-300">
+                    <button
+                      type="button"
+                      data-testid="vc-card-number-audit-btn"
+                      title="Open Comp Audit & Edit Card"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const repSku = String(
+                          r.highest_sku || r.best_sku || r.sku ||
+                          (Array.isArray(r.skus) && r.skus[0]) ||
+                          (Array.isArray(r.copies) && r.copies[0]?.sku) ||
+                          ''
+                        ).trim();
+                        if (repSku && typeof onOpenCompAudit === 'function') {
+                          onOpenCompAudit({
+                            SKU: repSku,
+                            sku: repSku,
+                            Set: r.set_name || '',
+                            'Card Number': r.card_number || '',
+                            Player: r.player || '',
+                            Subset: r.subset || '',
+                            'Subset / Parallel': r.parallel || r.subset || '',
+                            'Print Run': r.print_run || '',
+                          });
+                        } else {
+                          fetchDetail(r.card_key);
+                        }
+                      }}
+                      className="text-left underline decoration-sky-500/50 hover:decoration-sky-300 hover:text-sky-200 font-mono"
+                    >
+                      #{r.card_number}
+                    </button>
+                  </td>
                   <td className="p-2.5 font-bold text-white">{r.player}</td>
                   <td className="p-2.5 font-mono text-center">
                     <div className="inline-flex items-center gap-1.5">
@@ -24126,6 +24257,7 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
   const [billing402Error, setBilling402Error] = useState(null);
   const [resettingCircuit, setResettingCircuit] = useState(false);
   const [togglingListingFp, setTogglingListingFp] = useState('');
+  const [showInlineCardEditor, setShowInlineCardEditor] = useState(false);
 
   const sku = String(target?.sku || target?.card?.SKU || '').trim();
   const batchName = String(target?.batchName || target?.card?._BatchName || '').trim();
@@ -24428,6 +24560,36 @@ function CompAuditDrawer({ target, onClose, skin, pushNotification, onValuationU
             </button>
           </div>
         </div>
+
+        {/* COMPACT COLLAPSIBLE INLINE CARD & PARALLEL EDITOR */}
+        {window.__TABULAS_MODULES__?.CardIdentityEditor && (
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              data-testid="comp-audit-toggle-editor-btn"
+              onClick={() => setShowInlineCardEditor((v) => !v)}
+              className="w-full flex items-center justify-between px-3 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 text-xs font-bold text-sky-200"
+            >
+              <span>✏️ Edit Card &amp; Parallel</span>
+              <span className="text-[10px] text-slate-400">{showInlineCardEditor ? '▲ Collapse' : '▼ Expand'}</span>
+            </button>
+            {showInlineCardEditor && React.createElement(window.__TABULAS_MODULES__.CardIdentityEditor, {
+              sku,
+              card: cardObj,
+              compact: true,
+              testId: 'comp-audit-inline-editor',
+              pushNotification: (level, msg) => pushNotification && pushNotification('Card Updated', msg, 'Valuation', level, { toastOnly: true }),
+              onCancel: () => setShowInlineCardEditor(false),
+              onSaved: (updatedRow, res) => {
+                fetchAudit();
+                if (onValuationUpdated) onValuationUpdated(res || { ok: true, row: updatedRow });
+              },
+              onSaveAndRefreshComps: async () => {
+                handleForceRefresh();
+              },
+            })}
+          </div>
+        )}
 
         {loading && <div className="p-6 text-center text-slate-400 font-mono">Loading valuation audit for SKU {sku}...</div>}
 
@@ -29429,7 +29591,51 @@ function App() {
     try { localStorage.setItem('tabulas_deep_dive_editor_mode', next); } catch (_) {}
   };
 
-  const [activePage, setActivePage] = useState('dashboard');
+  const useNavHistoryHook = (typeof window !== 'undefined' && window.__TABULAS_MODULES__?.useNavHistory) || null;
+  const _navHistoryFallbackPageLabels = {
+    dashboard: 'Dashboard',
+    inventory: 'Inventory',
+    inventory_editor: 'Editor',
+    attribute_audit: 'Attribute Audit',
+    redundant_subsets: 'Redundant Subsets',
+    values_comps: 'Values & Comps',
+    checklist_builder: 'Checklist Builder',
+    grading_engine: 'Grading Engine',
+    grading_inspector: 'Grading Inspector',
+    live_monitor: 'Live Monitor',
+    scan_ingestion: 'Scan Batches',
+    general_settings: 'Settings',
+    dev_tools: 'Dev Tools',
+  };
+  const navHistory = useNavHistoryHook
+    ? useNavHistoryHook({ initialPage: 'dashboard', maxEntries: 50, pageLabels: _navHistoryFallbackPageLabels })
+    : (() => {
+        const [ap, setAp] = useState('dashboard');
+        return {
+          activePage: ap,
+          setActivePage: setAp,
+          navigateTo: (p) => setAp(p),
+          navigateBack: (fb = 'inventory') => setAp(fb),
+          backTarget: null,
+          backLabel: '← Back to Inventory',
+          canGoBack: false,
+          currentParams: null,
+          restoredFilterState: null,
+          consumeRestoredFilterState: () => {},
+          historyStack: [],
+        };
+      })();
+  const {
+    activePage,
+    setActivePage,
+    navigateTo,
+    navigateBack,
+    backTarget,
+    backLabel: navBackLabel,
+    canGoBack,
+    restoredFilterState,
+    consumeRestoredFilterState,
+  } = navHistory;
   const activePageRef = useRef('dashboard');
   activePageRef.current = activePage;
 
@@ -31414,6 +31620,7 @@ function App() {
 
   const [syncLogsNowBusy, setSyncLogsNowBusy] = useState(false);
   const [lastLogsSyncedAt, setLastLogsSyncedAt] = useState('');
+  const [lastLogsSyncedFileCount, setLastLogsSyncedFileCount] = useState(null);
   const syncLogsNowRef = useRef(false);
 
   const [attrAuditLoading, setAttrAuditLoading] = useState(false);
@@ -31436,7 +31643,7 @@ function App() {
     if (syncLogsNowRef.current || syncLogsNowBusy) return;
     syncLogsNowRef.current = true;
     setSyncLogsNowBusy(true);
-    fetch(`${NODE_API_BASE}/devtools/sync-logs-now`, {
+    fetch(`${NODE_API_BASE}/backup/sync-logs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
@@ -31444,22 +31651,26 @@ function App() {
       .then((r) => r.json().then((res) => ({ status: r.status, res })))
       .then(({ status, res }) => {
         if (status === 409 || res?.already_running) {
-          pushNotification('Log Sync Already Running', res?.message || 'Log sync is already in progress.', 'DevTools', 'info', { toastOnly: true });
+          pushNotification('Log Sync Already Running', res?.message || 'Log sync is already in progress.', 'Settings', 'info', { toastOnly: true });
         } else if (res && res.ok) {
-          const nowStr = new Date().toLocaleTimeString([], { hour12: false });
+          const tsRaw = res.last_synced_at_utc || '';
+          const nowStr = tsRaw ? new Date(tsRaw).toLocaleTimeString([], { hour12: false }) : new Date().toLocaleTimeString([], { hour12: false });
           setLastLogsSyncedAt(nowStr);
+          if (res.synced_files !== undefined || res.total_files !== undefined) {
+            setLastLogsSyncedFileCount(`${res.synced_files ?? 0}/${res.total_files ?? 0} files`);
+          }
           pushNotification(
             '☁️ Logs Synced to Google Drive',
-            res.message || `Synced ${res.synced_files ?? 0} changed (${res.total_files ?? 0} total) log file(s) in ${res.elapsed_ms ?? 0}ms.`,
-            'DevTools',
+            res.message || `Synced ${res.synced_files ?? 0} changed (${res.total_files ?? 0} total) log file(s).`,
+            'Settings',
             'success',
             { toastOnly: true }
           );
         } else {
-          pushNotification('Log Sync Failed', res?.message || res?.error || 'Could not sync logs to Google Drive.', 'DevTools', 'error');
+          pushNotification('Log Sync Failed', res?.message || res?.error || 'Could not sync logs to Google Drive.', 'Settings', 'error');
         }
       })
-      .catch((err) => pushNotification('Log Sync Error', err?.message || 'Network error syncing logs.', 'DevTools', 'error'))
+      .catch((err) => pushNotification('Log Sync Error', err?.message || 'Network error syncing logs.', 'Settings', 'error'))
       .finally(() => {
         syncLogsNowRef.current = false;
         setSyncLogsNowBusy(false);
@@ -31558,7 +31769,7 @@ function App() {
           setAttrAuditLatestTs(res.generated_at_utc || '');
           const sel = {};
           for (const m of (res.mismatches || [])) {
-            if (m?.sku) sel[m.sku] = true;
+            if (m?.sku && !m.unmatched_parallel && !m.exclude_from_bulk_apply) sel[m.sku] = true;
           }
           setAttrAuditSelectedSkus(sel);
         }
@@ -35517,7 +35728,19 @@ function App() {
     setSelectedInvSkus((p) => (p.includes(skuVal) ? p.filter((x) => x !== skuVal) : [...p, skuVal]));
   }, []);
 
-  const openInventoryEditorForSkus = (skus, mode = 'individual') => {
+  useEffect(() => {
+    if (activePage === 'attribute_audit' && restoredFilterState && restoredFilterState.page === 'attribute_audit') {
+      const fs = restoredFilterState.filterState || {};
+      if (fs.attrAuditSetFilter !== undefined) setAttrAuditSetFilter(fs.attrAuditSetFilter);
+      if (fs.attrAuditTypeFilter !== undefined) setAttrAuditTypeFilter(fs.attrAuditTypeFilter);
+      if (fs.attrAuditSearch !== undefined) setAttrAuditSearch(fs.attrAuditSearch);
+      if (fs.attrAuditScopeMode !== undefined) setAttrAuditScopeMode(fs.attrAuditScopeMode);
+      if (fs.attrAuditScopeSet !== undefined) setAttrAuditScopeSet(fs.attrAuditScopeSet);
+      consumeRestoredFilterState('attribute_audit');
+    }
+  }, [activePage, restoredFilterState, consumeRestoredFilterState]);
+
+  const openInventoryEditorForSkus = (skus, mode = 'individual', navCtx = null) => {
     const list = Array.isArray(skus) ? skus : [skus];
     if (list.length === 0) return;
     const first = inventory.find((c) => list.includes(c.SKU));
@@ -35545,7 +35768,12 @@ function App() {
       Grading_Notes: first.Grading_Notes || '',
     });
     activeInvEditorSkuRef.current = String(first.SKU || '').trim();
-    openHiddenPage('inventory_editor');
+    if (navCtx && typeof navigateTo === 'function') {
+      setUnlockedHiddenPages((prev) => ({ ...prev, inventory_editor: true }));
+      navigateTo('inventory_editor', navCtx);
+    } else {
+      openHiddenPage('inventory_editor');
+    }
   };
 
   const rotateInventoryCardImage = (setName, fileName, degrees = 90) =>
@@ -36038,10 +36266,10 @@ function App() {
           <div className={`flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b ${skin.border} shrink-0`}>
             <div className="flex items-center gap-2.5">
               <button
-                onClick={() => setActivePage(previousPageBeforeMonitor || 'dashboard')}
+                onClick={() => navigateBack(previousPageBeforeMonitor || 'dashboard')}
                 className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200"
               >
-                ⬅ Back
+                {canGoBack ? navBackLabel : '⬅ Back'}
               </button>
               <span className="text-sm font-extrabold uppercase tracking-wide text-white">🖥️ Live Multi-Lane Task Monitor</span>
               {anyLaneRunning && (
@@ -43002,7 +43230,7 @@ function App() {
                     <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3`}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <button onClick={() => setActivePage('inventory')} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">⬅ Back to Inventory</button>
+                          <button onClick={() => navigateBack('inventory')} className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">{canGoBack ? navBackLabel : '⬅ Back to Inventory'}</button>
                           <h2 className="text-sm font-bold text-white">
                             ✏️ Inventory Editor — {editorCards.length.toLocaleString()} Selected SKU(s)
                           </h2>
@@ -43161,8 +43389,8 @@ function App() {
                         totalCards={searchedEdCards.length}
                         onPrev={() => setInvEditorIdx((i) => Math.max(0, i - 1))}
                         onNext={() => setInvEditorIdx((i) => Math.min(Math.max(0, searchedEdCards.length - 1), i + 1))}
-                        onBack={() => setActivePage('inventory')}
-                        backLabel="Inventory"
+                        onBack={() => navigateBack('inventory')}
+                        backLabel={backTarget?.label || 'Inventory'}
                         onSwitchIndividual={() => setInvEditorMode('individual')}
                         onSwitchBulk={editorCards.length > 1 ? () => setInvEditorMode('bulk') : undefined}
                         cardOptions={searchedEdCards.map((ec, ei) => ({
@@ -44073,454 +44301,63 @@ function App() {
             })()}
 
             {/* 6. CHECKLIST BUILDER (TRACKED SETS QUEUE) */}
-            {activePage === 'attribute_audit' && (() => {
-            const rawMismatches = Array.isArray(attrAuditData?.mismatches) ? attrAuditData.mismatches : [];
-            const activeAuditTask = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
-              (t) => t && t.job_type === 'audit_attributes' && ['RUNNING', 'STARTING'].includes(String(t.status || '').toUpperCase())
-            );
-            const setOpts = Array.from(new Set(rawMismatches.map((m) => m.set).filter(Boolean))).sort();
-            const typeOpts = ['All', 'Auto', 'Print Run / Serial', 'Relic', 'Rookie', 'Subset', 'Player/Team'];
-            const qLow = attrAuditSearch.trim().toLowerCase();
-            const filteredMismatches = rawMismatches.filter((m) => {
-              if (attrAuditSetFilter !== 'All' && m.set !== attrAuditSetFilter) return false;
-              if (attrAuditTypeFilter !== 'All') {
-                const cats = Array.isArray(m.mismatch_categories) ? m.mismatch_categories : [];
-                const dKeys = Object.keys(m.diffs || {});
-                if (!cats.includes(attrAuditTypeFilter) && !dKeys.includes(attrAuditTypeFilter)) return false;
-              }
-              if (qLow) {
-                const blob = `${m.sku || ''} ${m.set || ''} ${m.subset || ''} ${m.card_number || ''} ${m.player || ''}`.toLowerCase();
-                if (!blob.includes(qLow)) return false;
-              }
-              return true;
-            });
-            const selectedFilteredCount = filteredMismatches.filter((m) => attrAuditSelectedSkus[m.sku]).length;
-            const totalSelectedCount = rawMismatches.filter((m) => attrAuditSelectedSkus[m.sku]).length;
+            {activePage === 'attribute_audit' && window.__TABULAS_MODULES__?.AttributeAuditWorkspace && React.createElement(window.__TABULAS_MODULES__.AttributeAuditWorkspace, {
+              skin,
+              attrAuditData,
+              attrAuditLatestTs,
+              attrAuditScopeMode,
+              setAttrAuditScopeMode,
+              attrAuditScopeSet,
+              setAttrAuditScopeSet,
+              attrAuditLoading,
+              attrAuditNotice,
+              attrAuditSetFilter,
+              setAttrAuditSetFilter,
+              attrAuditTypeFilter,
+              setAttrAuditTypeFilter,
+              attrAuditSearch,
+              setAttrAuditSearch,
+              attrAuditSelectedSkus,
+              setAttrAuditSelectedSkus,
+              attrAuditApplying,
+              uniqueInvSets: Array.from(new Set((inventory || []).map((c) => String(c?.Set || '').trim()).filter(Boolean))).sort(),
+              liveInlineTasks,
+              runAttributeAuditDryRun,
+              handleCancelBackgroundTask,
+              keepAsManualOverride,
+              applyAttrAuditFixes,
+              formatLocalTimestampWithUtc,
+              onBack: () => navigateBack('inventory'),
+              backLabel: canGoBack ? navBackLabel : '← Back to Inventory',
+              onOpenDeepDive: (sku, filterState) => openInventoryEditorForSkus([sku], 'deep_dive', { filterState }),
+            })}
 
-            return (
-              <div data-testid="attribute-audit-workspace" className="space-y-4 pb-16">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setActivePage('inventory')}
-                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200"
-                    >
-                      ← Back to Inventory
-                    </button>
-                    <div>
-                      <h2 className="text-lg font-extrabold text-teal-200">🔍 Checklist Attribute Audit Workspace</h2>
-                      <p className="text-xs text-slate-400">
-                        Compares non-overridden inventory SKUs against Set Checklists using Card Number as primary anchor.
-                        {attrAuditLatestTs ? ` • Last scan: ${formatLocalTimestampWithUtc(attrAuditLatestTs).local}` : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={attrAuditScopeMode}
-                      onChange={(e) => setAttrAuditScopeMode(e.target.value)}
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="all">Scope: All Inventory</option>
-                      <option value="filtered">Scope: Current Inventory Filters</option>
-                      <option value="sets">Scope: Specific Set</option>
-                    </select>
-                    {attrAuditScopeMode === 'sets' && (
-                      <select
-                        value={attrAuditScopeSet}
-                        onChange={(e) => setAttrAuditScopeSet(e.target.value)}
-                        className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 max-w-[220px]"
-                      >
-                        <option value="">Select Set...</option>
-                        {uniqueInvSets.map((s) => <option key={s} value={s}>{s}</option>)}
-                      </select>
-                    )}
-                    <button
-                      type="button"
-                      disabled={attrAuditLoading || Boolean(activeAuditTask)}
-                      onClick={() => runAttributeAuditDryRun()}
-                      className="px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white text-xs font-bold"
-                    >
-                      {activeAuditTask || attrAuditLoading ? '⏳ Scanning...' : '🔄 Run Audit'}
-                    </button>
-                  </div>
-                </div>
-
-                {activeAuditTask && (
-                  <div className="p-3 rounded-2xl bg-teal-950/40 border border-teal-500/50 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-teal-200">
-                        ⏳ {activeAuditTask.title} ({activeAuditTask.current || 0}/{activeAuditTask.total || 0} sets • {activeAuditTask.percent || 0}%)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleCancelBackgroundTask(activeAuditTask.run_id || activeAuditTask.task_id)}
-                        className="px-2.5 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white text-[11px] font-bold"
-                      >
-                        ⏹ Cancel
-                      </button>
-                    </div>
-                    <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
-                      <div className="h-full bg-teal-400 transition-all" style={{ width: `${activeAuditTask.percent || 0}%` }} />
-                    </div>
-                    <div className="font-mono text-[11px] text-slate-300 truncate">{activeAuditTask.detail || 'Scanning...'}</div>
-                  </div>
-                )}
-
-                {attrAuditNotice && !activeAuditTask && (
-                  <div className="p-2.5 rounded-xl bg-sky-950/50 border border-sky-700/60 text-xs text-sky-200">{attrAuditNotice}</div>
-                )}
-
-                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3 flex flex-wrap items-center gap-2 text-xs`}>
-                  <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-300">
-                    Scanned: {attrAuditData?.scanned ?? 0}
-                  </span>
-                  <span className="px-2.5 py-1 rounded-lg bg-amber-950/70 border border-amber-700 font-mono text-amber-200">
-                    Mismatches: {rawMismatches.length}
-                  </span>
-                  <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-400">
-                    Overridden Skipped: {attrAuditData?.skipped_overridden ?? 0}
-                  </span>
-                  <select
-                    value={attrAuditSetFilter}
-                    onChange={(e) => setAttrAuditSetFilter(e.target.value)}
-                    className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-200 max-w-[220px]"
-                  >
-                    <option value="All">All Sets ({setOpts.length})</option>
-                    {setOpts.map((s) => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                  <select
-                    value={attrAuditTypeFilter}
-                    onChange={(e) => setAttrAuditTypeFilter(e.target.value)}
-                    className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-200"
-                  >
-                    {typeOpts.map((tp) => <option key={tp} value={tp}>{tp === 'All' ? 'All Mismatch Types' : tp}</option>)}
-                  </select>
-                  <input
-                    value={attrAuditSearch}
-                    onChange={(e) => setAttrAuditSearch(e.target.value)}
-                    placeholder="Search SKU, player, #..."
-                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1 text-xs text-slate-200 min-w-[180px]"
-                  />
-                  <div className="ml-auto flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAttrAuditSelectedSkus((prev) => {
-                          const next = { ...prev };
-                          filteredMismatches.forEach((m) => { if (m.sku) next[m.sku] = true; });
-                          return next;
-                        });
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200"
-                    >
-                      Select All Filtered ({filteredMismatches.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAttrAuditSelectedSkus({})}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                </div>
-
-                {filteredMismatches.length === 0 ? (
-                  <div className="p-8 rounded-2xl bg-emerald-950/30 border border-emerald-700/60 text-center text-emerald-200 font-semibold text-xs">
-                    {attrAuditData ? '✅ No mismatches match the current filter.' : 'Click "Run Audit" above to scan inventory attributes against checklists.'}
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-950/80">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
-                        <tr>
-                          <th className="p-2.5">Fix</th>
-                          <th className="p-2.5">SKU</th>
-                          <th className="p-2.5">Card</th>
-                          <th className="p-2.5">Field Diffs (Current → Checklist)</th>
-                          <th className="p-2.5 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/80">
-                        {filteredMismatches.map((m) => (
-                          <tr key={m.sku} className="hover:bg-slate-900/60">
-                            <td className="p-2.5">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(attrAuditSelectedSkus[m.sku])}
-                                onChange={(e) => setAttrAuditSelectedSkus((p) => ({ ...p, [m.sku]: e.target.checked }))}
-                              />
-                            </td>
-                            <td className="p-2.5 font-mono text-sky-300 font-bold whitespace-nowrap">{m.sku}</td>
-                            <td className="p-2.5 text-slate-200">
-                              <div className="font-semibold">{m.set} • #{m.card_number} {m.player}</div>
-                              <div className="text-[11px] text-slate-400">[{m.subset}]</div>
-                            </td>
-                            <td className="p-2.5 font-mono text-[11px] space-y-0.5">
-                              {Object.entries(m.diffs || {}).map(([fld, d]) => (
-                                <div key={fld}>
-                                  <span className="text-slate-400">{fld}:</span>{' '}
-                                  <span className="text-rose-300">{String(d.current ?? '') || '""'}</span>{' '}
-                                  &rarr;{' '}
-                                  <span className="text-emerald-300 font-bold">{String(d.checklist ?? '') || '""'}</span>
-                                </div>
-                              ))}
-                            </td>
-                            <td className="p-2.5 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => keepAsManualOverride(m)}
-                                  className="px-2 py-1 rounded-lg bg-amber-950/80 hover:bg-amber-900 border border-amber-600/70 text-amber-200 text-[11px] font-bold"
-                                >
-                                  🛡️ Keep as Manual Override
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => openInventoryEditorForSkus([m.sku], 'deep_dive')}
-                                  className="px-2 py-1 rounded-lg bg-indigo-950/90 hover:bg-indigo-800 border border-indigo-600/70 text-indigo-200 text-[11px] font-bold"
-                                >
-                                  🔬 Deep-Dive
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {rawMismatches.length > 0 && (
-                  <div className="sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-teal-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md">
-                    <span className="text-xs text-slate-300 font-semibold">
-                      Selected: <span className="text-white font-mono">{totalSelectedCount}</span> SKU(s) ({selectedFilteredCount} in current filter)
-                    </span>
-                    <button
-                      type="button"
-                      disabled={attrAuditApplying || totalSelectedCount === 0}
-                      onClick={() => applyAttrAuditFixes(false)}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
-                    >
-                      {attrAuditApplying ? '⏳ Applying Fixes...' : `✅ Apply Selected Fixes (${totalSelectedCount})`}
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-
-          {activePage === 'redundant_subsets' && (() => {
-            const rawDiffs = Array.isArray(subsetCleanupData?.diffs) ? subsetCleanupData.diffs : [];
-            const activeCleanupTask = (Array.isArray(liveInlineTasks) ? liveInlineTasks : []).find(
-              (t) => t && t.job_type === 'cleanup_redundant_subsets' && ['RUNNING', 'STARTING'].includes(String(t.status || '').toUpperCase())
-            );
-            const setOpts = Array.from(new Set(rawDiffs.map((d) => d.set_name).filter(Boolean))).sort();
-            const qLow = subsetCleanupSearch.trim().toLowerCase();
-            const filteredDiffs = rawDiffs.filter((d) => {
-              if (subsetCleanupSetFilter !== 'All' && d.set_name !== subsetCleanupSetFilter) return false;
-              if (qLow) {
-                const blob = `${d.set_name || ''} ${d.old_subset || ''} ${d.new_subset || ''}`.toLowerCase();
-                if (!blob.includes(qLow)) return false;
-              }
-              return true;
-            });
-            const selectedCount = rawDiffs.filter((d) => subsetCleanupSelected[`${d.set_name}::${d.old_subset}`]).length;
-
-            return (
-              <div data-testid="redundant-subsets-workspace" className="space-y-4 pb-16">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setActivePage('checklist_builder')}
-                      className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-slate-200"
-                    >
-                      ← Back to Checklist Builder
-                    </button>
-                    <div>
-                      <h2 className="text-lg font-extrabold text-fuchsia-200">🧹 Redundant Subset Prefix Cleanup Workspace</h2>
-                      <p className="text-xs text-slate-400">
-                        Strips redundant set-name prefixes while protecting retro insert years &amp; skipping collisions.
-                        {subsetCleanupLatestTs ? ` • Last scan: ${formatLocalTimestampWithUtc(subsetCleanupLatestTs).local}` : ''}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={subsetCleanupScopeMode}
-                      onChange={(e) => setSubsetCleanupScopeMode(e.target.value)}
-                      className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="all">Scope: All Checklists</option>
-                      <option value="sets">Scope: Specific Set</option>
-                    </select>
-                    {subsetCleanupScopeMode === 'sets' && (
-                      <select
-                        value={subsetCleanupScopeSet}
-                        onChange={(e) => setSubsetCleanupScopeSet(e.target.value)}
-                        className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 max-w-[220px]"
-                      >
-                        <option value="">Select Set...</option>
-                        {uniqueInvSets.map((s) => <option key={s} value={s}>{s}</option>)}
-                      </select>
-                    )}
-                    <button
-                      type="button"
-                      disabled={subsetCleanupLoading || Boolean(activeCleanupTask)}
-                      onClick={() => runSubsetCleanupScan()}
-                      className="px-3.5 py-1.5 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-600 disabled:opacity-50 text-white text-xs font-bold"
-                    >
-                      {activeCleanupTask || subsetCleanupLoading ? '⏳ Scanning...' : '🔄 Scan Subsets'}
-                    </button>
-                  </div>
-                </div>
-
-                {activeCleanupTask && (
-                  <div className="p-3 rounded-2xl bg-fuchsia-950/40 border border-fuchsia-500/50 space-y-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-fuchsia-200">
-                        ⏳ {activeCleanupTask.title} ({activeCleanupTask.current || 0}/{activeCleanupTask.total || 0} sets • {activeCleanupTask.percent || 0}%)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleCancelBackgroundTask(activeCleanupTask.run_id || activeCleanupTask.task_id)}
-                        className="px-2.5 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-white text-[11px] font-bold"
-                      >
-                        ⏹ Cancel
-                      </button>
-                    </div>
-                    <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
-                      <div className="h-full bg-fuchsia-400 transition-all" style={{ width: `${activeCleanupTask.percent || 0}%` }} />
-                    </div>
-                    <div className="font-mono text-[11px] text-slate-300 truncate">{activeCleanupTask.detail || 'Scanning...'}</div>
-                  </div>
-                )}
-
-                {subsetCleanupNotice && !activeCleanupTask && (
-                  <div className="p-2.5 rounded-xl bg-sky-950/50 border border-sky-700/60 text-xs text-sky-200">{subsetCleanupNotice}</div>
-                )}
-
-                <div className={`${skin.cardBg} border ${skin.border} rounded-2xl p-3 flex flex-wrap items-center gap-2 text-xs`}>
-                  <span className="px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-slate-200 font-semibold">
-                    Sets Affected: {subsetCleanupData?.sets_affected || 0} / {subsetCleanupData?.sets_scanned || 0}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700 text-emerald-300 font-semibold">
-                    Checklist Rows: {subsetCleanupData?.total_checklist_rows || 0}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-sky-950/70 border border-sky-700 text-sky-300 font-semibold">
-                    Inventory SKUs: {subsetCleanupData?.total_inventory_skus || 0}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-violet-950/70 border border-violet-700 text-violet-300 font-semibold">
-                    Batch Rows: {subsetCleanupData?.total_batch_rows || 0}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700 text-cyan-300 font-semibold">
-                    Ref Images: {subsetCleanupData?.total_ref_images || 0}
-                  </span>
-                  {(subsetCleanupData?.collisions_skipped || 0) > 0 && (
-                    <span className="px-2 py-0.5 rounded bg-amber-950/70 border border-amber-700 text-amber-300 font-semibold">
-                      Collisions Skipped: {subsetCleanupData.collisions_skipped}
-                    </span>
-                  )}
-                  <select
-                    value={subsetCleanupSetFilter}
-                    onChange={(e) => setSubsetCleanupSetFilter(e.target.value)}
-                    className="bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs text-slate-200 max-w-[220px]"
-                  >
-                    <option value="All">All Sets ({setOpts.length})</option>
-                    {setOpts.map((s) => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                  <input
-                    value={subsetCleanupSearch}
-                    onChange={(e) => setSubsetCleanupSearch(e.target.value)}
-                    placeholder="Filter set or subset..."
-                    className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1 text-xs text-slate-200 min-w-[180px]"
-                  />
-                  <div className="ml-auto flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSubsetCleanupSelected((prev) => {
-                          const next = { ...prev };
-                          filteredDiffs.forEach((d) => { next[`${d.set_name}::${d.old_subset}`] = true; });
-                          return next;
-                        });
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-200"
-                    >
-                      Select All Filtered ({filteredDiffs.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSubsetCleanupSelected({})}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                </div>
-
-                {filteredDiffs.length === 0 ? (
-                  <div className="p-8 rounded-2xl bg-emerald-950/30 border border-emerald-700/60 text-center text-emerald-200 font-semibold text-xs">
-                    {subsetCleanupData ? '✅ All scanned checklists already have clean subset names!' : 'Click "Scan Subsets" above to check for redundant set prefixes.'}
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {filteredDiffs.map((d) => {
-                      const dk = `${d.set_name}::${d.old_subset}`;
-                      const checked = Boolean(subsetCleanupSelected[dk]);
-                      return (
-                        <label
-                          key={dk}
-                          className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => setSubsetCleanupSelected((prev) => ({ ...prev, [dk]: e.target.checked }))}
-                            className="mt-0.5"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="font-bold text-slate-200 truncate">{d.set_name}</div>
-                            <div className="font-mono text-[11px] flex flex-wrap items-center gap-1.5 mt-0.5">
-                              <span className="text-rose-300 line-through">{d.old_subset}</span>
-                              <span className="text-slate-500">→</span>
-                              <span className="text-emerald-300 font-bold">{d.new_subset}</span>
-                            </div>
-                            <div className="text-[10.5px] text-slate-400 mt-1 flex flex-wrap gap-3">
-                              <span>Checklist: {d.checklist_rows_affected}</span>
-                              <span>Inventory: {d.inventory_skus_affected}</span>
-                              <span>Batches: {d.batch_rows_affected}</span>
-                              <span>Refs: {d.ref_images_affected}</span>
-                              {d.collisions_skipped > 0 && <span className="text-amber-300">Collisions Skipped: {d.collisions_skipped}</span>}
-                            </div>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {rawDiffs.length > 0 && (
-                  <div className="sticky bottom-2 z-20 p-3 rounded-2xl bg-slate-900/95 border border-fuchsia-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-2 backdrop-blur-md">
-                    <span className="text-xs text-slate-300 font-semibold">
-                      Selected: <span className="text-white font-mono">{selectedCount}</span> subset cleanup(s)
-                    </span>
-                    <button
-                      type="button"
-                      disabled={subsetCleanupApplying || selectedCount === 0}
-                      onClick={applySubsetCleanupSelected}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs"
-                    >
-                      {subsetCleanupApplying ? '⏳ Applying Cleanup...' : `🧹 Apply Selected Cleanups (${selectedCount})`}
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+          {activePage === 'redundant_subsets' && window.__TABULAS_MODULES__?.RedundantSubsetsWorkspace && React.createElement(window.__TABULAS_MODULES__.RedundantSubsetsWorkspace, {
+            skin,
+            subsetCleanupData,
+            subsetCleanupLatestTs,
+            subsetCleanupScopeMode,
+            setSubsetCleanupScopeMode,
+            subsetCleanupScopeSet,
+            setSubsetCleanupScopeSet,
+            subsetCleanupLoading,
+            subsetCleanupNotice,
+            subsetCleanupSetFilter,
+            setSubsetCleanupSetFilter,
+            subsetCleanupSearch,
+            setSubsetCleanupSearch,
+            subsetCleanupSelected,
+            setSubsetCleanupSelected,
+            subsetCleanupApplying,
+            uniqueInvSets: Array.from(new Set((inventory || []).map((c) => String(c?.Set || '').trim()).filter(Boolean))).sort(),
+            liveInlineTasks,
+            runSubsetCleanupScan,
+            handleCancelBackgroundTask,
+            applySubsetCleanupSelected,
+            formatLocalTimestampWithUtc,
+            onBack: () => navigateBack('checklist_builder'),
+            backLabel: canGoBack ? navBackLabel : '← Back to Checklist Builder',
+          })}
 
           {activePage === 'checklist_builder' && (() => {
               const targetCount = Object.keys(targetScraperQueueMap).length;
@@ -45820,8 +45657,8 @@ function App() {
                         totalCards={gradingCandidates.length}
                         onPrev={() => setInspectorIdx((i) => Math.max(0, i - 1))}
                         onNext={() => setInspectorIdx((i) => Math.min(gradingCandidates.length - 1, i + 1))}
-                        onBack={() => setActivePage('grading_engine')}
-                        backLabel="Grading Hub"
+                        onBack={() => navigateBack('grading_engine')}
+                        backLabel={backTarget?.label || 'Grading Hub'}
                         onSwitchIndividual={() => setInspectorMode('individual')}
                         cardOptions={gradingCandidates.map((gc, gi) => ({
                           index: gi,
@@ -47034,6 +46871,7 @@ function App() {
                 skin={skin}
                 inventory={inventory}
                 openInventoryEditorForSkus={openInventoryEditorForSkus}
+                onOpenCompAudit={handleOpenCompAudit}
                 pushNotification={pushNotification}
                 triggerJob={triggerJob}
                 pendingActionKeys={pendingActionKeys}
@@ -49168,6 +49006,36 @@ function App() {
                         </div>
                         {/* SETTINGS & CONFIGURATION SNAPSHOT BACKUP / RESTORE */}
                         <div
+                          data-testid="settings-log-sync-card"
+                          className={`${skin.cardBg} border border-emerald-500/35 rounded-2xl p-4 space-y-2`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-extrabold text-white flex items-center gap-2">
+                                <span>☁️</span>
+                                <span>Google Drive Log Sync</span>
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-0.5">
+                                Snapshots today&apos;s active logs into staging and uploads new/changed files to Google Drive.
+                                {lastLogsSyncedAt ? (
+                                  <span className="ml-1.5 font-mono text-emerald-300">
+                                    Last synced: {lastLogsSyncedAt}{lastLogsSyncedFileCount ? ` (${lastLogsSyncedFileCount})` : ''}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="settings-sync-logs-btn"
+                              disabled={syncLogsNowBusy}
+                              onClick={handleSyncLogsNow}
+                              className="px-3 py-1.5 rounded-xl border bg-emerald-950/90 hover:bg-emerald-900 border-emerald-500/70 text-emerald-100 font-bold text-xs transition disabled:opacity-50"
+                            >
+                              {syncLogsNowBusy ? '⏳ Syncing Logs...' : '☁️ Sync Logs Now'}
+                            </button>
+                          </div>
+                        </div>
+                        <div
                           data-testid="settings-backup-card"
                           className={`${skin.cardBg} border border-emerald-500/35 rounded-2xl p-4 space-y-3`}
                         >
@@ -50243,21 +50111,6 @@ function App() {
                       {impactBadge('readonly')}
                       {impactBadge('modifies')}
                       {impactBadge('process')}
-                      <button
-                        type="button"
-                        data-testid="devtools-sync-logs-btn"
-                        disabled={syncLogsNowBusy}
-                        onClick={handleSyncLogsNow}
-                        title="Snapshots today's active logs into %TEMP% staging and uploads new/changed files to Google Drive (Tabulas Card Hub/Log Digests/<date>)"
-                        className="px-2.5 py-1 rounded-lg border bg-emerald-950/90 hover:bg-emerald-900 border-emerald-500/70 text-emerald-100 font-bold transition disabled:opacity-50"
-                      >
-                        {syncLogsNowBusy ? '⏳ Syncing Logs...' : '☁️ Sync Logs Now'}
-                      </button>
-                      {lastLogsSyncedAt && (
-                        <span className="text-[10px] font-mono text-emerald-300/90">
-                          Last synced: {lastLogsSyncedAt}
-                        </span>
-                      )}
                       <button
                         type="button"
                         onClick={triggerHardRefreshUI}
@@ -52747,4 +52600,8 @@ function App() {
       )}
     </div>
   );
+}
+
+if (typeof window !== 'undefined') {
+  window.__TABULAS_APP__ = App;
 }

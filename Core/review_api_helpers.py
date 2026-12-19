@@ -2828,6 +2828,35 @@ def build_parallel_options_payload(
             while len(_GUIDED_SUBSET_OPTS_CACHE) > 64:
                 _GUIDED_SUBSET_OPTS_CACHE.popitem(last=False)
 
+    sub_opts_by_low = {
+        str(o.get("subset_name") or "").strip().lower(): o
+        for o in (guided_bundle.get("subset_options") or [])
+    }
+    enriched_options_list: list[dict[str, Any]] = []
+    for opt in options_list:
+        p_nm = str(opt.get("name") or "").strip()
+        so = sub_opts_by_low.get(p_nm.lower()) or {}
+        pr_fmt = format_print_run(so.get("print_run") or opt.get("printRun") or "")
+        enriched_options_list.append({
+            **opt,
+            "subset_name": p_nm,
+            "matches_card_number": bool(so.get("matches_card_number", True)),
+            "card_number": str(so.get("card_number") or cn_clean),
+            "print_run": pr_fmt,
+            "printRun": pr_fmt,
+            "attributes": str(so.get("attributes_text") or ""),
+            "attribute_flags": dict(so.get("attribute_flags") or {}),
+            "is_auto": bool(so.get("is_auto", False)),
+            "auto_type": str(so.get("auto_type") or ""),
+            "is_relic": bool(so.get("is_relic", False)),
+            "relic_type": str(so.get("relic_type") or ""),
+            "is_rookie": bool(so.get("is_rookie", False)),
+            "subset_family": so.get("subset_family", ""),
+            "subset_tier": so.get("subset_tier", 0),
+            "rarity_rank": so.get("rarity_rank"),
+            "est_print_run": so.get("est_print_run"),
+        })
+
     return {
         "ok": True,
         "success": True,
@@ -2838,7 +2867,7 @@ def build_parallel_options_payload(
         "defaultParallel": default_par,
         "isInsertOnly": not eff_is_base,
         "parallels": parallels_sorted,
-        "options": options_list,
+        "options": enriched_options_list,
         "printRuns": print_runs,
         "totalCount": len(parallels_sorted),
         "subset_options": guided_bundle["subset_options"],
@@ -3781,10 +3810,30 @@ def fast_checklist_lookup(
     mtime_ns: Optional[int] = None,
 ) -> dict[str, Any]:
     """Sub-3ms checklist lookup using the mtime_ns-cached RAM index."""
+    norm_s = normalize_set_name(set_name) if set_name else ""
+    # Try SQLite WAL index first when a set is specified and indexed on disk
+    if norm_s and (set_df is None or set_df.empty):
+        try:
+            from Core.sqlite_store import query_checklist_lookup_sqlite
+
+            sq_res = query_checklist_lookup_sqlite(norm_s, q_txt=q_txt, card_num=card_num, sub_hint=sub_hint, lim=lim)
+            if sq_res is not None:
+                return sq_res
+        except Exception:
+            pass
+    if norm_s and set_df is not None and not set_df.empty:
+        # Check if disk checklist is already synced in SQLite (sub-5ms path)
+        try:
+            from Core.sqlite_store import query_checklist_lookup_sqlite
+
+            sq_res = query_checklist_lookup_sqlite(norm_s, q_txt=q_txt, card_num=card_num, sub_hint=sub_hint, lim=lim)
+            if sq_res is not None:
+                return sq_res
+        except Exception:
+            pass
+
     if set_df is None or set_df.empty:
         return {"subsets": ["Base"], "matches": [], "exact": None}
-
-    norm_s = normalize_set_name(set_name) if set_name else ""
     # For global Master_Checklist (>50k rows) without a set filter, keep bounded pandas path
     if not norm_s and len(set_df) > 50000:
         raw_subs = [s for s in set_df["Subset"].dropna().unique().tolist() if str(s).strip()]
@@ -3884,6 +3933,68 @@ def fast_parallel_options(
     plr_clean = str(player_hint or "").strip()
 
     if set_df is None or set_df.empty:
+        # Try SQLite WAL checklist index before falling back to empty payload
+        if set_name:
+            try:
+                from Core.sqlite_store import query_checklist_rows_for_card_sqlite
+
+                sq_rows_only = query_checklist_rows_for_card_sqlite(set_name, card_number=cn_clean)
+                if sq_rows_only:
+                    sub_opts_sq = build_guided_subset_options(
+                        set_name,
+                        cn_clean,
+                        current_subset=sub_clean or "Base",
+                        subset_rows=sq_rows_only,
+                    )
+                    opts_sq = [
+                        {
+                            "name": o["subset_name"],
+                            "subset_name": o["subset_name"],
+                            "subset": o["subset_name"],
+                            "parallel": "Base" if o["subset_name"].lower() == "base" else o["subset_name"],
+                            "subsetRoot": o.get("subset_family") or "Base",
+                            "isInsertOnly": int(o.get("subset_tier") or 0) >= 3,
+                            "matches_card_number": bool(o.get("matches_card_number")),
+                            "card_number": str(o.get("card_number") or cn_clean),
+                            "print_run": str(o.get("print_run") or ""),
+                            "printRun": str(o.get("print_run") or ""),
+                            "attributes": str(o.get("attributes_text") or ""),
+                            "attribute_flags": dict(o.get("attribute_flags") or {}),
+                            "is_auto": bool(o.get("is_auto")),
+                            "auto_type": str(o.get("auto_type") or ""),
+                            "is_relic": bool(o.get("is_relic")),
+                            "relic_type": str(o.get("relic_type") or ""),
+                            "is_rookie": bool(o.get("is_rookie")),
+                            "subset_family": o.get("subset_family"),
+                            "subset_tier": o.get("subset_tier"),
+                            "rarity_rank": o.get("rarity_rank"),
+                            "est_print_run": o.get("est_print_run"),
+                        }
+                        for o in sub_opts_sq
+                    ]
+                    parallels_sq = [o["name"] for o in opts_sq]
+                    pr_map_sq = {o["name"]: o["print_run"] for o in opts_sq if o["print_run"]}
+                    qb_res_sq = resolve_quick_base(set_name, cn_clean, sub_clean or "Base", subset_rows=sq_rows_only)
+                    return {
+                        "ok": True,
+                        "success": True,
+                        "set": set_name,
+                        "cardNumber": cn_clean,
+                        "subsetRoot": "Base",
+                        "defaultSubset": "Base",
+                        "defaultParallel": "Base",
+                        "isInsertOnly": False,
+                        "parallels": parallels_sq,
+                        "options": opts_sq,
+                        "printRuns": pr_map_sq,
+                        "totalCount": len(parallels_sq),
+                        "subset_options": sub_opts_sq,
+                        "quick_base_target": qb_res_sq["quick_base_target"],
+                        "quick_base_label": qb_res_sq["quick_base_label"],
+                        "source": "sqlite",
+                    }
+            except Exception:
+                pass
         return build_parallel_options_payload(
             set_df,
             set_name,
@@ -4024,6 +4135,35 @@ def fast_parallel_options(
             while len(_GUIDED_SUBSET_OPTS_CACHE) > 64:
                 _GUIDED_SUBSET_OPTS_CACHE.popitem(last=False)
 
+    sub_opts_by_low = {
+        str(o.get("subset_name") or "").strip().lower(): o
+        for o in (guided_bundle.get("subset_options") or [])
+    }
+    enriched_options_list: list[dict[str, Any]] = []
+    for opt in options_list:
+        p_nm = str(opt.get("name") or "").strip()
+        so = sub_opts_by_low.get(p_nm.lower()) or {}
+        pr_fmt = format_print_run(so.get("print_run") or opt.get("printRun") or "")
+        enriched_options_list.append({
+            **opt,
+            "subset_name": p_nm,
+            "matches_card_number": bool(so.get("matches_card_number", True)),
+            "card_number": str(so.get("card_number") or cn_clean),
+            "print_run": pr_fmt,
+            "printRun": pr_fmt,
+            "attributes": str(so.get("attributes_text") or ""),
+            "attribute_flags": dict(so.get("attribute_flags") or {}),
+            "is_auto": bool(so.get("is_auto", False)),
+            "auto_type": str(so.get("auto_type") or ""),
+            "is_relic": bool(so.get("is_relic", False)),
+            "relic_type": str(so.get("relic_type") or ""),
+            "is_rookie": bool(so.get("is_rookie", False)),
+            "subset_family": so.get("subset_family", ""),
+            "subset_tier": so.get("subset_tier", 0),
+            "rarity_rank": so.get("rarity_rank"),
+            "est_print_run": so.get("est_print_run"),
+        })
+
     return {
         "ok": True,
         "success": True,
@@ -4034,7 +4174,7 @@ def fast_parallel_options(
         "defaultParallel": default_par,
         "isInsertOnly": not eff_is_base,
         "parallels": parallels_sorted,
-        "options": options_list,
+        "options": enriched_options_list,
         "printRuns": print_runs,
         "totalCount": len(parallels_sorted),
         "subset_options": guided_bundle["subset_options"],
@@ -8327,6 +8467,17 @@ def resolve_card_parallels_map(
         for s_b in (cid_idx.get("subsets_by_base_cnum") or {}).get(target_base_norm) or []:
             if s_b not in cnum_subs:
                 cnum_subs.append(s_b)
+    if not cnum_subs and clean_cn:
+        try:
+            from Core.sqlite_store import query_card_parallels_map_sqlite
+
+            sq_pm = query_card_parallels_map_sqlite(set_clean, clean_cn)
+            for sq_r in sq_pm:
+                s_val = str(sq_r.get("subset") or "").strip()
+                if s_val and s_val not in cnum_subs:
+                    cnum_subs.append(s_val)
+        except Exception:
+            pass
     if cnum_subs:
         for s_c in cnum_subs:
             _add_sub(s_c)
@@ -8552,6 +8703,36 @@ def resolve_quick_base(
     sub_clean = str(current_subset or "").strip() or "Base"
 
     norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
+    if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
+        try:
+            from Core.sqlite_store import query_checklist_rows_for_card_sqlite, query_set_subsets_sqlite
+
+            sq_card_rows = query_checklist_rows_for_card_sqlite(
+                set_clean, card_number=cn_clean, set_checklists_dir=set_checklists_dir
+            ) if cn_clean else []
+            sq_set_subs = query_set_subsets_sqlite(set_clean, set_checklists_dir=set_checklists_dir)
+            combined_sq: list[dict[str, Any]] = []
+            if sq_card_rows:
+                combined_sq.extend(sq_card_rows)
+            if sq_set_subs:
+                for ss in sq_set_subs:
+                    combined_sq.append({
+                        "subset": ss["subset"],
+                        "card_number": "",
+                        "print_run": ss.get("print_run") or "",
+                        "attributes": ss.get("attributes") or "",
+                        "subset_family": ss.get("subset_family") or "",
+                        "subset_tier": ss.get("subset_tier") or "",
+                        "is_auto": bool(ss.get("is_auto")),
+                        "auto_type": ss.get("auto_type") or "",
+                        "is_relic": bool(ss.get("is_relic")),
+                        "relic_type": ss.get("relic_type") or "",
+                        "is_rookie": bool(ss.get("is_rookie")),
+                    })
+            if combined_sq:
+                norm_rows = _normalize_subset_rows_input(combined_sq, checklist_df=None, set_clean=set_clean)
+        except Exception:
+            pass
     if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
         cid_idx = get_set_checklist_cid_index(
             set_clean, checklist_path=checklist_path, set_checklists_dir=set_checklists_dir
@@ -8845,6 +9026,36 @@ def build_guided_subset_options(
 
     norm_rows = _normalize_subset_rows_input(subset_rows, checklist_df=checklist_df, set_clean=set_clean)
     if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
+        try:
+            from Core.sqlite_store import query_checklist_rows_for_card_sqlite, query_set_subsets_sqlite
+
+            sq_card_rows = query_checklist_rows_for_card_sqlite(
+                set_clean, card_number=cn_clean, set_checklists_dir=set_checklists_dir
+            ) if cn_clean else []
+            sq_set_subs = query_set_subsets_sqlite(set_clean, set_checklists_dir=set_checklists_dir)
+            combined_sq: list[dict[str, Any]] = []
+            if sq_card_rows:
+                combined_sq.extend(sq_card_rows)
+            if sq_set_subs:
+                for ss in sq_set_subs:
+                    combined_sq.append({
+                        "subset": ss["subset"],
+                        "card_number": "",
+                        "print_run": ss.get("print_run") or "",
+                        "attributes": ss.get("attributes") or "",
+                        "subset_family": ss.get("subset_family") or "",
+                        "subset_tier": ss.get("subset_tier") or "",
+                        "is_auto": bool(ss.get("is_auto")),
+                        "auto_type": ss.get("auto_type") or "",
+                        "is_relic": bool(ss.get("is_relic")),
+                        "relic_type": ss.get("relic_type") or "",
+                        "is_rookie": bool(ss.get("is_rookie")),
+                    })
+            if combined_sq:
+                norm_rows = _normalize_subset_rows_input(combined_sq, checklist_df=None, set_clean=set_clean)
+        except Exception:
+            pass
+    if not norm_rows and cid_idx is None and set_clean and set_clean != "Unknown Set":
         cid_idx = get_set_checklist_cid_index(
             set_clean, checklist_path=checklist_path, set_checklists_dir=set_checklists_dir
         )
@@ -8958,15 +9169,46 @@ def build_guided_subset_options(
             print_run=pr_str,
             est_print_run=est_pr,
         )
+        pr_fmt = format_print_run(pr_str)
+        is_auto_b = bool(ref_meta.get("is_auto")) if "is_auto" in ref_meta else bool(attrs_dict.get("auto"))
+        auto_type_s = str(ref_meta.get("auto_type") or ("Autograph" if is_auto_b else ""))
+        is_relic_b = bool(ref_meta.get("is_relic")) if "is_relic" in ref_meta else bool(attrs_dict.get("relic"))
+        relic_type_s = str(ref_meta.get("relic_type") or ("Relic" if is_relic_b else ""))
+        is_rookie_b = bool(ref_meta.get("is_rookie")) if "is_rookie" in ref_meta else bool(attrs_dict.get("rc"))
+        # Build canonical attribute summary string cleanly without clobbering dict `attributes` (backward-compat for tests)
+        attr_text_s = attr_str
+        if not attr_text_s:
+            toks_s: list[str] = []
+            if is_rookie_b:
+                toks_s.append("RC")
+            if is_auto_b:
+                toks_s.append("AU")
+            if is_relic_b:
+                toks_s.append("MEM")
+            if pr_fmt:
+                toks_s.append("SN")
+            attr_text_s = ", ".join(toks_s)
         prelim.append(
             {
+                "name": sub_nm,
+                "subset": sub_nm,
                 "subset_name": sub_nm,
                 "subset_family": fam,
                 "subset_tier": tier,
                 "_explicit_rarity_rank": int(explicit_rank) if explicit_rank is not None else None,
                 "est_print_run": int(est_pr) if est_pr is not None else None,
                 "matches_card_number": bool(matches_cnum),
+                "card_number": str(ref_meta.get("card_number") or (cn_clean if matches_cnum else "")),
+                "print_run": pr_fmt,
+                "printRun": pr_fmt,
                 "attributes": attrs_dict,
+                "attribute_flags": attrs_dict,
+                "attributes_text": attr_text_s,
+                "is_auto": is_auto_b,
+                "auto_type": auto_type_s,
+                "is_relic": is_relic_b,
+                "relic_type": relic_type_s,
+                "is_rookie": is_rookie_b,
             }
         )
 

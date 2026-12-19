@@ -2434,3 +2434,58 @@ def start_maintenance_scheduler_daemon(
 def stop_maintenance_scheduler_daemon() -> None:
     """Signals the maintenance scheduler daemon thread to exit promptly."""
     _DAEMON_STOP_EVENT.set()
+
+
+def spawn_detached_shutdown_log_sync(
+    *,
+    allow_in_test: bool = False,
+    popen_fn: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """
+    Spawns a detached, windowless `cli.py --bg-shutdown-log-sync` helper process so
+    daily log digest regeneration + Google Drive sync finishes even after the Hub exits.
+    Automatically disabled in pytest, isolated test vault, and sandbox modes unless
+    `allow_in_test=True`.
+    """
+    import subprocess
+    import sys
+
+    if not allow_in_test:
+        if os.environ.get("PYTEST_CURRENT_TEST") or str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+            return {"ok": True, "spawned": False, "reason": "disabled_in_test"}
+        try:
+            from Core.config import is_dev_sandbox_overlay
+
+            if is_dev_sandbox_overlay():
+                return {"ok": True, "spawned": False, "reason": "disabled_in_sandbox"}
+        except Exception:
+            pass
+
+    cli_py = Path(__file__).resolve().parent.parent / "cli.py"
+    cmd = [sys.executable, str(cli_py), "--bg-shutdown-log-sync"]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+        new_grp = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        no_win = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        kwargs["creationflags"] = detached | new_grp | no_win
+    else:
+        kwargs["start_new_session"] = True
+
+    spawner = popen_fn if popen_fn is not None else subprocess.Popen
+    try:
+        proc = spawner(cmd, **kwargs)
+        return {
+            "ok": True,
+            "spawned": True,
+            "cmd": cmd,
+            "pid": getattr(proc, "pid", None),
+            "creationflags": kwargs.get("creationflags", 0),
+        }
+    except Exception as exc:
+        return {"ok": False, "spawned": False, "error": str(exc), "cmd": cmd}

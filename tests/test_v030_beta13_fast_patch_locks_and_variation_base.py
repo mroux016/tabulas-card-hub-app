@@ -337,7 +337,10 @@ def test_patch_single_sku_fast_compact_no_rglob_and_patch_batch(isolated_beta13_
     assert rglob_calls == 0
     assert elapsed_ms < 2000.0
 
-    # Verify disk persisted cleanly with all 1,005 rows intact
+    # Verify disk persisted cleanly with all 1,005 rows intact (flush debounced SQLite CSV mirror first)
+    from Core.sqlite_store import flush_inventory_csv_mirror
+
+    flush_inventory_csv_mirror(force=True)
     disk_df = pd.read_csv(isolated_beta13_env["inv_file"], dtype=str, keep_default_na=False)
     assert len(disk_df) == 1005
     row_disk = disk_df[disk_df["SKU"] == "1019429"].iloc[0]

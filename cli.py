@@ -7192,6 +7192,7 @@ def main():
     parser.add_argument("--version", "--check-versions", action="store_true", dest="check_versions")
     parser.add_argument("--bg-job", type=str)
     parser.add_argument("--startup-maintenance", action="store_true")
+    parser.add_argument("--bg-shutdown-log-sync", action="store_true")
     parser.add_argument("--auto-scrape", action="store_true")
     parser.add_argument("--download-all-images", action="store_true")
     parser.add_argument("--auto-upgrade", action="store_true")
@@ -7219,6 +7220,19 @@ def main():
         return
     if args.bg_job:
         run_background_job_from_file(Path(args.bg_job))
+        return
+    if args.bg_shutdown_log_sync:
+        from Core.log_digest import run_daily_log_digest
+        from Core.settings_backup import sync_daily_logs_to_gdrive
+
+        try:
+            run_daily_log_digest(mode="today", sync_to_gdrive=False, force=True)
+        except Exception:
+            pass
+        try:
+            sync_daily_logs_to_gdrive()
+        except Exception:
+            pass
         return
     if args.startup_maintenance:
         res = run_startup_maintenance()

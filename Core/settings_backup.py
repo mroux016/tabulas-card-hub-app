@@ -1118,6 +1118,11 @@ def locate_rclone_config() -> Optional[Path]:
     return None
 
 
+def get_last_log_sync_state() -> dict[str, Any]:
+    """Returns a copy of the last daily log sync status (timestamp, file count, remote dest)."""
+    return dict(_LAST_LOG_SYNC_STATE)
+
+
 def sync_daily_logs_to_gdrive(
     *,
     date_str: Optional[str] = None,
@@ -1161,6 +1166,37 @@ def sync_daily_logs_to_gdrive(
             from Core.master_logger import get_daily_log_dir
 
             src_day_dir = get_daily_log_dir(dt=_dt.strptime(eff_date, "%Y-%m-%d")) if re.match(r"^\d{4}-\d{2}-\d{2}$", eff_date) else get_daily_log_dir()
+
+        # Always regenerate eff_date's YYYYMMDD_tabulas_digest.txt from live YYYYMMDD_master.log BEFORE staging
+        digest_regenerated = False
+        digest_path_str = ""
+        try:
+            eff_logs_root = Path(logs_root) if logs_root is not None else src_day_dir.parent
+            if eff_logs_root.name == eff_date:
+                eff_logs_root = eff_logs_root.parent
+            ymd_eff = eff_date.replace("-", "")
+            if src_day_dir.is_dir():
+                target_digest_p = src_day_dir / f"{ymd_eff}_tabulas_digest.txt"
+                _cfg.assert_pytest_prod_write_blocked(target_digest_p, operation="sync_daily_logs_digest_regen")
+                _cfg.assert_sandbox_write_allowed(target_digest_p)
+                from Core.log_digest import find_master_log_for_date, run_daily_log_digest
+
+                master_log_p = find_master_log_for_date(eff_date, logs_root=eff_logs_root)
+                if master_log_p is not None and master_log_p.is_file():
+                    dig_res = run_daily_log_digest(
+                        target_date=eff_date,
+                        logs_root=eff_logs_root,
+                        digests_dir=src_day_dir,
+                        sync_to_gdrive=False,
+                        force=True,
+                    )
+                    if dig_res.get("ok") and target_digest_p.is_file():
+                        digest_regenerated = True
+                        digest_path_str = str(target_digest_p)
+        except Exception as _dig_exc:
+            if "PYTEST PROD WRITE BLOCKED" in str(_dig_exc):
+                raise
+            logging.getLogger(__name__).warning("Digest regeneration before log sync failed: %s", _dig_exc)
 
         base_stage = Path(stage_root) if stage_root is not None else (Path(tempfile.gettempdir()) / "tabulas_log_sync_stage")
         stage_dir = (base_stage / "sandbox" / eff_date) if is_sb else (base_stage / eff_date)
@@ -1219,7 +1255,7 @@ def sync_daily_logs_to_gdrive(
         if runner is None and str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
             elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
             last_utc = _dt.now(_tz.utc).isoformat(timespec="seconds")
-            return {
+            res_skip = {
                 "ok": True,
                 "success": True,
                 "skipped_live_rclone": True,
@@ -1230,8 +1266,12 @@ def sync_daily_logs_to_gdrive(
                 "sandbox_mode": is_sb,
                 "elapsed_ms": elapsed_ms,
                 "last_synced_at_utc": last_utc,
+                "digest_regenerated": digest_regenerated,
+                "digest_path": digest_path_str,
                 "message": f"Staged {synced_files}/{total_files} log file(s) (live rclone skipped in isolated test).",
             }
+            _LAST_LOG_SYNC_STATE.update(res_skip)
+            return res_skip
 
         exe_p = Path(rclone_bin) if rclone_bin is not None else locate_rclone_binary()
         if exe_p is None or (runner is None and not exe_p.is_file()):
@@ -1305,6 +1345,8 @@ def sync_daily_logs_to_gdrive(
             "sandbox_mode": is_sb,
             "elapsed_ms": elapsed_ms,
             "last_synced_at_utc": last_utc,
+            "digest_regenerated": digest_regenerated,
+            "digest_path": digest_path_str,
             "message": f"Synced {synced_files} changed ({total_files} total) log file(s) to {remote_dest} in {elapsed_ms}ms.",
         }
         _LAST_LOG_SYNC_STATE.update(res)

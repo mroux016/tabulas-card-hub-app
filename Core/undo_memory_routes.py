@@ -57,6 +57,7 @@ DEV_AND_UNDO_ROUTE_PREFIXES = (
     "/api/dev/memory-stats",
     "/api/dev/purge-memory",
     "/api/system/shutdown",
+    "/api/shutdown",
     "/api/review/guided",
 )
 _OWNED_ROUTE_PREFIXES = DEV_AND_UNDO_ROUTE_PREFIXES
@@ -635,8 +636,8 @@ def handle_undo_memory_http_request(
             finally:
                 end_inline()
 
-        # 8. POST /api/system/shutdown (HTTP 200 flushed BEFORE 0.15s daemon timer runs shutdown)
-        if clean_route == "/api/system/shutdown" and m_up == "POST":
+        # 8. POST /api/system/shutdown & /api/shutdown alias (HTTP 200 flushed BEFORE 0.15s daemon timer runs shutdown)
+        if clean_route in ("/api/system/shutdown", "/api/shutdown") and m_up == "POST":
             is_dry_run = _parse_bool(
                 body.get("dry_run") if "dry_run" in body else body.get("dryRun"),
                 default=False,

@@ -142,6 +142,7 @@ def extract_all_server_routes() -> dict[str, set[str]]:
         "/api/dev/checklist-cleanup/restore",
         "/api/dev/purge-memory",
         "/api/system/shutdown",
+        "/api/shutdown",
         "/api/inventory/edit-sku/preview",
         "/api/inventory/edit-sku",
         "/api/review/guided/potential-matches",
@@ -1333,6 +1334,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/index.html",
         "/favicon.ico",
         "/api/vendor/react.production.min.js",
+        "/static/dist/app.bundle.js",
+        "/api/backup/sync-logs/status",
         "/static/cards/2026_Topps_Baseball/1000001_F.png",
         "/static/templates/2026_Topps_Baseball/sample_tmpl.jpg",
         f"/static/batches/{b_name}/2000001_F.png",
@@ -1726,6 +1729,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/inventory/audit-attributes", {"dry_run": True, "apply_fixes": False, "async_mode": False})
     hit("POST", "/api/checklists/cleanup-redundant-subsets", {"dry_run": True, "async_mode": False})
     hit("POST", "/api/devtools/sync-logs-now", {})
+    hit("POST", "/api/dev/sync-logs", {})
+    hit("POST", "/api/backup/sync-logs", {})
     sample_pdf_b64 = base64.b64encode(b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n").decode("ascii")
     st_po, b_po = hit(
         "POST",
@@ -1766,6 +1771,7 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/inventory/edit-sku/preview", {"old_sku": "1000001", "new_sku": "1009998"})
     hit("POST", "/api/inventory/edit-sku", {"old_sku": "MISSING_OLD", "new_sku": "1009998"})
     hit("POST", "/api/system/shutdown", {"exit_process": False})
+    hit("POST", "/api/shutdown", {"dry_run": True})
 
     # --- 3. Exercise 100% of PUT & DELETE routes ---
     hit("PUT", "/api/scope-filters/presets", {"name": "PutPreset", "scope_filters": [{"set": "2026 Topps Baseball"}]})

@@ -1788,6 +1788,33 @@ def shutdown_all_resources(
             except Exception:
                 pass
 
+        # Step 4a: Flush SQLite WAL CSV mirror & close SQLite connections cleanly
+        try:
+            from Core.sqlite_store import flush_inventory_csv_mirror, shutdown_sqlite_store
+
+            flush_res_sq = flush_inventory_csv_mirror(force=True)
+            shutdown_sqlite_store(flush_csv=True)
+            _write_shutdown_log_line(
+                sd_fh,
+                f"STEP_4A_SQLITE_SHUTDOWN flushed={flush_res_sq.get('flushed')} rows={flush_res_sq.get('rows')}",
+            )
+        except Exception as _sq_exc:
+            _write_shutdown_log_line(sd_fh, f"STEP_4A_SQLITE_SHUTDOWN_ERROR err={_sq_exc}")
+
+        # Step 4b: Spawn detached shutdown log digest + Google Drive sync (auto-disabled in pytest/sandbox)
+        if not str(reason).endswith("_test") and "dry" not in str(reason).lower():
+            try:
+                from Core.maintenance_scheduler import spawn_detached_shutdown_log_sync
+
+                bg_sync_res = spawn_detached_shutdown_log_sync()
+                _write_shutdown_log_line(
+                    sd_fh,
+                    f"STEP_4B_DETACHED_LOG_SYNC spawned={bg_sync_res.get('spawned')} "
+                    f"reason={bg_sync_res.get('reason', 'ok')} pid={bg_sync_res.get('pid')}",
+                )
+            except Exception as _bg_exc:
+                _write_shutdown_log_line(sd_fh, f"STEP_4B_DETACHED_LOG_SYNC_ERROR err={_bg_exc}")
+
         # Step 4: Flush stdout/stderr WITHOUT closing them, and guard logging.shutdown() at end
         try:
             _flush_logs_and_streams(closing_process=bool(exit_process))

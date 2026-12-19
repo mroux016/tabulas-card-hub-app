@@ -1349,12 +1349,27 @@ _MISMATCH_FIELD_CATEGORIES: dict[str, str] = {
     "Auto_Type": "Auto",
     "Print Run": "Print Run / Serial",
     "Is_Relic": "Relic",
+    "Relic_Type": "Relic",
     "Is_Rookie": "Rookie",
     "Subset": "Subset",
     "Player": "Player/Team",
     "Team": "Player/Team",
     "Attributes": "Attributes",
 }
+
+
+def _load_set_checklist_df_via_sqlite_or_csv(set_name: str, checklist_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    if checklist_df is not None and not checklist_df.empty:
+        return _load_set_checklist_df_for_attrs(set_name, checklist_df=checklist_df)
+    try:
+        from Core.sqlite_store import query_checklist_rows_for_card_sqlite
+
+        sq_rows = query_checklist_rows_for_card_sqlite(set_name, card_number="")
+        if sq_rows:
+            return pd.DataFrame(sq_rows)
+    except Exception:
+        pass
+    return _load_set_checklist_df_for_attrs(set_name, checklist_df=None)
 
 
 def audit_inventory_attributes_against_checklist(
@@ -1406,6 +1421,11 @@ def audit_inventory_attributes_against_checklist(
         sub_filter_low = ""
     search_low = str(search_query or "").strip().lower()
     want_types = {str(t).strip().lower() for t in (mismatch_types or ()) if str(t or "").strip() and str(t).strip().lower() != "all"}
+    want_types_norm = set(want_types)
+    if "unmatched_parallel" in want_types_norm:
+        want_types_norm.add("unmatched parallel")
+    if "unmatched parallel" in want_types_norm:
+        want_types_norm.add("unmatched_parallel")
 
     mismatches: list[dict[str, Any]] = []
     skipped_overridden = 0
@@ -1447,7 +1467,7 @@ def audit_inventory_attributes_against_checklist(
             cancelled = True
             break
         sets_scanned += 1
-        chk_source = _load_set_checklist_df_for_attrs(set_s, checklist_df=checklist_df)
+        chk_source = _load_set_checklist_df_via_sqlite_or_csv(set_s, checklist_df=checklist_df)
         set_index = _build_set_checklist_attr_index(set_s, chk_source)
         set_scanned = 0
         set_mm_count = 0
@@ -1474,9 +1494,31 @@ def audit_inventory_attributes_against_checklist(
             if not chk.get("found"):
                 continue
 
+            is_assigned_parallel = sub_s.strip().lower() not in ("", "base", "base set")
+            if chk.get("subset_corrected"):
+                # HARD RULE: NEVER propose reverting an assigned non-empty parallel/subset to Base
+                # (or comparing its attributes against the wrong Base/unrelated row).
+                if is_assigned_parallel:
+                    if want_types_norm and not (want_types_norm & {"unmatched parallel", "unmatched_parallel"}):
+                        continue
+                    set_mm_count += 1
+                    mismatches.append({
+                        "sku": sku_s,
+                        "set": set_s,
+                        "card_number": cnum_s,
+                        "subset": sub_s,
+                        "player": str(row_rec.get("Player") or chk.get("Player") or ""),
+                        "team": str(row_rec.get("Team") or chk.get("Team") or ""),
+                        "mismatch_categories": ["Unmatched Parallel"],
+                        "unmatched_parallel": True,
+                        "informational": True,
+                        "exclude_from_bulk_apply": True,
+                        "diffs": {},
+                        "reason": f"Assigned parallel '{sub_s}' not found in checklist for #{cnum_s}",
+                    })
+                continue
+
             diffs: dict[str, dict[str, Any]] = {}
-            if chk.get("subset_corrected") and sub_s.lower() != chk["subset_parallel"].lower():
-                diffs["Subset"] = {"current": sub_s, "checklist": chk["subset_parallel"]}
             cur_pr = format_print_run(row_rec.get("Print Run") or "")
             if cur_pr != chk["Print_Run"]:
                 diffs["Print Run"] = {"current": cur_pr, "checklist": chk["Print_Run"]}
@@ -1489,6 +1531,9 @@ def audit_inventory_attributes_against_checklist(
             cur_relic = _bool_str(row_rec.get("Is_Relic"))
             if cur_relic != bool(chk["Is_Relic"]):
                 diffs["Is_Relic"] = {"current": cur_relic, "checklist": bool(chk["Is_Relic"])}
+            cur_rtype = str(row_rec.get("Relic_Type") or "").strip()
+            if cur_rtype != str(chk["Relic_Type"] or "").strip():
+                diffs["Relic_Type"] = {"current": cur_rtype, "checklist": str(chk["Relic_Type"] or "").strip()}
             cur_rc = _bool_str(row_rec.get("Is_Rookie"))
             if cur_rc != bool(chk["Is_Rookie"]):
                 diffs["Is_Rookie"] = {"current": cur_rc, "checklist": bool(chk["Is_Rookie"])}
@@ -1503,9 +1548,9 @@ def audit_inventory_attributes_against_checklist(
                 _MISMATCH_FIELD_CATEGORIES.get(k, k)
                 for k in diffs.keys()
             })
-            if want_types:
+            if want_types_norm:
                 cat_lows = {c.lower() for c in categories} | {k.lower() for k in diffs.keys()}
-                if not (want_types & cat_lows):
+                if not (want_types_norm & cat_lows):
                     continue
 
             set_mm_count += 1
@@ -1530,8 +1575,7 @@ def audit_inventory_attributes_against_checklist(
                 except Exception:
                     pass
 
-                if "Subset" in diffs:
-                    df_in.at[idx_r, "Subset"] = chk["subset_parallel"]
+                # HARD RULE: never mutate Subset during attribute audit apply_fixes
                 df_in.at[idx_r, "Print Run"] = chk["Print_Run"]
                 df_in.at[idx_r, "Is_Auto"] = "True" if chk["Is_Auto"] else "False"
                 df_in.at[idx_r, "Auto_Type"] = chk["Auto_Type"]
@@ -2365,7 +2409,12 @@ def _maybe_create_inventory_auto_backup(
     return snap_path
 
 
-def save_inventory_df(df: pd.DataFrame, *, allow_mass_delete: bool = False) -> pd.DataFrame:
+def save_inventory_df(
+    df: pd.DataFrame,
+    *,
+    allow_mass_delete: bool = False,
+    _skip_sqlite_sync: bool = False,
+) -> pd.DataFrame:
     """
     Saves Inventory/Inventory.csv safely with all standard, graded, and preserved extra columns.
     Includes a Catastrophic Inventory Shrink Guard (>= 50 existing rows -> < 50% new rows blocked
@@ -2437,6 +2486,14 @@ def save_inventory_df(df: pd.DataFrame, *, allow_mass_delete: bool = False) -> p
             inv_file,
             lambda tmp_p: out.to_csv(tmp_p, index=False, encoding="utf-8-sig"),
         )
+    if not _skip_sqlite_sync:
+        try:
+            from Core.sqlite_store import replace_all_inventory_rows_in_db
+
+            replace_all_inventory_rows_in_db(out, csv_path=inv_file)
+        except Exception as exc:
+            if "PYTEST PROD WRITE BLOCKED" in str(exc):
+                raise
     return out
 
 

@@ -2,6 +2,21 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.31.0-beta.1] — 2026-12-18 — SQLite WAL Live Runtime Store, Pre-Compiled esbuild Frontend, Instant Parallel Attribute Sync, Inline Deep-Dive & Comp Audit Editing, App-Wide Nav History, Non-Reverting Attribute Auditor, and Shutdown Log Sync
+
+### Architecture & Performance
+- **SQLite WAL Live Runtime Store (`Core/sqlite_store.py`, `Core/database.py`, `launch_tabulas_hub.py`)**: Added `Data/tabulas_core.sqlite3` with indexed `inventory_skus` and `checklist_rows` tables, WAL pragmas, `?mode=ro` readers, and Prod/Sandbox write firewalls. Single-SKU `PATCH /api/inventory/<sku>` and `POST /api/inventory/patch-batch` update SQLite + mem caches in-place with zero synchronous full-CSV rewrite, coalescing 5s debounced `Inventory.csv` mirror flushes (preserving the 50% catastrophic shrink guard) and async scoped `_Cards` file renames.
+- **Pre-Compiled Modular `esbuild` Frontend (`frontend/`, `tools/build_frontend.py`, `launch_tabulas_hub.py`, `tools/check_or_bump_version.py`)**: Added standalone native `esbuild` build compiling modular components (`CardIdentityEditor.jsx`, `AttributeAuditWorkspace.jsx`, `RedundantSubsetsWorkspace.jsx`, `useNavHistory.js`) and `App.jsx` into `frontend/dist/app.bundle.js` (+ `.map`) in ~141ms. Served directly on `GET /` without runtime `babel.min.js` transpilation (retaining safe fallback) and added bundle freshness enforcement in `tools/check_or_bump_version.py`.
+
+### Editor, Deep-Dive & Audit Workflows
+- **Instant Attribute Auto-Sync & Enriched `parallel-options` (`Core/review_api_helpers.py`, `CardIdentityEditor.jsx`, `App.jsx`)**: Backed lookup/parallel endpoints by SQLite WAL and enriched every option with `print_run`, `attributes` / `attributes_text`, `is_auto`, `auto_type`, `is_relic`, `relic_type`, and `is_rookie` for immediate live attribute sync on parallel/insert selection or Quick Base click.
+- **Inline Deep-Dive & Comp Audit Drawer Editing (`App.jsx`, `CardIdentityEditor.jsx`)**: Embedded `CardIdentityEditor` inside `GradingDeepDiveStudio` and inside `CompAuditDrawer` (opened by clicking any Card Number in Values & Comps) with `Save` and `Save & Refresh Comps`.
+- **App-Wide `useNavHistory` Back Stack (`useNavHistory.js`, `App.jsx`)**: Replaced hardcoded Back buttons with a 50-entry stack preserving `{page, params, filterState, scrollTop}` and dynamic labels across multi-hop navigation.
+- **Non-Reverting Attribute Auditor (`Core/database.py`, `AttributeAuditWorkspace.jsx`)**: NEVER proposes reverting an assigned non-empty parallel/subset to `Base`; emits informational `unmatched_parallel` rows excluded from bulk apply and adds an `Unmatched Parallel` filter chip.
+
+### Settings, Log Sync & Clean Shutdown
+- **Settings → Updates & Backup Log Sync & Detached Shutdown Sync (`Core/settings_backup.py`, `Core/maintenance_scheduler.py`, `Core/memory_manager.py`, `Core/undo_memory_routes.py`, `cli.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Moved `☁️ Sync Logs Now` to Settings → Updates & Backup (`POST /api/backup/sync-logs`), always regenerating `YYYYMMDD_tabulas_digest.txt` from live `master.log` before staging/`rclone`. Added `POST /api/shutdown` alias, synchronous SQLite CSV mirror flush on exit, and detached windowless `cli.py --bg-shutdown-log-sync` helper (auto-disabled in pytest/sandbox).
+
 ## [v0.30.0-beta.13] — 2026-12-18 — Single-SKU PATCH & Scoped Lock-Free File Sync, Variation-Suffix Matching & Zero Silent Subset Overwrites, Cached/Paginated Values & Comps, and Memoized UI Polling
 
 ### Performance & Concurrency

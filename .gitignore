@@ -22,3 +22,7 @@ Thumbs.db
 tests/fixtures/real_cards/
 
 _sandbox_fixtures/
+
+# Pre-compiled frontend toolchain (keep frontend/dist/ tracked)
+frontend/node_modules/
+frontend/bin/

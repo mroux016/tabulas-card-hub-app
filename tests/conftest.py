@@ -141,6 +141,7 @@ def _global_pytest_prod_write_firewall(tmp_path: Path, monkeypatch: pytest.Monke
         "MARKET_COMPS_CACHE_FILE": base / "Data" / "Sales_Hub" / "Market_Comps.csv",
         "EXPENSES_CSV_FILE": base / "Data" / "Bookkeeping" / "Expenses.csv",
         "COLLECTION_HISTORY_FILE": base / "Data" / "Collection" / "Collection_Value_History.csv",
+        "CORE_SQLITE_DB_PATH": base / "Data" / "tabulas_core.sqlite3",
         "TRACKING_FILE": base / "Cache" / "Checklists" / "tracked_sets.json",
         "SET_CART_JSON_FILE": base / "Cache" / "Checklists" / "tcdb_set_cart.json",
         "_DEFAULT_VALUATION_DB_PATH": val_db,
@@ -255,4 +256,12 @@ def _global_pytest_prod_write_firewall(tmp_path: Path, monkeypatch: pytest.Monke
             ),
         )
 
-    return iso
+    sq_mod = sys.modules.get("Core.sqlite_store")
+    if sq_mod is not None and hasattr(sq_mod, "reset_sqlite_store_for_tests"):
+        sq_mod.reset_sqlite_store_for_tests()
+
+    yield iso
+
+    sq_mod_after = sys.modules.get("Core.sqlite_store")
+    if sq_mod_after is not None and hasattr(sq_mod_after, "reset_sqlite_store_for_tests"):
+        sq_mod_after.reset_sqlite_store_for_tests()
