@@ -655,6 +655,35 @@ def run_incremental_visual_db_sync(
             except Exception:
                 pass
 
+    # Gracefully skip sets whose Reference Library folder does not exist (INFO, not WARN/ERROR)
+    if clean_sets:
+        valid_sets: list[str] = []
+        skipped_missing_folders: list[str] = []
+        for s_name in clean_sets:
+            cand_dir = Path(REFERENCE_TEMPLATES_DIR) / sanitize_filename_part(s_name)
+            cand_dir_raw = Path(REFERENCE_TEMPLATES_DIR) / s_name
+            if cand_dir.is_dir() or cand_dir_raw.is_dir():
+                valid_sets.append(s_name)
+            else:
+                skipped_missing_folders.append(s_name)
+        if skipped_missing_folders:
+            _emit(
+                f"ℹ️ [Visual DB Sync] INFO: Skipping {len(skipped_missing_folders)} set(s) with no Reference Library folder yet: "
+                + ", ".join(skipped_missing_folders[:5])
+            )
+        if not valid_sets:
+            _emit("ℹ️ [Visual DB Sync] INFO: No existing Reference Library folders to sync — skipping cleanly.")
+            return {
+                "ok": True,
+                "reason": reason,
+                "set_names": [],
+                "skipped_missing_folders": skipped_missing_folders,
+                "neural": {"skipped": True, "newly_embedded": 0, "skipped_cached": 0},
+                "prototypes": {"skipped": True},
+            }
+        clean_sets = valid_sets
+        scope_lbl = ", ".join(clean_sets[:5]) + (f" (+{len(clean_sets) - 5} more)" if len(clean_sets) > 5 else "")
+
     try:
         from Core.review_api_helpers import bump_reference_cache_generation
 
@@ -722,6 +751,41 @@ def _run_incremental_prototype_hook_after_tcdb_scrape(
     update reference caches, DINOv2 embeddings, and `Proto_Card`/`Proto_Finish` caches.
     """
     pl = payload if isinstance(payload, dict) else {}
+    # Never run synchronous DINOv2 neural embedding or prototype composite rebuild inline
+    # at the end of a foreground Image Download job; enqueue ONLY sets with newly downloaded images.
+    if str(job_type or "").strip() in ("tcdb_download_all_images", "tcdb_checklist_and_images"):
+        newly_dl = 0
+        dl_sets: list[str] = []
+        try:
+            from Core.scraper_engine import get_last_image_download_summary
+
+            sum_info = get_last_image_download_summary() or {}
+            newly_dl = int(sum_info.get("newly_downloaded") or 0)
+            dl_sets = [str(s).strip() for s in (sum_info.get("sets") or []) if str(s or "").strip()]
+        except Exception:
+            newly_dl = 0
+            dl_sets = []
+        if newly_dl <= 0 or not dl_sets:
+            if log_cb:
+                log_cb(f"ℹ️ [Visual DB Sync] INFO: 0 newly downloaded images after {job_type} — skipping idle enqueue.")
+            return {"ok": True, "queued": False, "newly_downloaded": 0}
+        try:
+            from Core.idle_governor import enqueue_micro_task
+
+            enq = enqueue_micro_task(
+                "visual_index_sync",
+                {"sets": dl_sets, "newly_downloaded": newly_dl},
+            )
+            if log_cb:
+                log_cb(
+                    f"ℹ️ [Visual DB Sync] Deferred {newly_dl} newly downloaded image(s) across {len(dl_sets)} set(s) to Idle Governor micro-task queue."
+                )
+            return {"ok": True, "queued": True, "newly_downloaded": newly_dl, "task": enq.get("task")}
+        except Exception as exc:
+            if log_cb:
+                log_cb(f"ℹ️ [Visual DB Sync] INFO: Could not enqueue idle micro-task: {exc}")
+            return {"ok": False, "queued": False}
+
     raw_tq = pl.get("target_queue") if pl.get("target_queue") is not None else pl.get("selected_tcdb_sets")
     set_names: Optional[list[str]] = None
     extracted: list[str] = []
@@ -2277,10 +2341,15 @@ def start_or_queue_background_job(
             else ((BASE_DIR / "cli.py") if (BASE_DIR / "cli.py").exists() else _cli_self)
         )
         cmd = [worker_python, "-u", str(cli_exe_path), "--bg-job", str(payload_file)]
-        creation_flags = 0
-        if sys.platform.startswith("win"):
-            creation_flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
-            creation_flags |= int(getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000))
+        try:
+            from Core.idle_governor import get_subprocess_priority_flags
+
+            creation_flags = get_subprocess_priority_flags("foreground")
+        except Exception:
+            creation_flags = 0
+            if sys.platform.startswith("win"):
+                creation_flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+                creation_flags |= int(getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000))
 
         env = os.environ.copy()
         env["CARDS_BASE_DIR"] = os.environ.get("CARDS_BASE_DIR") or str(BASE_DIR)
@@ -4919,6 +4988,12 @@ def run_background_job_from_file(payload_path: Path):
         pid=my_pid,
         details={"title": title, "run_log_file": str(run_log_path)},
     )
+    try:
+        from Core.idle_governor import notify_foreground_job_start
+
+        notify_foreground_job_start(f"{target_lane}:{job_type}:{my_pid}", job_type=job_type)
+    except Exception:
+        pass
 
     _bg_redirect_fh = None
     _bg_tee_stream: Optional[_WorkerStdoutTee] = None
@@ -7190,6 +7265,12 @@ def run_background_job_from_file(payload_path: Path):
         )
         write_job_state("FAILED", job_type, title, current=state_tracker["current"], total=state_tracker["total"], current_item=f"Error: {e}", start_epoch=start_ep, pid=0, error_msg=str(e), lane=target_lane)
     finally:
+        try:
+            from Core.idle_governor import notify_foreground_job_finish
+
+            notify_foreground_job_finish(f"{target_lane}:{job_type}:{my_pid}", job_type=job_type)
+        except Exception:
+            pass
         was_stopped = _stop_check_cb() or bool(cp_tracker.get("stopped_cooperatively"))
         _hb_stop.set()
         release_gpu_worker_slot()
@@ -7229,6 +7310,9 @@ def main():
     parser = argparse.ArgumentParser(description="Tabulas Card Management Hub CLI & Background Worker")
     parser.add_argument("--version", "--check-versions", action="store_true", dest="check_versions")
     parser.add_argument("--bg-job", type=str)
+    parser.add_argument("--bg-idle-micro-task", action="store_true")
+    parser.add_argument("--task-id", type=str, default="")
+    parser.add_argument("--manual-override", action="store_true")
     parser.add_argument("--startup-maintenance", action="store_true")
     parser.add_argument("--bg-shutdown-log-sync", action="store_true")
     parser.add_argument("--auto-scrape", action="store_true")
@@ -7258,6 +7342,15 @@ def main():
         return
     if args.bg_job:
         run_background_job_from_file(Path(args.bg_job))
+        return
+    if args.bg_idle_micro_task:
+        from Core.idle_governor import run_next_micro_chunk
+
+        res_idle = run_next_micro_chunk(
+            task_id=str(args.task_id or "").strip(),
+            manual_override=bool(args.manual_override),
+        )
+        print(json.dumps(res_idle))
         return
     if args.bg_shutdown_log_sync:
         from Core.log_digest import run_daily_log_digest

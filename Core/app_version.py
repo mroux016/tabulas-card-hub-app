@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.31.0-beta.2"
-DEFAULT_FALLBACK_DATE = "2026-12-18"
+DEFAULT_FALLBACK_VERSION = "0.31.0-beta.3"
+DEFAULT_FALLBACK_DATE = "2026-12-22"
 DEFAULT_FALLBACK_TITLE = (
-    "Normalized 3-Database Relational SQLite Architecture, Progressive WebP Reference Thumbnails, Audit Queue & Unmatched Parallel Fix, Authoritative Valuation Pricing, and Multi-Hop Nav Fix"
+    "Unified CF Clearance, Idle Resource Governor, Lock/Stall Fixes, Pricing Settings #310 & Live Alerts"
 )
 
 _PRE_STAGE_RANKS = {

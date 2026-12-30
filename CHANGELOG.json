@@ -3,6 +3,33 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.31.0-beta.3",
+      "date": "2026-12-22",
+      "title": "Unified CF Clearance, Idle Resource Governor, Lock/Stall Fixes, Pricing Settings #310 & Live Alerts",
+      "summary": "Eliminates the 283s–534s backend request stalls, fixes React #310 crash on Settings -> Pricing Rules with hardened error boundary recovery, unifies Cloudflare human-intervention clearance across TCDB and 130point with session skip, introduces the 15-minute Idle Resource Governor with interruptible micro-chunks and OS priority tiers, replaces the frozen 250-alert list with live inventory-backed grading/pricing alerts, adds eBay OAuth startup auto-refresh with clear optional User token status, fixes Values & Comps first-load hydration race, fixes dirty_sets_cb and inline post-download visual sync stalls, and restricts the notification bell unread dot strictly to error/high-importance alerts.",
+      "sections": {
+        "Performance, Locks & Concurrency": [
+          "Eliminated 283s–534s Backend Stalls (`Core/config.py`, `Core/catalog_db.py`, `Core/scraper_engine.py`, `launch_tabulas_hub.py`): Memoized `ensure_directories()` by root configuration to stop 38 repeated cross-drive `mkdir()` syscalls per request; moved checklist CSV parsing outside `_CATALOG_WRITE_LOCK` and added background ingest on non-blocking reads plus `get_catalog_set_summary_map()`; added persistent mtime-keyed `plan_preview_cache.json` fast-path to `build_scraper_execution_plan()`; switched `GET /api/values-comps/detail` to cached inventory with single-pass `build_values_comps_detail()`; keyed `GET /api/values-comps/list` cache by WAL-aware inventory signature and stopped caching empty prewarm lists; cached `build_canonical_set_name_lookup()`.",
+          "Eliminated Stranded `/api/scan-staging/state` Pollers (`App.jsx`): Scoped `fetchMonitorStagingState` strictly to visible Live Monitor (5s interval) and added `AbortController` + `inFlight` guards on both monitor and scan-ingestion staging pollers, plus immediate pending feedback on Checklist Builder plan preview and job starts."
+        ],
+        "Unified Cloudflare Clearance & Idle Resource Governor": [
+          "Unified App-Wide Cloudflare Clearance Manager (`Core/cf_clearance_manager.py`, `Core/valuation_engine.py`, `Core/scraper_engine.py`, `launch_tabulas_hub.py`, `App.jsx`): Serialized cross-process CF clearance across `tcdb.com` and `130point.com`, persisted domain-scoped `cf_cookies_<slug>.json`, reused freshly captured cookies across queued waiters, disabled real browser spawning in pytest, added `GET /api/cf/status` and `POST /api/cf/skip`, embedded `cf_status` in `/api/lanes`, and added a unified CF banner with `Skip <domain> for this session`.",
+          "True Idle-Only Resource Governor & OS Process Priority (`Core/idle_governor.py`, `Core/maintenance_scheduler.py`, `cli.py`, `launch_tabulas_hub.py`, `App.jsx`): Enforced strict 15-minute startup AND 15-minute user-inactivity cooldowns before idle micro-tasks run, added resumable persisted cursors and `<2s` yield on activity/foreground job start, set `BELOW_NORMAL_PRIORITY_CLASS` for foreground workers and `IDLE_PRIORITY_CLASS` for idle micro-tasks, exposed `POST /api/activity/ping`, `GET /api/idle-governor/status`, and `POST /api/idle-governor/run-now`, and added a throttled UI activity heartbeat plus Live Monitor status pill with manual `Run Now` override."
+        ],
+        "Bug Fixes & UI Polish": [
+          "eBay OAuth Startup Auto-Refresh & Clear User Token Diagnostics (`Core/market_engine.py`, `Core/health_checks.py`, `launch_tabulas_hub.py`): Added non-blocking startup warm-up (`warmup_ebay_oauth_async`, disabled in pytest), added optional User refresh-token support (`refresh_ebay_user_token`/`refresh_ebay_oauth_tokens`), and replaced ambiguous `user token: absent` health text with explicit `Browse API ready` / `not linked (optional — only needed for eBay Selling)` copy.",
+          "Pricing Settings React #310 Fix & Error Boundary Hardening (`frontend/src/components/PricingSettingsPanel.jsx`, `frontend/src/register_modules.js`, `App.jsx`): Extracted `StorefrontPricingPolicyStudioCard` into `PricingSettingsPanel.jsx` with all hooks hoisted unconditionally above `if (!policy)`, hardened the fallback copy, added `settingsCategory` to `TabulasErrorBoundary` `resetKey`, and reset `settingsCategory` to `'general'` on recovery.",
+          "Live Home Dashboard Alerts — Removed 250 Freeze (`Core/inventory_db.py`, `Core/valuation_store.py`, `Core/market_engine.py`, `launch_tabulas_hub.py`, `App.jsx`): Computed live `GRADING_OPPORTUNITY`, `NEEDS_REVALUE`, and `PRICING_ANOMALY` alerts from current in-stock inventory and v2 valuation data with no 250 cap freeze; pruned resolved alerts and rendered live breakdown subtext on Home Dashboard.",
+          "Values & Comps First-Load Fix (`App.jsx`): Initialized `loadingList` to `true`, added `AbortController` + monotonic sequence refs to list/detail fetches, and added one-shot startup hydration and transient failure retries.",
+          "Checklist & Image Worker Fixes (`Core/scraper_engine.py`, `cli.py`): Fixed `NameError: dirty_sets_cb` -> `dirty_sets`; gracefully skipped missing Reference Library folders at `INFO` in Prototype Hook; stopped running synchronous DINOv2/prototype rebuilds inline after foreground image downloads (enqueuing only sets with newly downloaded images to the Idle Governor).",
+          "Notification Bell Unread Dot Filtering (`Core/config.py`, `launch_tabulas_hub.py`, `App.jsx`): Added `Unread_Badge` / `unread_badge` strictly for `error`, `warning`, `high`, `urgent`, or `high_importance` alerts so routine `info`/`success` items remain in history without lighting up the bell dot."
+        ],
+        "Tests & Safety": [
+          "v0.31.0-beta.3 Verification Suite (`tests/test_bughunt_all_endpoints.py`, `tests/test_v031_beta3_cf_governor_alerts_and_locks.py`): Registered all 5 new REST endpoints (`GET /api/cf/status`, `POST /api/cf/skip`, `POST /api/activity/ping`, `GET /api/idle-governor/status`, `POST /api/idle-governor/run-now`) and added isolated offline tests covering eBay OAuth, live alerts, CF manager serialization/skip, `dirty_sets_cb`/post-download hygiene, Idle Governor cooldowns/yielding/cursors, concurrent route latency, and bell unread filtering."
+        ]
+      }
+    },
+    {
       "version": "0.31.0-beta.2",
       "date": "2026-12-18",
       "title": "Normalized 3-Database Relational SQLite Architecture, Progressive WebP Reference Thumbnails, Audit Queue & Unmatched Parallel Fix, Authoritative Valuation Pricing, and Multi-Hop Nav Fix",

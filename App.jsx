@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.31.0-beta.2";
+const APP_VERSION = "0.31.0-beta.3";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -219,6 +219,9 @@ const STORAGE_ROOT = 'C:\\Tabulas Card Hub';
 const SET_LIBRARY_ROOT = 'D:\\Tabulas Set Library';
 const API_ORIGIN = (typeof window !== 'undefined' && window.location && window.location.origin && !window.location.origin.startsWith('file://') && window.location.origin !== 'null') ? window.location.origin : '';
 const NODE_API_BASE = `${API_ORIGIN}/api`;
+if (typeof window !== 'undefined' && !window.NODE_API_BASE) {
+  window.NODE_API_BASE = NODE_API_BASE;
+}
 
 function parseLaneTimestampMs(rawTs) {
   if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
@@ -1793,15 +1796,28 @@ function parseZeroShotBreakdown(card) {
 const _chimedCloudflareAlertKeys = new Set();
 const _dismissedCloudflareAlertKeys = new Set();
 
+function isBellUnreadWorthy(n) {
+  if (!n || typeof n !== 'object') return false;
+  if (n.unread_badge === true) return true;
+  if (String(n.Unread_Badge || '').trim().toLowerCase() === 'true') return true;
+  const sev = String(n.Severity || n.severity || '').trim().toLowerCase();
+  if (sev === 'error' || sev === 'warning' || sev === 'high' || sev === 'urgent') return true;
+  const imp = String(n.importance || n.Importance || '').trim().toLowerCase();
+  if (imp === 'high' || imp === 'urgent') return true;
+  if (Boolean(n.high_importance)) return true;
+  return false;
+}
+
 function getCloudflareAlertKey(alertObj) {
-  if (!alertObj || !alertObj.needed) return '';
+  if (!alertObj || (!alertObj.needed && !alertObj.active)) return '';
   const alertId = String(alertObj.alert_id || '').trim();
   if (alertId) return alertId;
-  const ts = Number(alertObj.ts || 0);
+  const ts = Number(alertObj.ts || alertObj.started_at || 0);
   const lane = String(alertObj.lane || '').trim();
-  if (ts > 0) return `${lane}:${ts}`;
+  const domainSlug = String(alertObj.domain_slug || alertObj.domain || '').trim();
+  if (ts > 0) return `${lane}:${domainSlug || 'cf'}:${ts}`;
   const reason = String(alertObj.reason || '').trim();
-  return `${lane}:${reason || 'cloudflare'}`;
+  return `${lane}:${domainSlug || 'cf'}:${reason || 'cloudflare'}`;
 }
 
 function playCloudflareAlertChime() {
@@ -13233,6 +13249,7 @@ function MultiSetScopeFilterBar({
   }, []);
 
   const stagingPollInFlightRef = useRef(false);
+  const stagingPollAbortRef = useRef(null);
   const fetchStagingState = useCallback((opts = {}) => {
     const isRefresh = Boolean(opts && opts.refresh);
     const isSilentPoll = Boolean(opts && opts.silent);
@@ -13244,17 +13261,39 @@ function MultiSetScopeFilterBar({
     if (!isRefresh && isSilentPoll && stagingEtagRef.current) {
       headers['If-None-Match'] = stagingEtagRef.current;
     }
-    if (isSilentPoll) stagingPollInFlightRef.current = true;
-    return fetchWithPollerGuard(
-      '/api/scan-staging/state',
-      `${NODE_API_BASE}/scan-staging/state${qs}`,
-      {
-        method: 'GET',
-        headers,
-        cache: 'no-store',
-      },
-      { timeoutMs: 5000, allowConcurrent: !isSilentPoll }
-    )
+    let controller = null;
+    let timeoutId = null;
+    if (isSilentPoll) {
+      stagingPollInFlightRef.current = true;
+      if (typeof AbortController !== 'undefined') {
+        if (stagingPollAbortRef.current) {
+          try { stagingPollAbortRef.current.abort(); } catch (_e) {}
+        }
+        controller = new AbortController();
+        stagingPollAbortRef.current = controller;
+        timeoutId = setTimeout(() => {
+          try { controller.abort(); } catch (_e) {}
+        }, 5000);
+      }
+    }
+    const reqPromise = isSilentPoll
+      ? fetch(`${NODE_API_BASE}/scan-staging/state${qs}`, {
+          method: 'GET',
+          headers,
+          cache: 'no-store',
+          signal: controller ? controller.signal : undefined,
+        })
+      : fetchWithPollerGuard(
+          '/api/scan-staging/state',
+          `${NODE_API_BASE}/scan-staging/state${qs}`,
+          {
+            method: 'GET',
+            headers,
+            cache: 'no-store',
+          },
+          { timeoutMs: 5000, allowConcurrent: true }
+        );
+    return reqPromise
       .then((r) => {
         if (!r || r.status === 304) return null;
         const etag = r.headers.get('ETag');
@@ -13266,9 +13305,18 @@ function MultiSetScopeFilterBar({
         if (d) applyStagingPayload(d);
         return d;
       })
-      .catch(() => null)
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return null;
+        return null;
+      })
       .finally(() => {
-        if (isSilentPoll) stagingPollInFlightRef.current = false;
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (isSilentPoll) {
+          if (!controller || stagingPollAbortRef.current === controller) {
+            stagingPollAbortRef.current = null;
+            stagingPollInFlightRef.current = false;
+          }
+        }
       });
   }, [applyStagingPayload]);
 
@@ -13307,14 +13355,37 @@ function MultiSetScopeFilterBar({
 
   // Live polling: brisk 500ms while staging_progress.is_staging is true, ~1.5s while worker queue is running (paused when hidden/off-page)
   useEffect(() => {
-    if (!isQueueActive || !isVisible) return undefined;
+    if (!isQueueActive || !isVisible) {
+      if (stagingPollAbortRef.current) {
+        try { stagingPollAbortRef.current.abort(); } catch (_e) {}
+        stagingPollAbortRef.current = null;
+        stagingPollInFlightRef.current = false;
+      }
+      return undefined;
+    }
     const pollIntervalMs = isStagingServerActive ? 500 : 1500;
     const timer = registerPollerInterval(setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (!isVisible) return;
       fetchStagingState({ refresh: false, silent: true });
     }, pollIntervalMs));
-    return () => unregisterPollerInterval(timer);
+    return () => {
+      unregisterPollerInterval(timer);
+      if (stagingPollAbortRef.current) {
+        try { stagingPollAbortRef.current.abort(); } catch (_e) {}
+        stagingPollAbortRef.current = null;
+        stagingPollInFlightRef.current = false;
+      }
+    };
   }, [isQueueActive, isStagingServerActive, isVisible, fetchStagingState]);
+
+  useEffect(() => () => {
+    if (stagingPollAbortRef.current) {
+      try { stagingPollAbortRef.current.abort(); } catch (_e) {}
+      stagingPollAbortRef.current = null;
+      stagingPollInFlightRef.current = false;
+    }
+  }, []);
 
   const unassignedBatches = useMemo(() => {
     if (stagingState.loaded) return stagingState.unassigned_batches || [];
@@ -18040,7 +18111,15 @@ function ValuesCompsHistoryChart({ history = [] }) {
 function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, onOpenCompAudit, pushNotification, onInventoryUpdated, triggerJob, pendingActionKeys = {} }) {
   const [rows, setRows] = useState([]);
   const [filterOpts, setFilterOpts] = useState({ sets: [], subsets: [], sources: [], value_kinds: ['value', 'comp'] });
-  const [loadingList, setLoadingList] = useState(false);
+  const [loadingList, setLoadingList] = useState(true);
+  const listReqSeqRef = useRef(0);
+  const listAbortRef = useRef(null);
+  const detailReqSeqRef = useRef(0);
+  const detailAbortRef = useRef(null);
+  const hasLoadedOnceRef = useRef(false);
+  const firstLoadRetriedRef = useRef(false);
+  const invHydrationRetriedRef = useRef(false);
+  const firstLoadRetryTimerRef = useRef(null);
 
   const [searchQ, setSearchQ] = useState('');
   const [setFilter, setSetFilter] = useState('');
@@ -18134,7 +18213,17 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, onO
     return Number.isFinite(n) ? `$${n.toFixed(2)}` : '—';
   };
 
-  const fetchList = () => {
+  const fetchList = useCallback(() => {
+    if (firstLoadRetryTimerRef.current != null) {
+      clearTimeout(firstLoadRetryTimerRef.current);
+      firstLoadRetryTimerRef.current = null;
+    }
+    if (listAbortRef.current) {
+      try { listAbortRef.current.abort(); } catch (_e) {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    listAbortRef.current = controller;
+    const seq = ++listReqSeqRef.current;
     setLoadingList(true);
     const params = new URLSearchParams();
     if (searchQ.trim()) params.set('search', searchQ.trim());
@@ -18145,26 +18234,56 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, onO
     if (gradedFilter) params.set('graded_filter', gradedFilter);
     params.set('sort_by', sortBy);
     params.set('sort_dir', sortDir);
-    fetch(`${NODE_API_BASE}/values-comps/list?${params.toString()}`)
-      .then((r) => r.json())
+    fetch(`${NODE_API_BASE}/values-comps/list?${params.toString()}`, {
+      signal: controller ? controller.signal : undefined,
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((res) => {
+        if (seq !== listReqSeqRef.current) return;
         if (res && res.success) {
+          hasLoadedOnceRef.current = true;
           setRows(Array.isArray(res.rows) ? res.rows : []);
           if (res.filters) setFilterOpts(res.filters);
         }
       })
-      .catch(() => {})
-      .finally(() => setLoadingList(false));
-  };
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return;
+        if (seq !== listReqSeqRef.current) return;
+        if (!hasLoadedOnceRef.current && !firstLoadRetriedRef.current) {
+          firstLoadRetriedRef.current = true;
+          firstLoadRetryTimerRef.current = setTimeout(() => {
+            firstLoadRetryTimerRef.current = null;
+            fetchList();
+          }, 800);
+        }
+      })
+      .finally(() => {
+        if (seq === listReqSeqRef.current) {
+          setLoadingList(false);
+        }
+      });
+  }, [searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, sortBy, sortDir]);
 
-  const fetchDetail = (cardKeyToLoad, keepSelectedSku = '') => {
+  const fetchDetail = useCallback((cardKeyToLoad, keepSelectedSku = '') => {
     if (!cardKeyToLoad) return;
+    if (detailAbortRef.current) {
+      try { detailAbortRef.current.abort(); } catch (_e) {}
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    detailAbortRef.current = controller;
+    const seq = ++detailReqSeqRef.current;
     setLoadingDetail(true);
     setSelectedCardKey(cardKeyToLoad);
     setLastRefreshDiag(null);
-    fetch(`${NODE_API_BASE}/values-comps/detail?card_key=${encodeURIComponent(cardKeyToLoad)}`)
+    fetch(`${NODE_API_BASE}/values-comps/detail?card_key=${encodeURIComponent(cardKeyToLoad)}`, {
+      signal: controller ? controller.signal : undefined,
+    })
       .then((r) => r.json())
       .then((res) => {
+        if (seq !== detailReqSeqRef.current) return;
         if (res && res.success && res.detail) {
           setDetail(res.detail);
           const copiesList = Array.isArray(res.detail.copies) ? res.detail.copies : [];
@@ -18175,13 +18294,52 @@ function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, onO
           }
         }
       })
-      .catch(() => {})
-      .finally(() => setLoadingDetail(false));
-  };
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return;
+      })
+      .finally(() => {
+        if (seq === detailReqSeqRef.current) {
+          setLoadingDetail(false);
+        }
+      });
+  }, []);
 
   useEffect(() => {
     fetchList();
-  }, [searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, sortBy, sortDir]);
+  }, [fetchList]);
+
+  useEffect(() => {
+    if (
+      hasLoadedOnceRef.current &&
+      !loadingList &&
+      rows.length === 0 &&
+      Array.isArray(inventory) &&
+      inventory.length > 0 &&
+      !invHydrationRetriedRef.current &&
+      !searchQ.trim() &&
+      !setFilter &&
+      !subsetFilter &&
+      !sourceFilter &&
+      !kindFilter &&
+      !gradedFilter
+    ) {
+      invHydrationRetriedRef.current = true;
+      fetchList();
+    }
+  }, [inventory?.length, loadingList, rows.length, searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, fetchList]);
+
+  useEffect(() => () => {
+    if (firstLoadRetryTimerRef.current != null) {
+      clearTimeout(firstLoadRetryTimerRef.current);
+      firstLoadRetryTimerRef.current = null;
+    }
+    if (listAbortRef.current) {
+      try { listAbortRef.current.abort(); } catch (_e) {}
+    }
+    if (detailAbortRef.current) {
+      try { detailAbortRef.current.abort(); } catch (_e) {}
+    }
+  }, []);
 
   const toggleSort = (colKey) => {
     if (sortBy === colKey) {
@@ -21095,7 +21253,9 @@ function MarketplaceAutomationWorkspace({ skin, inventory, pushNotification }) {
       </div>
 
       {subTab === 'pricing_policy' && (
-        <StorefrontPricingPolicyStudioCard skin={skin} pushNotification={pushNotification} />
+        window.__TABULAS_MODULES__?.PricingSettingsPanel
+          ? React.createElement(window.__TABULAS_MODULES__.PricingSettingsPanel, { skin, pushNotification, apiBase: NODE_API_BASE })
+          : <StorefrontPricingPolicyStudioCard skin={skin} pushNotification={pushNotification} />
       )}
 
       {/* =================================================================== */}
@@ -23474,6 +23634,8 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
   const [comcDiscoverBusy, setComcDiscoverBusy] = useState(false);
   const [comcDragOver, setComcDragOver] = useState(false);
   const comcFileRef = useRef(null);
+  const comcDiscoverInFlightRef = useRef(false);
+  const comcSyncInFlightRef = useRef(false);
   const [calcParams, setCalcParams] = useState({
     unit_price: '2.50',
     card_count: '3',
@@ -23688,9 +23850,6 @@ function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
       })
       .catch(() => {});
   };
-
-  const comcDiscoverInFlightRef = useRef(false);
-  const comcSyncInFlightRef = useRef(false);
 
   const handleDiscoverComcFeeds = () => {
     if (comcDiscoverInFlightRef.current || comcDiscoverBusy) return;
@@ -26079,7 +26238,15 @@ function TwoPhaseCommitActionGroup({
 }
 
 function UndoCommitModal({ open, onClose, skin, pushNotification, onUndone }) {
-  const [loadingList, setLoadingList] = useState(false);
+  const [loadingList, setLoadingList] = useState(true);
+  const listReqSeqRef = useRef(0);
+  const listAbortRef = useRef(null);
+  const detailReqSeqRef = useRef(0);
+  const detailAbortRef = useRef(null);
+  const hasLoadedOnceRef = useRef(false);
+  const firstLoadRetriedRef = useRef(false);
+  const invHydrationRetriedRef = useRef(false);
+  const firstLoadRetryTimerRef = useRef(null);
   const [batchesList, setBatchesList] = useState([]);
   const [listError, setListError] = useState('');
   const [searchQ, setSearchQ] = useState('');
@@ -29903,8 +30070,25 @@ function App() {
     setActivePage('live_monitor');
   };
 
+  const monitorStagingInFlightRef = useRef(false);
+  const monitorStagingAbortRef = useRef(null);
   const fetchMonitorStagingState = useCallback(() => {
-    return fetchWithPollerGuard('/api/scan-staging/state:monitor', `${NODE_API_BASE}/scan-staging/state`, {}, { timeoutMs: 5000 })
+    if (monitorStagingInFlightRef.current) return Promise.resolve(null);
+    monitorStagingInFlightRef.current = true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (controller) {
+      if (monitorStagingAbortRef.current) {
+        try { monitorStagingAbortRef.current.abort(); } catch (_e) {}
+      }
+      monitorStagingAbortRef.current = controller;
+    }
+    const timeoutId = controller ? setTimeout(() => {
+      try { controller.abort(); } catch (_e) {}
+    }, 5000) : null;
+    return fetch(`${NODE_API_BASE}/scan-staging/state`, {
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
+    })
       .then((r) => (r && r.ok ? r.json() : null))
       .then((d) => {
         if (!d || typeof d !== 'object') return;
@@ -29918,7 +30102,16 @@ function App() {
         });
         if (summary) setActiveQueueSummary(summary);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return;
+      })
+      .finally(() => {
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (!controller || monitorStagingAbortRef.current === controller) {
+          monitorStagingAbortRef.current = null;
+          monitorStagingInFlightRef.current = false;
+        }
+      });
   }, []);
 
   const [monitorQueueActionBusy, setMonitorQueueActionBusy] = useState('');
@@ -30016,14 +30209,99 @@ function App() {
   }, [monitorQueueActionBusy, fetchMonitorStagingState]);
 
   useEffect(() => {
-    if (activePage !== 'live_monitor' && !showMonitor) return undefined;
-    fetchMonitorStagingState();
+    if (activePage !== 'live_monitor' && !showMonitor) {
+      if (monitorStagingAbortRef.current) {
+        try { monitorStagingAbortRef.current.abort(); } catch (_e) {}
+        monitorStagingAbortRef.current = null;
+        monitorStagingInFlightRef.current = false;
+      }
+      return undefined;
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      fetchMonitorStagingState();
+    }
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (activePageRef.current !== 'live_monitor' && !showMonitor) return;
       fetchMonitorStagingState();
-    }, 2000);
-    return () => clearInterval(timer);
+    }, 5000);
+    return () => {
+      clearInterval(timer);
+      if (monitorStagingAbortRef.current) {
+        try { monitorStagingAbortRef.current.abort(); } catch (_e) {}
+        monitorStagingAbortRef.current = null;
+        monitorStagingInFlightRef.current = false;
+      }
+    };
   }, [activePage, showMonitor, fetchMonitorStagingState]);
+
+  const [idleGovStatus, setIdleGovStatus] = useState(null);
+  const [idleGovRunBusy, setIdleGovRunBusy] = useState(false);
+  const idleGovInFlightRef = useRef(false);
+  const idleGovAbortRef = useRef(null);
+
+  const fetchIdleGovStatus = useCallback(() => {
+    if (idleGovInFlightRef.current) return Promise.resolve(null);
+    idleGovInFlightRef.current = true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (controller) {
+      if (idleGovAbortRef.current) {
+        try { idleGovAbortRef.current.abort(); } catch (_e) {}
+      }
+      idleGovAbortRef.current = controller;
+    }
+    const timeoutId = controller ? setTimeout(() => {
+      try { controller.abort(); } catch (_e) {}
+    }, 5000) : null;
+    return fetch(`${NODE_API_BASE}/idle-governor/status`, {
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
+    })
+      .then((r) => (r && r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d === 'object' && (d.ok !== false && d.success !== false)) {
+          setIdleGovStatus(d);
+        }
+        return d;
+      })
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return null;
+        return null;
+      })
+      .finally(() => {
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (!controller || idleGovAbortRef.current === controller) {
+          idleGovAbortRef.current = null;
+          idleGovInFlightRef.current = false;
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    if (activePage !== 'live_monitor' && !showMonitor) {
+      if (idleGovAbortRef.current) {
+        try { idleGovAbortRef.current.abort(); } catch (_e) {}
+        idleGovAbortRef.current = null;
+        idleGovInFlightRef.current = false;
+      }
+      return undefined;
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      fetchIdleGovStatus();
+    }
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchIdleGovStatus();
+    }, 10000);
+    return () => {
+      clearInterval(timer);
+      if (idleGovAbortRef.current) {
+        try { idleGovAbortRef.current.abort(); } catch (_e) {}
+        idleGovAbortRef.current = null;
+        idleGovInFlightRef.current = false;
+      }
+    };
+  }, [activePage, showMonitor, fetchIdleGovStatus]);
 
   const openLogsFolder = () => {
     fetch(`${NODE_API_BASE}/logs/open-folder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
@@ -30113,6 +30391,7 @@ function App() {
   };
 
   const [notifications, setNotifications] = useState([]);
+  const [readNotifIds, setReadNotifIds] = useState(() => new Set());
   const [notificationHistory, setNotificationHistory] = useState([]);
   const [notifHistoryFilter, setNotifHistoryFilter] = useState('all'); // 'all' | 'inbox' | 'activity'
   const [showNotifPopup, setShowNotifPopup] = useState(false);
@@ -30121,6 +30400,11 @@ function App() {
   const [showAppearancePopover, setShowAppearancePopover] = useState(false);
   const appearancePopoverRef = useRef(null);
 
+  const unreadBellCount = useMemo(
+    () => notifications.filter((n) => isBellUnreadWorthy(n) && !readNotifIds.has(n.Notification_ID)).length,
+    [notifications, readNotifIds]
+  );
+
   const pushNotification = useCallback((title, message, category = 'System', severity = 'info', extra = {}) => {
     const nowMs = Date.now();
     const id = `NTF-${nowMs}-${Math.floor(Math.random() * 1000)}`;
@@ -30128,6 +30412,7 @@ function App() {
     const sevLow = String(severity || 'info').toLowerCase();
     // Errors and warnings ALWAYS route to the notification bell/inbox
     const isToastOnly = Boolean(extra && (extra.toastOnly || extra.toast_only)) && sevLow !== 'error' && sevLow !== 'warning';
+    const unreadBadge = isBellUnreadWorthy({ Severity: severity, ...extra });
     const obj = {
       Notification_ID: id,
       Timestamp: ts,
@@ -30138,9 +30423,11 @@ function App() {
       Cleared: 'False',
       Toast_Only: isToastOnly ? 'True' : 'False',
       Inbox: isToastOnly ? 'False' : 'True',
+      Unread_Badge: unreadBadge ? 'True' : 'False',
       ...extra,
       toast_only: isToastOnly,
       inbox: !isToastOnly,
+      unread_badge: unreadBadge,
     };
     setActiveToasts((prev) => {
       const nextCount = Math.min(3, prev.length + 1);
@@ -31731,9 +32018,189 @@ function App() {
     cfAudioMutedRef.current = cfAudioMuted;
     try { localStorage.setItem('tabulas_cf_audio_muted', cfAudioMuted ? '1' : '0'); } catch (_e) {}
   }, [cfAudioMuted]);
-  const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '' });
+  const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '', domain: '', domain_slug: '', url: '', waiting_count: 0, domains: [] });
+  const [cfStatus, setCfStatus] = useState({ active: false, domain: '', domain_slug: '', url: '', lane: '', reason: '', alert_id: '', started_at: 0, waiting_count: 0, domains: [] });
+  const [cfSkipBusy, setCfSkipBusy] = useState(false);
   const [dismissedCfAlertKey, setDismissedCfAlertKey] = useState('');
   const chimedCfAlertKeysRef = useRef(_chimedCloudflareAlertKeys);
+  const lastActivityPingAtRef = useRef(0);
+
+  const sendActivityPing = useCallback((source = 'ui', routeOverride = '') => {
+    const now = Date.now();
+    if (now - lastActivityPingAtRef.current < 30000) return;
+    lastActivityPingAtRef.current = now;
+    const route = routeOverride || String(activePageRef.current || 'dashboard');
+    fetch(`${NODE_API_BASE}/activity/ping`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source, route }),
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onPointerDown = () => sendActivityPing('click');
+    const onKeyDown = () => sendActivityPing('keydown');
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('keydown', onKeyDown, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sendActivityPing]);
+
+  useEffect(() => {
+    sendActivityPing('nav', String(activePage || 'dashboard'));
+  }, [activePage, sendActivityPing]);
+
+  const handleIdleGovRunNow = useCallback((taskId = '') => {
+    if (idleGovRunBusy) return;
+    setIdleGovRunBusy(true);
+    fetch(`${NODE_API_BASE}/idle-governor/run-now`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task_id: taskId || undefined }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+      .then(({ ok, res }) => {
+        if (res && res.status) setIdleGovStatus(res.status);
+        else fetchIdleGovStatus();
+        if (ok && res && (res.ok || res.success)) {
+          pushNotification('Idle Task Triggered', res.message || `Started ${taskId || 'next queued micro-task'}.`, 'Idle Governor', 'info', { toastOnly: true });
+        } else {
+          pushNotification('Idle Task Not Started', res?.error || res?.message || 'Could not start micro-task right now.', 'Idle Governor', 'warning');
+        }
+      })
+      .catch((err) => {
+        pushNotification('Idle Governor Error', err?.message || 'Network error starting micro-task.', 'Idle Governor', 'error');
+      })
+      .finally(() => setIdleGovRunBusy(false));
+  }, [idleGovRunBusy, fetchIdleGovStatus, pushNotification]);
+
+  const handleSkipCfDomain = useCallback((targetDomain = '') => {
+    if (cfSkipBusy) return;
+    const dom = String(targetDomain || cfStatus?.domain || cloudflareAlert?.domain || 'tcdb.com').trim();
+    const activeKey = getCloudflareAlertKey(cfStatus?.active ? { ...cfStatus, needed: true } : cloudflareAlert);
+    setCfSkipBusy(true);
+    fetch(`${NODE_API_BASE}/cf/skip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ domain: dom, cooldown_seconds: 3600 }),
+    })
+      .then((r) => r.json().then((res) => ({ ok: r.ok, res })))
+      .then(({ ok, res }) => {
+        if (activeKey) {
+          _dismissedCloudflareAlertKeys.add(activeKey);
+          chimedCfAlertKeysRef.current.add(activeKey);
+          setDismissedCfAlertKey(activeKey);
+        }
+        const nextStatus = res?.status && typeof res.status === 'object'
+          ? res.status
+          : { active: false, domain: '', domain_slug: '', url: '', lane: '', reason: '', alert_id: '', started_at: 0, waiting_count: 0, domains: [] };
+        setCfStatus(nextStatus);
+        if (!nextStatus.active) {
+          setCloudflareAlert({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '', domain: '', domain_slug: '', url: '', waiting_count: 0, domains: [] });
+        }
+        if (ok && (res?.ok !== false && res?.success !== false)) {
+          pushNotification('Cloudflare Domain Skipped', `Skipped ${dom} for this session (1h cooldown).`, 'Cloudflare', 'info', { toastOnly: true });
+        } else {
+          pushNotification('Skip Failed', res?.error || `Could not skip ${dom}.`, 'Cloudflare', 'warning');
+        }
+      })
+      .catch((err) => {
+        pushNotification('Skip Error', err?.message || `Could not skip ${dom}.`, 'Cloudflare', 'warning');
+      })
+      .finally(() => setCfSkipBusy(false));
+  }, [cfSkipBusy, cfStatus, cloudflareAlert, pushNotification]);
+
+  const renderUnifiedCfBanner = useCallback((variant = 'monitor') => {
+    const unifiedCf = (cfStatus && cfStatus.active)
+      ? {
+          needed: true,
+          domain: cfStatus.domain || '',
+          domain_slug: cfStatus.domain_slug || '',
+          url: cfStatus.url || '',
+          lane: cfStatus.lane || '',
+          reason: cfStatus.reason || 'Complete manual Cloudflare verification in the browser window, then resume.',
+          alert_id: cfStatus.alert_id || '',
+          ts: Number(cfStatus.started_at || 0),
+          waiting_count: Number(cfStatus.waiting_count || 0),
+          domains: Array.isArray(cfStatus.domains) ? cfStatus.domains : [],
+          proxy_profile: cloudflareAlert?.proxy_profile || '',
+        }
+      : cloudflareAlert;
+    const activeCfAlertKey = getCloudflareAlertKey(unifiedCf);
+    const showCfBanner = Boolean(
+      unifiedCf
+      && unifiedCf.needed
+      && activeCfAlertKey
+      && !_dismissedCloudflareAlertKeys.has(activeCfAlertKey)
+      && dismissedCfAlertKey !== activeCfAlertKey
+    );
+    if (!showCfBanner) return null;
+    const domLabel = String(unifiedCf.domain || (PROCESS_LANES[unifiedCf.lane]?.shortName || 'target site')).trim();
+    const waitCount = Number(unifiedCf.waiting_count || 0);
+    const extraWrap = variant === 'global'
+      ? 'tabulas-banner w-full px-4 py-2 bg-amber-950/95 border-b border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg shrink-0 z-20'
+      : 'px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0';
+    return (
+      <div data-testid={`unified-cf-banner-${variant}`} className={extraWrap}>
+        <div className="min-w-0 flex-1">
+          <span className="font-extrabold text-amber-300 mr-1.5">🛡️ Cloudflare Clearance Needed: {domLabel}</span>
+          <span className="break-words">{unifiedCf.reason || 'Complete manual Cloudflare verification in the browser window, then resume.'}</span>
+          {waitCount > 1 && (
+            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-900/90 border border-amber-500/70 font-mono text-[10px] text-amber-100">
+              {waitCount} waiting
+            </span>
+          )}
+          {unifiedCf.proxy_profile && (
+            <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200">
+              🌐 {unifiedCf.proxy_profile}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={cfSkipBusy}
+            onClick={() => handleSkipCfDomain(unifiedCf.domain || domLabel)}
+            title={`Skip ${domLabel} for this session (1h cooldown)`}
+            className="px-2.5 py-0.5 rounded-lg bg-rose-700/90 hover:bg-rose-600 disabled:opacity-50 text-white text-[10px] font-bold shrink-0"
+          >
+            {cfSkipBusy ? '⏳ Skipping...' : `⏭️ Skip ${domLabel} for this session`}
+          </button>
+          <button
+            type="button"
+            onClick={() => playCloudflareAlertChime()}
+            title="Replay alert chime"
+            className="px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
+          >
+            🔔 Replay
+          </button>
+          <button
+            type="button"
+            onClick={() => setCfAudioMuted((m) => !m)}
+            title={cfAudioMuted ? 'Unmute Cloudflare audio alert chime' : 'Mute Cloudflare audio alert chime'}
+            className="px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
+          >
+            {cfAudioMuted ? '🔕 Muted' : '🔊 Sound On'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              _dismissedCloudflareAlertKeys.add(activeCfAlertKey);
+              chimedCfAlertKeysRef.current.add(activeCfAlertKey);
+              setDismissedCfAlertKey(activeCfAlertKey);
+            }}
+            title="Silence and dismiss this Cloudflare alert banner while completing verification (future new prompts will still alert)"
+            className="px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
+          >
+            ✓ Dismiss
+          </button>
+        </div>
+      </div>
+    );
+  }, [cfStatus, cloudflareAlert, dismissedCfAlertKey, cfSkipBusy, cfAudioMuted, handleSkipCfDomain]);
   const [reconcileBusy, setReconcileBusy] = useState(false);
   const [reconcileApplying, setReconcileApplying] = useState(false);
   const [reconcileSetFilter, setReconcileSetFilter] = useState('');
@@ -33083,8 +33550,12 @@ function App() {
         force_refresh: useForce,
       }),
     })
-      .then((r) => r.json())
-      .then((res) => {
+      .then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res })))
+      .then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification('Plan Preview Failed', res?.error || `HTTP ${status} computing plan preview.`, 'Scraper', 'warning');
+          return;
+        }
         if (res && res.success) {
           if (res.plans_by_mode && typeof res.plans_by_mode === 'object') {
             setPlansByMode(res.plans_by_mode);
@@ -33094,7 +33565,9 @@ function App() {
           }
         }
       })
-      .catch(() => {})
+      .catch((err) => {
+        pushNotification('Plan Preview Error', err?.message || 'Could not compute plan preview.', 'Scraper', 'warning');
+      })
       .finally(() => setPlanPreviewLoading(false));
   };
 
@@ -33665,6 +34138,16 @@ function App() {
           return;
         }
         if (res && Array.isArray(res.notifications)) setNotifications(res.notifications);
+        if (clearAll) {
+          setReadNotifIds(new Set());
+        } else if (notificationId) {
+          setReadNotifIds((prev) => {
+            if (!prev.has(notificationId)) return prev;
+            const next = new Set(prev);
+            next.delete(notificationId);
+            return next;
+          });
+        }
         if (res && Array.isArray(res.history)) setNotificationHistory(res.history);
         else if (res && Array.isArray(res.notifications)) setNotificationHistory(res.notifications);
       })
@@ -34358,10 +34841,26 @@ function App() {
             setResumableCheckpoints(filterDismissedCheckpoints(d.resumable_checkpoints));
           }
 
-          // Strict single-fire Cloudflare Manual Action Audio Alert (plays once per incident key)
-          let cfAlertObj = (d.cloudflare_alert && d.cloudflare_alert.needed)
-            ? d.cloudflare_alert
-            : null;
+          // Strict single-fire Cloudflare Manual Action Audio Alert (unified across all domains via cf_status)
+          const serverCfStatus = (d.cf_status && typeof d.cf_status === 'object') ? d.cf_status : null;
+          if (serverCfStatus) {
+            setCfStatus(serverCfStatus);
+          }
+          let cfAlertObj = (serverCfStatus && serverCfStatus.active)
+            ? {
+                needed: true,
+                domain: String(serverCfStatus.domain || ''),
+                domain_slug: String(serverCfStatus.domain_slug || ''),
+                url: String(serverCfStatus.url || ''),
+                lane: String(serverCfStatus.lane || ''),
+                reason: String(serverCfStatus.reason || 'Manual Cloudflare verification required'),
+                alert_id: String(serverCfStatus.alert_id || ''),
+                ts: Number(serverCfStatus.started_at || 0),
+                waiting_count: Number(serverCfStatus.waiting_count || 0),
+                domains: Array.isArray(serverCfStatus.domains) ? serverCfStatus.domains : [],
+                proxy_profile: String((d.lanes && serverCfStatus.lane && d.lanes[serverCfStatus.lane]?.proxy_profile) || ''),
+              }
+            : ((d.cloudflare_alert && d.cloudflare_alert.needed) ? d.cloudflare_alert : null);
           if (!cfAlertObj) {
             const alertEntry = Object.entries(d.lanes || {}).find(
               ([, st]) => st && (st.status === 'RUNNING' || st.status === 'PAUSED') && st.cloudflare_captcha_needed
@@ -34381,20 +34880,35 @@ function App() {
             const alertKey = getCloudflareAlertKey(cfAlertObj);
             const normalizedAlert = { ...cfAlertObj, alert_id: String(cfAlertObj.alert_id || alertKey) };
             setCloudflareAlert(normalizedAlert);
+            if (!serverCfStatus) {
+              setCfStatus((prev) => ({
+                ...prev,
+                active: true,
+                domain: normalizedAlert.domain || prev.domain || '',
+                domain_slug: normalizedAlert.domain_slug || prev.domain_slug || '',
+                lane: normalizedAlert.lane || '',
+                reason: normalizedAlert.reason || '',
+                alert_id: normalizedAlert.alert_id || '',
+                started_at: Number(normalizedAlert.ts || 0),
+              }));
+            }
             if (alertKey && !chimedCfAlertKeysRef.current.has(alertKey)) {
               chimedCfAlertKeysRef.current.add(alertKey);
               if (!cfAudioMutedRef.current) {
                 playCloudflareAlertChime();
               }
               pushNotification(
-                '🔔 Cloudflare Verification Needed',
+                `🛡️ Cloudflare Clearance Needed${normalizedAlert.domain ? `: ${normalizedAlert.domain}` : ''}`,
                 `${normalizedAlert.reason || 'Complete verification in the browser window.'}${normalizedAlert.proxy_profile ? ` (Proxy: ${normalizedAlert.proxy_profile})` : ''}`,
                 PROCESS_LANES[normalizedAlert.lane]?.shortName || 'Cloudflare',
                 'warning'
               );
             }
           } else {
-            setCloudflareAlert({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '' });
+            if (!serverCfStatus) {
+              setCfStatus({ active: false, domain: '', domain_slug: '', url: '', lane: '', reason: '', alert_id: '', started_at: 0, waiting_count: 0, domains: [] });
+            }
+            setCloudflareAlert({ needed: false, ts: 0, alert_id: '', reason: '', proxy_profile: '', lane: '', domain: '', domain_slug: '', url: '', waiting_count: 0, domains: [] });
           }
 
           if (pausedJobs.length > 0) {
@@ -36478,6 +36992,45 @@ function App() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {idleGovStatus && (() => {
+                const pendingTasks = Array.isArray(idleGovStatus.pending_micro_tasks) ? idleGovStatus.pending_micro_tasks : [];
+                const pendingCount = pendingTasks.length;
+                const firstTaskId = typeof pendingTasks[0] === 'string'
+                  ? pendingTasks[0]
+                  : (pendingTasks[0]?.task_id || pendingTasks[0]?.id || '');
+                const stLow = String(idleGovStatus.state || '').toLowerCase();
+                const pillTone = stLow.includes('running') || idleGovStatus.active_micro_task
+                  ? 'bg-emerald-950/85 border-emerald-500/70 text-emerald-200'
+                  : stLow.includes('yield') || idleGovStatus.foreground_busy
+                  ? 'bg-amber-950/85 border-amber-500/70 text-amber-200'
+                  : stLow.includes('cooldown') || stLow.includes('active')
+                  ? 'bg-sky-950/85 border-sky-600/70 text-sky-200'
+                  : 'bg-slate-900 border-slate-700 text-slate-300';
+                return (
+                  <div
+                    data-testid="idle-governor-pill"
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-semibold ${pillTone}`}
+                    title={idleGovStatus.active_micro_task ? `Active: ${idleGovStatus.active_micro_task}` : 'Idle Governor background micro-task status'}
+                  >
+                    <span>⏳</span>
+                    <span className="truncate max-w-[230px]">{idleGovStatus.state_label || idleGovStatus.state || 'Idle Governor'}</span>
+                    <span className="px-1.5 py-0.2 rounded-full bg-slate-950/80 border border-slate-700 font-mono text-[10px]">
+                      {pendingCount} queued
+                    </span>
+                    {pendingCount > 0 && idleGovStatus.manual_override_available !== false && (
+                      <button
+                        type="button"
+                        disabled={idleGovRunBusy}
+                        onClick={() => handleIdleGovRunNow(firstTaskId)}
+                        className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[10px] font-bold"
+                        title="Override cooldown and run the next queued idle micro-task now"
+                      >
+                        {idleGovRunBusy ? '⏳...' : '▶ Run Now'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() => setCfAudioMuted((m) => !m)}
@@ -36556,52 +37109,7 @@ function App() {
           </div>
         )}
 
-        {(() => {
-          const activeCfAlertKey = getCloudflareAlertKey(cloudflareAlert);
-          const showCfBanner = Boolean(
-            cloudflareAlert
-            && cloudflareAlert.needed
-            && activeCfAlertKey
-            && !_dismissedCloudflareAlertKeys.has(activeCfAlertKey)
-            && dismissedCfAlertKey !== activeCfAlertKey
-          );
-          if (!showCfBanner) return null;
-          return (
-            <div className="px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0">
-              <div className="min-w-0 flex-1">
-                <span className="font-extrabold text-amber-300 mr-1.5">🔔 CLOUDFLARE ACTION REQUIRED:</span>
-                <span className="break-words">{cloudflareAlert.reason || 'Complete manual Cloudflare verification in the browser window, then resume.'}</span>
-                {cloudflareAlert.proxy_profile && (
-                  <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200">
-                    🌐 {cloudflareAlert.proxy_profile}
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => playCloudflareAlertChime()}
-                  title="Replay alert chime"
-                  className="px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
-                >
-                  🔔 Replay
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    _dismissedCloudflareAlertKeys.add(activeCfAlertKey);
-                    chimedCfAlertKeysRef.current.add(activeCfAlertKey);
-                    setDismissedCfAlertKey(activeCfAlertKey);
-                  }}
-                  title="Silence and dismiss this Cloudflare alert banner while completing verification (future new prompts will still alert)"
-                  className="px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
-                >
-                  ✓ Silence / Acknowledge
-                </button>
-              </div>
-            </div>
-          );
-        })()}
+        {renderUnifiedCfBanner('monitor')}
 
         {/* Dynamic Process Bubbles OR Full-Screen Batting Order & Pipeline Tab */}
         {isMonitorPage && monitorPageTab === 'batting_order' ? (() => {
@@ -38720,14 +39228,26 @@ function App() {
             <CleanShutdownButton pushNotification={pushNotification} compact={true} />
             <div ref={notifContainerRef}>
               <button
-                onClick={() => setShowNotifPopup(!showNotifPopup)}
+                onClick={() => {
+                  const nextOpen = !showNotifPopup;
+                  setShowNotifPopup(nextOpen);
+                  if (nextOpen) {
+                    setReadNotifIds((prev) => {
+                      const next = new Set(prev);
+                      notifications.forEach((n) => {
+                        if (isBellUnreadWorthy(n) && n.Notification_ID) next.add(n.Notification_ID);
+                      });
+                      return next;
+                    });
+                  }
+                }}
                 className="relative w-10 h-10 rounded-2xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-lg flex items-center justify-center shadow transition hover:scale-105"
-                title="Notifications"
+                title={unreadBellCount > 0 ? `${unreadBellCount} unread error/high-importance alert(s)` : 'Notifications'}
               >
                 🔔
-                {notifications.length > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center">
-                    {notifications.length > 99 ? '99+' : notifications.length}
+                {unreadBellCount > 0 && (
+                  <span data-testid="notif-bell-unread-badge" className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center">
+                    {unreadBellCount > 99 ? '99+' : unreadBellCount}
                   </span>
                 )}
               </button>
@@ -38847,6 +39367,8 @@ function App() {
             </button>
           </div>
         </header>
+
+        {activePage !== 'live_monitor' && !showMonitor && renderUnifiedCfBanner('global')}
 
         {!prewarmDismissed && !prewarmStatus?.done && Number(prewarmStatus?.percent || 0) < 100 && String(prewarmStatus?.status || '').toLowerCase() === 'warming' && (() => {
           const pwSteps = prewarmStatus?.steps || {};
@@ -39129,7 +39651,7 @@ function App() {
                 : 'overflow-y-auto p-4 gap-4'
             }`}
           >
-            <TabulasErrorBoundary resetKey={`${activePage}-${activeBatchName}-${deepDiveIdx}`} onReset={() => setActivePage('dashboard')}>
+            <TabulasErrorBoundary resetKey={`${activePage}-${settingsCategory}-${activeBatchName}-${deepDiveIdx}`} onReset={() => { setSettingsCategory('general'); setActivePage('dashboard'); }}>
             {/* 0. HOME DASHBOARD (DEFAULT STARTUP SCREEN — ALWAYS REACHABLE VIA TOP-LEFT LOGO) */}
             {activePage === 'dashboard' && (() => {
               const inStockCards = inventory.filter((c) => String(c.Status || '').trim().toLowerCase() !== 'sold');
@@ -39215,7 +39737,12 @@ function App() {
               // Smart Interactive Task To-Do Hub (Priority-Sorted: urgent -> action -> maintenance)
               const incomingPdfTotal = incomingScans.reduce((a, b) => a + Number(b.cardCount !== undefined ? b.cardCount : (b.pdfCount || 0)), 0);
               const incomingOrphanTotal = incomingScans.reduce((a, b) => a + Number(b.orphanCount || 0), 0);
-              const alertCount = (marketData.alerts || []).length;
+              const alertBreakdown = marketData.alertBreakdown && typeof marketData.alertBreakdown === 'object'
+                ? marketData.alertBreakdown
+                : null;
+              const alertCount = alertBreakdown && Number.isFinite(Number(alertBreakdown.total))
+                ? Number(alertBreakdown.total)
+                : (marketData.alerts || []).length;
               const autoTasks = [];
 
               if (Number(updaterInfo.pending_count || 0) > 0) {
@@ -39264,13 +39791,26 @@ function App() {
                 });
               });
               if (alertCount > 0) {
+                const bdParts = [];
+                if (alertBreakdown) {
+                  const gOpp = Number(alertBreakdown.grading_opportunities ?? alertBreakdown.gradingOpportunities ?? 0);
+                  const nRev = Number(alertBreakdown.needs_revalue ?? alertBreakdown.needsRevalue ?? 0);
+                  const pAnom = Number(alertBreakdown.pricing_anomalies ?? alertBreakdown.pricingAnomalies ?? 0);
+                  const pSpikes = Number(alertBreakdown.price_spikes ?? alertBreakdown.priceSpikes ?? 0);
+                  if (gOpp > 0) bdParts.push(`${gOpp.toLocaleString()} grading opp`);
+                  if (nRev > 0) bdParts.push(`${nRev.toLocaleString()} needs revalue`);
+                  if (pAnom > 0) bdParts.push(`${pAnom.toLocaleString()} pricing anomaly`);
+                  if (pSpikes > 0) bdParts.push(`${pSpikes.toLocaleString()} price spike`);
+                }
                 autoTasks.push({
                   id: 'market_alerts',
                   priority: 'urgent',
                   priorityOrder: 4,
                   icon: '🔔',
                   title: `Market Price & Grading Alerts (${alertCount.toLocaleString()})`,
-                  detail: 'Price spikes or new profitable grading opportunities detected in your portfolio.',
+                  detail: bdParts.length > 0
+                    ? bdParts.join(' • ')
+                    : 'Price spikes or new profitable grading opportunities detected in your portfolio.',
                   primaryLabel: 'View Alerts',
                   onPrimary: () => setActivePage('grading_engine'),
                 });
@@ -44805,11 +45345,19 @@ function App() {
                     </div>
                     {renderReleaseDateSyncAndVintagePanels(targetScraperQueueMap)}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2">
-                      <button onClick={() => triggerJob('set_scraper', `Build Checklists Only (${scopeLbl})`, 'tcdb_checklist_scrape', { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) })} className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">
-                        🏛️ Checklists Only ({scopeLbl})
+                      <button
+                        disabled={Boolean(pendingActionKeys.tcdb_checklist_scrape)}
+                        onClick={() => triggerJob('set_scraper', `Build Checklists Only (${scopeLbl})`, 'tcdb_checklist_scrape', { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) })}
+                        className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs"
+                      >
+                        {pendingActionKeys.tcdb_checklist_scrape ? '⏳ Starting Checklists...' : `🏛️ Checklists Only (${scopeLbl})`}
                       </button>
-                      <button onClick={() => triggerJob('set_scraper', `Download Images Only (${scopeLbl})`, 'tcdb_download_all_images', { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) })} className={`py-2.5 px-3 rounded-xl font-bold text-xs ${skin.accentBtn}`}>
-                        📥 Images Only ({scopeLbl})
+                      <button
+                        disabled={Boolean(pendingActionKeys.tcdb_download_all_images)}
+                        onClick={() => triggerJob('set_scraper', `Download Images Only (${scopeLbl})`, 'tcdb_download_all_images', { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) })}
+                        className={`py-2.5 px-3 rounded-xl font-bold text-xs disabled:opacity-50 ${skin.accentBtn}`}
+                      >
+                        {pendingActionKeys.tcdb_download_all_images ? '⏳ Starting Images...' : `📥 Images Only (${scopeLbl})`}
                       </button>
                       <button onClick={() => triggerJob('set_scraper', `Build Checklists + Images Card-by-Card (${scopeLbl})`, 'tcdb_checklist_and_images', { target_queue: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) })} className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-white font-bold text-xs shadow-lg">
                         ⚡ Checklists + Images ({scopeLbl})

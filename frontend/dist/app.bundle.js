@@ -1298,6 +1298,473 @@
     });
   }
 
+  // frontend/src/components/PricingSettingsPanel.jsx
+  var getReact4 = () => typeof window !== "undefined" && window.React ? window.React : React;
+  function resolveApiBase(overrideBase) {
+    if (overrideBase) return overrideBase;
+    if (typeof window !== "undefined" && window.NODE_API_BASE) return window.NODE_API_BASE;
+    const origin = typeof window !== "undefined" && window.location && window.location.origin && !window.location.origin.startsWith("file://") && window.location.origin !== "null" ? window.location.origin : "http://localhost:5000";
+    return `${origin}/api`;
+  }
+  function safeNum(val, fallback = 0) {
+    const n = parseFloat(String(val ?? "").replace(/[^0-9.\-]/g, ""));
+    return Number.isFinite(n) ? n : fallback;
+  }
+  function PricingSettingsPanel({ skin = {}, pushNotification, apiBase }) {
+    const R = getReact4();
+    const { useState: useState2, useEffect: useEffect2, useCallback: useCallback2, useRef: useRef2 } = R;
+    const baseApi = resolveApiBase(apiBase);
+    const [policy, setPolicy] = useState2(null);
+    const [preview, setPreview] = useState2(null);
+    const [portfolioFloor, setPortfolioFloor] = useState2(null);
+    const [v2Quotas, setV2Quotas] = useState2(null);
+    const [saving, setSaving] = useState2(false);
+    const [resettingCircuit, setResettingCircuit] = useState2(false);
+    const [comcFeeds, setComcFeeds] = useState2([]);
+    const [comcSummary, setComcSummary] = useState2({ sets: [], total_cards_cached: 0 });
+    const [comcUrlInput, setComcUrlInput] = useState2("");
+    const [comcSetInput, setComcSetInput] = useState2("");
+    const [comcBusy, setComcBusy] = useState2(false);
+    const [comcSyncBusy, setComcSyncBusy] = useState2(false);
+    const [comcDiscoverBusy, setComcDiscoverBusy] = useState2(false);
+    const [comcDragOver, setComcDragOver] = useState2(false);
+    const comcFileRef = useRef2(null);
+    const comcDiscoverInFlightRef = useRef2(false);
+    const comcSyncInFlightRef = useRef2(false);
+    const [calcParams, setCalcParams] = useState2({
+      unit_price: "2.50",
+      card_count: "3",
+      platform: "collx",
+      buyer_pays_shipping: true
+    });
+    const notify = useCallback2((...args) => {
+      if (typeof pushNotification === "function") pushNotification(...args);
+    }, [pushNotification]);
+    const loadV2Telemetry = useCallback2(() => {
+      fetch(`${baseApi}/valuation/v2/portfolio-floor-summary?marketplace=ebay`).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success)) setPortfolioFloor(res);
+      }).catch(() => {
+      });
+      fetch(`${baseApi}/valuation/v2/quotas`).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success)) setV2Quotas(res);
+      }).catch(() => {
+      });
+      fetch(`${baseApi}/valuation/comc-feeds`).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success)) {
+          setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
+          if (res.summary) setComcSummary(res.summary);
+        }
+      }).catch(() => {
+      });
+    }, [baseApi]);
+    const loadPolicy = useCallback2(() => {
+      fetch(`${baseApi}/valuation/policy`).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success) && res.policy) {
+          setPolicy(res.policy);
+          if (res.preview) setPreview(res.preview);
+        }
+      }).catch(() => {
+      });
+      loadV2Telemetry();
+    }, [baseApi, loadV2Telemetry]);
+    useEffect2(() => {
+      loadPolicy();
+    }, [loadPolicy]);
+    const runLivePreview = useCallback2((candPolicy, nextCalc) => {
+      if (!candPolicy) return;
+      fetch(`${baseApi}/valuation/policy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preview_only: true,
+          policy: candPolicy,
+          preview_params: {
+            unit_price: parseFloat(nextCalc.unit_price) || 0,
+            card_count: Math.max(1, parseInt(nextCalc.card_count, 10) || 1),
+            platform: nextCalc.platform,
+            buyer_pays_shipping: Boolean(nextCalc.buyer_pays_shipping)
+          }
+        })
+      }).then((r) => r.json()).then((res) => {
+        if (res?.preview) setPreview(res.preview);
+      }).catch(() => {
+      });
+    }, [baseApi]);
+    if (!policy) {
+      return /* @__PURE__ */ React.createElement("div", { className: `lg:col-span-12 ${skin.cardBg || "bg-slate-900"} border border-indigo-500/35 rounded-2xl p-4 text-xs text-slate-400` }, "Loading Storefront Pricing, Shipping, Cache TTL & Bundle Policy...");
+    }
+    const patchNested = (section, key, val) => {
+      setPolicy((prev) => ({
+        ...prev,
+        [section]: { ...prev[section] || {}, [key]: val }
+      }));
+    };
+    const patchBundleTier = (idx, field, val) => {
+      setPolicy((prev) => {
+        const tiers2 = Array.isArray(prev.bundles_and_fees?.bundle_tiers) ? prev.bundles_and_fees.bundle_tiers.map((t, i) => i === idx ? { ...t, [field]: val } : t) : [];
+        return {
+          ...prev,
+          bundles_and_fees: { ...prev.bundles_and_fees || {}, bundle_tiers: tiers2 }
+        };
+      });
+    };
+    const handleSavePolicy = () => {
+      setSaving(true);
+      fetch(`${baseApi}/valuation/policy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          policy,
+          preview_params: {
+            unit_price: parseFloat(calcParams.unit_price) || 0,
+            card_count: Math.max(1, parseInt(calcParams.card_count, 10) || 1),
+            platform: calcParams.platform,
+            buyer_pays_shipping: Boolean(calcParams.buyer_pays_shipping)
+          }
+        })
+      }).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success) && res.policy) {
+          setPolicy(res.policy);
+          if (res.preview) setPreview(res.preview);
+          loadV2Telemetry();
+          notify("Storefront Policy Saved", "Updated dual pricing floors, cache TTLs, shipping tiers, bundle discounts & Valuation v2 controls.", "Valuation", "success", { toastOnly: true });
+        } else {
+          notify("Policy Save Failed", res?.error || "Could not save policy.", "Valuation", "error");
+        }
+      }).catch((e) => notify("Policy Error", e.message, "Valuation", "error")).finally(() => setSaving(false));
+    };
+    const mf = policy.marketplace_floors || {};
+    const inf = policy.intrinsic_floors || {};
+    const ttl = policy.cache_ttl || {};
+    const shp = policy.shipping || {};
+    const bf = policy.bundles_and_fees || {};
+    const v2 = policy.valuation_v2 || {};
+    const dp = policy.dynamic_portfolio_floor || {};
+    const sq = policy.slabsquatch_automation || {};
+    const comcPol = policy.comc_rss || {};
+    const comcShipFees = comcPol.embedded_shipping_fees || {};
+    const tiers = Array.isArray(bf.bundle_tiers) ? bf.bundle_tiers : [];
+    const activePrev = preview?.active || {};
+    const pfSum = portfolioFloor?.summary || {};
+    const aiBud = v2Quotas?.ai_budget || {};
+    const billingCircuitOpen = Boolean(v2Quotas?.billing_circuit_open || aiBud?.billing_circuit_open);
+    const billingCircuitReason = v2Quotas?.billing_circuit_reason || aiBud?.billing_circuit_reason || "";
+    const handleResetBillingCircuit = () => {
+      setResettingCircuit(true);
+      fetch(`${baseApi}/valuation/ai-reset-circuit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "gemini" })
+      }).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success)) {
+          loadV2Telemetry();
+          notify("Circuit Breaker Reset", "Gemini API HTTP 402 circuit-breaker cleared for this session.", "Valuation", "success", { toastOnly: true });
+        } else {
+          notify("Reset Failed", res?.error || "Could not reset circuit breaker.", "Valuation", "error");
+        }
+      }).catch((e) => notify("Reset Error", e.message, "Valuation", "error")).finally(() => setResettingCircuit(false));
+    };
+    const patchComcShipFee = (feeKey, val) => {
+      setPolicy((prev) => ({
+        ...prev,
+        comc_rss: {
+          ...prev.comc_rss || {},
+          embedded_shipping_fees: {
+            ...(prev.comc_rss || {}).embedded_shipping_fees || {},
+            [feeKey]: val
+          }
+        }
+      }));
+    };
+    const handleAddComcFeed = () => {
+      const rawUrl = comcUrlInput.trim();
+      if (!rawUrl) return;
+      setComcBusy(true);
+      fetch(`${baseApi}/valuation/comc-feeds`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl, set_name: comcSetInput.trim() })
+      }).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success)) {
+          setComcUrlInput("");
+          setComcSetInput("");
+          setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
+          if (res.summary) setComcSummary(res.summary);
+          notify("COMC Feed Added", `Registered ${res.feed?.set_name || "COMC RSS feed"}.`, "Valuation", "success", { toastOnly: true });
+        } else {
+          notify("COMC Feed Error", res?.error || "Could not add COMC feed.", "Valuation", "error");
+        }
+      }).catch((e) => notify("COMC Feed Error", e.message, "Valuation", "error")).finally(() => setComcBusy(false));
+    };
+    const handleDeleteComcFeed = (feedId) => {
+      if (!feedId) return;
+      fetch(`${baseApi}/valuation/comc-feeds/${encodeURIComponent(feedId)}`, { method: "DELETE" }).then((r) => r.json()).then((res) => {
+        if (res && (res.ok || res.success)) {
+          setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
+          if (res.summary) setComcSummary(res.summary);
+        }
+      }).catch(() => {
+      });
+    };
+    const handleDiscoverComcFeeds = () => {
+      if (comcDiscoverInFlightRef.current || comcDiscoverBusy) return;
+      comcDiscoverInFlightRef.current = true;
+      setComcDiscoverBusy(true);
+      fetch(`${baseApi}/valuation/comc-feeds/discover`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false })
+      }).then((r) => r.json().then((res) => ({ status: r.status, res }))).then(({ status, res }) => {
+        if (status === 409 || res?.already_running || res?.alreadyRunning) {
+          notify("COMC Discovery Already Running", res?.message || "COMC auto-discovery is already running.", "Valuation", "info", { toastOnly: true });
+        } else if (res && (res.ok || res.success)) {
+          setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
+          if (res.summary) setComcSummary(res.summary);
+          notify(
+            "COMC Auto-Discovery Complete",
+            `Active: ${res.discovered_active || 0} \u2022 Awaiting Checklist: ${res.awaiting_checklist || 0} \u2022 Awaiting COMC: ${res.awaiting_comc_listing || 0}`,
+            "Valuation",
+            "success",
+            { toastOnly: true }
+          );
+        } else {
+          notify("COMC Discovery Error", res?.error || "COMC auto-discovery failed.", "Valuation", "error");
+        }
+      }).catch((e) => notify("COMC Discovery Error", e.message, "Valuation", "error")).finally(() => {
+        comcDiscoverInFlightRef.current = false;
+        setComcDiscoverBusy(false);
+      });
+    };
+    const handleSyncComcFeeds = () => {
+      if (comcSyncInFlightRef.current || comcSyncBusy) return;
+      comcSyncInFlightRef.current = true;
+      setComcSyncBusy(true);
+      fetch(`${baseApi}/valuation/comc-feeds/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false })
+      }).then((r) => r.json().then((res) => ({ status: r.status, res }))).then(({ status, res }) => {
+        if (status === 409 || res?.already_running || res?.alreadyRunning) {
+          notify("COMC Sync Already Running", res?.message || "COMC RSS sync is already running.", "Valuation", "info", { toastOnly: true });
+        } else if (res && (res.ok || res.success)) {
+          setComcFeeds(Array.isArray(res.feeds) ? res.feeds : []);
+          if (res.summary) setComcSummary(res.summary);
+          const syncedN = Number(res.feeds_synced || 0);
+          const totalN = Number(res.feeds_total || 0);
+          const skippedN = Number(res.feeds_skipped || 0);
+          const failedN = Number(res.feeds_failed || 0);
+          const upsertedN = Number(res.total_upserted || 0);
+          const notes = [];
+          if (skippedN > 0) notes.push(`${skippedN} fresh/TTL skipped`);
+          if (failedN > 0) notes.push(`${failedN} failed`);
+          const fallbackMsg = `Synced ${syncedN}/${totalN} feed(s)${notes.length ? ` (${notes.join(", ")})` : ""}, upserted ${upsertedN} floor(s).`;
+          const toastMsg = String(res.message || fallbackMsg);
+          const toastSev = failedN > 0 ? "warning" : syncedN === 0 && skippedN > 0 ? "info" : "success";
+          const toastTitle = failedN > 0 ? "COMC RSS Sync (With Errors)" : syncedN === 0 && skippedN > 0 ? "COMC Feeds Up to Date" : "COMC RSS Synced";
+          notify(toastTitle, toastMsg, "Valuation", toastSev, { toastOnly: true });
+        } else {
+          notify("COMC Sync Error", res?.error || "COMC RSS sync failed.", "Valuation", "error");
+        }
+      }).catch((e) => notify("COMC Sync Error", e.message, "Valuation", "error")).finally(() => {
+        comcSyncInFlightRef.current = false;
+        setComcSyncBusy(false);
+      });
+    };
+    const handleComcFileUpload = (file) => {
+      if (!file) return;
+      setComcBusy(true);
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = typeof reader.result === "string" ? reader.result : "";
+        fetch(`${baseApi}/valuation/comc-feeds/upload`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: file.name,
+            set_name: comcSetInput.trim(),
+            xml: text
+          })
+        }).then((r) => r.json()).then((res) => {
+          if (res && (res.ok || res.success)) {
+            if (res.summary) setComcSummary(res.summary);
+            notify("COMC RSS Uploaded", `Parsed ${res.parsed_count || 0} card floor(s) from ${file.name}.`, "Valuation", "success", { toastOnly: true });
+          } else {
+            notify("COMC Upload Error", res?.error || "Could not parse COMC RSS file.", "Valuation", "error");
+          }
+        }).catch((e) => notify("COMC Upload Error", e.message, "Valuation", "error")).finally(() => setComcBusy(false));
+      };
+      reader.readAsText(file);
+    };
+    return /* @__PURE__ */ React.createElement("div", { className: `lg:col-span-12 ${skin.cardBg || "bg-slate-900"} border border-indigo-500/40 rounded-2xl p-4 space-y-4` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-sm font-extrabold text-indigo-300 flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F3EA}"), /* @__PURE__ */ React.createElement("span", null, "Storefront Pricing, Shipping, Cache TTL & Bundle Policy")), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-slate-400 mt-0.5" }, "Dual-price 55th/80th percentiles, CollX ($0.99) & eBay ($1.25) listing floors, 3d/7d/30d cache TTLs, PWE vs. Ground Advantage postage, and live Net Pocket Profit preview.")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2" }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        onClick: () => runLivePreview(policy, calcParams),
+        className: "px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300"
+      },
+      "\u{1F9EE} Recalculate Preview"
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        disabled: saving,
+        onClick: handleSavePolicy,
+        className: `px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn || "bg-sky-600 hover:bg-sky-500 text-white"} disabled:opacity-50`
+      },
+      saving ? "\u23F3 Saving..." : "\u{1F4BE} Save Pricing Policy"
+    ))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 lg:grid-cols-4 gap-3 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, "\u{1F4B2} Listing & Intrinsic Floors"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "CollX Floor ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: mf.collx ?? 0.99, onChange: (e) => patchNested("marketplace_floors", "collx", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "eBay Floor ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: mf.ebay ?? 1.25, onChange: (e) => patchNested("marketplace_floors", "ebay", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Base Common ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: inf.base_common ?? 0.2, onChange: (e) => patchNested("intrinsic_floors", "base_common", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "RC / Insert ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: inf.rc_star_insert ?? 0.5, onChange: (e) => patchNested("intrinsic_floors", "rc_star_insert", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Parallel ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: inf.parallel ?? 0.75, onChange: (e) => patchNested("intrinsic_floors", "parallel", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Numbered ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.10", value: inf.serial_numbered ?? 1.5, onChange: (e) => patchNested("intrinsic_floors", "serial_numbered", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-orange-300" }, "\u23F1\uFE0F 3-Tier Cache TTL"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "\u{1F525} Hot Release (d)"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: ttl.hot_days ?? 3, onChange: (e) => patchNested("cache_ttl", "hot_days", parseInt(e.target.value, 10) || 3), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "\u26A1 Active (d)"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: ttl.active_days ?? 7, onChange: (e) => patchNested("cache_ttl", "active_days", parseInt(e.target.value, 10) || 7), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "\u{1F6E1}\uFE0F Stable (d)"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: ttl.stable_days ?? 30, onChange: (e) => patchNested("cache_ttl", "stable_days", parseInt(e.target.value, 10) || 30), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Active Val (\u2265$)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", value: ttl.active_value_threshold ?? 5, onChange: (e) => patchNested("cache_ttl", "active_value_threshold", parseFloat(e.target.value) || 5), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }))), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] text-slate-400 pt-1" }, "Current release RCs/parallels refresh every ", ttl.hot_days ?? 3, "d; stable base & vintage stay cached ", ttl.stable_days ?? 30, "d.")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-sky-300" }, "\u2709\uFE0F PWE vs \u{1F4E6} Ground Advantage"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "PWE Max ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "1", value: shp.pwe_max_value ?? 50, onChange: (e) => patchNested("shipping", "pwe_max_value", parseFloat(e.target.value) || 50), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "PWE Max (oz)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.5", value: shp.pwe_max_weight_oz ?? 3, onChange: (e) => patchNested("shipping", "pwe_max_weight_oz", parseFloat(e.target.value) || 3), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "PWE Min\u2013Max ($)"), /* @__PURE__ */ React.createElement("div", { className: "flex gap-1" }, /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: shp.pwe_min_rate ?? 0.78, onChange: (e) => patchNested("shipping", "pwe_min_rate", parseFloat(e.target.value) || 0.78), className: "w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" }), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", value: shp.pwe_max_rate ?? 3.83, onChange: (e) => patchNested("shipping", "pwe_max_rate", parseFloat(e.target.value) || 3.83), className: "w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" }))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Ground Min\u2013Max ($)"), /* @__PURE__ */ React.createElement("div", { className: "flex gap-1" }, /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.10", value: shp.ground_advantage_min_rate ?? 5.9, onChange: (e) => patchNested("shipping", "ground_advantage_min_rate", parseFloat(e.target.value) || 5.9), className: "w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" }), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", value: shp.ground_advantage_max_rate ?? 12, onChange: (e) => patchNested("shipping", "ground_advantage_max_rate", parseFloat(e.target.value) || 12), className: "w-1/2 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 font-mono" }))))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, "\u{1F4E6} Min-Order & Bundle Tiers"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Min Order ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", value: bf.min_order_total ?? 2, onChange: (e) => patchNested("bundles_and_fees", "min_order_total", parseFloat(e.target.value) || 2), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Sub-$1 Min Qty"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: bf.min_cards_under_dollar ?? 2, onChange: (e) => patchNested("bundles_and_fees", "min_cards_under_dollar", parseInt(e.target.value, 10) || 2), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }))), /* @__PURE__ */ React.createElement("div", { className: "space-y-1 pt-0.5" }, tiers.map((t, idx) => /* @__PURE__ */ React.createElement("div", { key: idx, className: "flex items-center gap-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("input", { type: "number", min: "2", value: t.min_cards, onChange: (e) => patchBundleTier(idx, "min_cards", parseInt(e.target.value, 10) || 2), className: "w-12 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 font-mono" }), /* @__PURE__ */ React.createElement("span", { className: "text-slate-400" }, "+ cards \u2192"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "1", value: t.discount_pct, onChange: (e) => patchBundleTier(idx, "discount_pct", parseFloat(e.target.value) || 0), className: "w-14 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-emerald-300" }), /* @__PURE__ */ React.createElement("span", { className: "text-slate-400" }, "% off")))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-emerald-700/45 p-3.5 space-y-2.5 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-emerald-300" }, "\u{1F9EE} Live Net Pocket Profit Preview"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "inline-flex items-center gap-1" }, /* @__PURE__ */ React.createElement("span", { className: "text-slate-400" }, "Unit Ask ($):"), /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        type: "number",
+        step: "0.25",
+        value: calcParams.unit_price,
+        onChange: (e) => {
+          const next = { ...calcParams, unit_price: e.target.value };
+          setCalcParams(next);
+          runLivePreview(policy, next);
+        },
+        className: "w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-white"
+      }
+    )), /* @__PURE__ */ React.createElement("label", { className: "inline-flex items-center gap-1" }, /* @__PURE__ */ React.createElement("span", { className: "text-slate-400" }, "Cards:"), /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        type: "number",
+        min: "1",
+        value: calcParams.card_count,
+        onChange: (e) => {
+          const next = { ...calcParams, card_count: e.target.value };
+          setCalcParams(next);
+          runLivePreview(policy, next);
+        },
+        className: "w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-white"
+      }
+    )), /* @__PURE__ */ React.createElement(
+      "select",
+      {
+        value: calcParams.platform,
+        onChange: (e) => {
+          const next = { ...calcParams, platform: e.target.value };
+          setCalcParams(next);
+          runLivePreview(policy, next);
+        },
+        className: "bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 font-semibold text-white"
+      },
+      /* @__PURE__ */ React.createElement("option", { value: "collx" }, "CollX"),
+      /* @__PURE__ */ React.createElement("option", { value: "ebay" }, "eBay")
+    ), /* @__PURE__ */ React.createElement("label", { className: "inline-flex items-center gap-1.5 cursor-pointer text-slate-300" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        type: "checkbox",
+        checked: calcParams.buyer_pays_shipping,
+        onChange: (e) => {
+          const next = { ...calcParams, buyer_pays_shipping: e.target.checked };
+          setCalcParams(next);
+          runLivePreview(policy, next);
+        },
+        className: "accent-emerald-500"
+      }
+    ), /* @__PURE__ */ React.createElement("span", null, "Buyer pays shipping")))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-6 gap-2 font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Gross / Bundle Sale"), /* @__PURE__ */ React.createElement("div", { className: "text-white font-bold" }, "$", safeNum(activePrev.discounted_sale_price, 0).toFixed(2), safeNum(activePrev.discount_pct, 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-amber-300 ml-1" }, "(-", activePrev.discount_pct, "%)"))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Shipping Tier"), /* @__PURE__ */ React.createElement("div", { className: "text-sky-300 font-bold text-[11px] truncate" }, activePrev.shipping_tier || "PWE")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Est. Postage"), /* @__PURE__ */ React.createElement("div", { className: "text-slate-200 font-bold" }, "$", safeNum(activePrev.shipping_cost_est, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Platform Fee"), /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "-$", safeNum(activePrev.platform_fee, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Supplies COGS"), /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "-$", safeNum(activePrev.supplies_cost, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-emerald-950/75 border border-emerald-600/75 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-emerald-300 font-sans font-bold" }, "Net Pocket Profit"), /* @__PURE__ */ React.createElement("div", { className: `text-sm font-extrabold ${safeNum(activePrev.net_pocket_profit, 0) >= 0 ? "text-emerald-300" : "text-rose-300"}` }, "$", safeNum(activePrev.net_pocket_profit, 0).toFixed(2)))), activePrev.requires_bundle_min_order && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-amber-300 font-semibold" }, "\u26A0\uFE0F Below min-order policy ($", safeNum(activePrev.min_order_total, 2).toFixed(2), " or ", activePrev.min_cards_under_dollar ?? 2, "+ sub-$1 cards) \u2014 recommend bundling!")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-7 bg-slate-950/90 border border-fuchsia-700/45 rounded-xl p-3 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-fuchsia-300" }, "\u{1F9E0} Valuation Engine v2 Controls & Fee Rules"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 font-mono text-[10px] text-sky-300" }, "eBay Tiered Fee: 13.25% + $", safeNum(bf.ebay_fixed_fee_under_10, 0.3).toFixed(2), " (\u2264$10) / $", safeNum(bf.ebay_fixed_fee_over_10, 0.4).toFixed(2), " (>$10)")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Escalation Floor ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", min: "0", value: v2.ai_escalation_min_usd ?? 5, onChange: (e) => patchNested("valuation_v2", "ai_escalation_min_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Daily Cap ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", min: "0", value: v2.ai_daily_budget_usd ?? 5, onChange: (e) => patchNested("valuation_v2", "ai_daily_budget_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Monthly Cap ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "1.00", min: "0", value: v2.ai_monthly_budget_usd ?? 50, onChange: (e) => patchNested("valuation_v2", "ai_monthly_budget_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Stale Comp Days"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: v2.stale_comp_days ?? 90, onChange: (e) => patchNested("valuation_v2", "stale_comp_days", parseInt(e.target.value, 10) || 90), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Default AI Model"), /* @__PURE__ */ React.createElement("select", { value: v2.default_ai_model || "gemini-4-hydrogen", onChange: (e) => patchNested("valuation_v2", "default_ai_model", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }, /* @__PURE__ */ React.createElement("option", { value: "gemini-4-hydrogen" }, "gemini-4-hydrogen"), /* @__PURE__ */ React.createElement("option", { value: "gemini-4-neon" }, "gemini-4-neon"))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Thinking Level"), /* @__PURE__ */ React.createElement("select", { value: v2.default_thinking_level || "medium", onChange: (e) => patchNested("valuation_v2", "default_thinking_level", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }, /* @__PURE__ */ React.createElement("option", { value: "low" }, "low"), /* @__PURE__ */ React.createElement("option", { value: "medium" }, "medium"), /* @__PURE__ */ React.createElement("option", { value: "high" }, "high"), /* @__PURE__ */ React.createElement("option", { value: "xhigh" }, "xhigh"))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "SlabSquatch Reminder (h)"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", step: "1", value: sq.pending_reminder_hours ?? 48, onChange: (e) => patchNested("slabsquatch_automation", "pending_reminder_hours", parseFloat(e.target.value) || 48), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "SlabSquatch Drive Folder"), /* @__PURE__ */ React.createElement("input", { type: "text", value: sq.watched_gdrive_dir || "", onChange: (e) => patchNested("slabsquatch_automation", "watched_gdrive_dir", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-[10.5px]" })))), /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-5 bg-slate-950/90 border border-cyan-700/45 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "inline-flex items-center gap-2 cursor-pointer font-extrabold text-cyan-300" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        type: "checkbox",
+        checked: dp.enabled !== false,
+        onChange: (e) => patchNested("dynamic_portfolio_floor", "enabled", e.target.checked),
+        className: "accent-cyan-500"
+      }
+    ), /* @__PURE__ */ React.createElement("span", null, "\u2696\uFE0F Dynamic Portfolio Floor")), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-bold border ${pfSum.portfolio_breakeven_met ? "bg-emerald-950 border-emerald-600 text-emerald-200" : "bg-slate-900 border-slate-700 text-slate-300"}` }, pfSum.portfolio_breakeven_met ? "\u2713 Portfolio Breakeven Met" : "Aggregate Preview")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "For-Sale COGS"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-white" }, "$", safeNum(pfSum.total_amortized_cogs_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Hit Surplus Pool"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, "$", safeNum(pfSum.hit_surplus_pool_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sub-$1 Subsidized"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, pfSum.sub_dollar_base_count ?? 0, " ($", safeNum(pfSum.total_subsidy_applied_usd, 0).toFixed(2), ")")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Avg Net / Card"), /* @__PURE__ */ React.createElement("div", { className: `font-bold ${safeNum(pfSum.projected_avg_profit_per_card_usd, 0) >= 0 ? "text-cyan-300" : "text-rose-300"}` }, "$", safeNum(pfSum.projected_avg_profit_per_card_usd, 0).toFixed(2)))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "font-sans font-bold text-slate-300" }, "\u{1F4E1} API Quotas & AI Telemetry:"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300" }, "eBay Browse: ", v2Quotas?.ebay_browse?.used ?? 0, "/", v2Quotas?.ebay_browse?.daily_budget ?? 5e3, "/d"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-emerald-300" }, "CardSightAI: ", v2Quotas?.cardsight?.used ?? 0, "/", v2Quotas?.cardsight?.limit ?? 750, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-300" }, "CompSniper: ", v2Quotas?.compsniper?.used ?? 0, "/", v2Quotas?.compsniper?.limit ?? 100, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300" }, "CompsAPI: ", v2Quotas?.compsapi?.used ?? 0, "/", v2Quotas?.compsapi?.limit ?? 100, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-fuchsia-950/80 border border-fuchsia-700/70 text-fuchsia-200" }, "Gemini 4: $", safeNum(aiBud.daily_spent_usd, 0).toFixed(3), "/$", safeNum(aiBud.daily_cap_usd, 5).toFixed(2), " d \u2022 $", safeNum(aiBud.monthly_spent_usd, 0).toFixed(2), "/$", safeNum(aiBud.monthly_cap_usd, 50).toFixed(2), " mo (", safeNum(aiBud.cached_hit_rate_pct, 0).toFixed(0), "% cache)"))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-emerald-700/45 p-3 space-y-2.5 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-emerald-300" }, "\u{1F3F7}\uFE0F COMC Feeds (Level-1 Active Floors, Auto-Discovery & Fee Normalization)"), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] text-slate-400" }, "Polite public ", /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "/SearchFeed"), " (\u226560m TTL, \u22652.5s delay) cached in SQLite \u2022 ", comcSummary?.total_cards_cached ?? 0, " card floor(s) across ", (comcSummary?.sets || []).length, " set(s)")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        disabled: comcDiscoverBusy,
+        onClick: handleDiscoverComcFeeds,
+        className: "px-3 py-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 disabled:opacity-40 text-white font-bold text-xs"
+      },
+      comcDiscoverBusy ? "\u23F3 Discovering..." : "\u{1F50E} Auto-Discover Tracked Sets"
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        disabled: comcSyncBusy || comcFeeds.length === 0,
+        onClick: handleSyncComcFeeds,
+        className: "px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-bold text-xs"
+      },
+      comcSyncBusy ? "\u23F3 Syncing..." : "\u{1F504} Sync Feeds Now"
+    ))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-6 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Std Raw S&H Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.standard_raw ?? 0.5, onChange: (e) => patchComcShipFee("standard_raw", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Relic / Jumbo Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.thick_relic_jumbo ?? 1, onChange: (e) => patchComcShipFee("thick_relic_jumbo", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Graded Slab Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.graded_slab ?? 2, onChange: (e) => patchComcShipFee("graded_slab", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Verify eBay Min ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", min: "0", value: comcPol.verify_ebay_min_usd ?? 4, onChange: (e) => patchNested("comc_rss", "verify_ebay_min_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "HTML Guest Markup (%)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.5", min: "0", max: "50", value: Math.round(safeNum(comcPol.guest_html_markup_pct, 0.15) * 1e3) / 10, onChange: (e) => patchNested("comc_rss", "guest_html_markup_pct", Math.max(0, Math.min(0.5, (parseFloat(e.target.value) || 0) / 100))), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "HTML Guest Fixed ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcPol.guest_html_fixed_fee_usd ?? 0.25, onChange: (e) => patchNested("comc_rss", "guest_html_fixed_fee_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-12 gap-2 items-center" }, /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        type: "text",
+        value: comcUrlInput,
+        onChange: (e) => setComcUrlInput(e.target.value),
+        placeholder: "Paste COMC /SearchFeed, Search.aspx, or /Cards/... URL",
+        className: "md:col-span-5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white"
+      }
+    ), /* @__PURE__ */ React.createElement(
+      "input",
+      {
+        type: "text",
+        value: comcSetInput,
+        onChange: (e) => setComcSetInput(e.target.value),
+        placeholder: "Optional Set Name (auto-detected if blank)",
+        className: "md:col-span-3 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+      }
+    ), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        disabled: comcBusy || !comcUrlInput.trim(),
+        onClick: handleAddComcFeed,
+        className: "md:col-span-2 px-2.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-40 text-white font-bold text-xs"
+      },
+      comcBusy ? "\u23F3..." : "+ Add Feed"
+    ), /* @__PURE__ */ React.createElement(
+      "div",
+      {
+        onDragOver: (e) => {
+          e.preventDefault();
+          setComcDragOver(true);
+        },
+        onDragLeave: () => setComcDragOver(false),
+        onDrop: (e) => {
+          e.preventDefault();
+          setComcDragOver(false);
+          const f = e.dataTransfer?.files?.[0];
+          if (f) handleComcFileUpload(f);
+        },
+        onClick: () => !comcBusy && comcFileRef.current && comcFileRef.current.click(),
+        className: `md:col-span-2 cursor-pointer rounded-lg border border-dashed px-2 py-1.5 text-center text-[11px] ${comcDragOver ? "border-emerald-400 bg-emerald-950/60 text-emerald-100" : "border-slate-700 hover:border-emerald-500/70 bg-slate-900 text-slate-300"}`
+      },
+      /* @__PURE__ */ React.createElement(
+        "input",
+        {
+          ref: comcFileRef,
+          type: "file",
+          accept: ".rss,.xml,application/rss+xml,application/xml,text/xml",
+          className: "hidden",
+          onChange: (e) => {
+            const f = e.target.files?.[0];
+            if (f) handleComcFileUpload(f);
+            e.target.value = "";
+          }
+        }
+      ),
+      "Upload .rss/.xml"
+    )), (comcFeeds.length > 0 || (comcSummary?.sets || []).length > 0) && /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-2 pt-1" }, comcFeeds.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-slate-800 bg-slate-900/80 p-2 space-y-1 max-h-28 overflow-auto" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-bold text-slate-400" }, "Tracked Feeds (", comcFeeds.length, ")"), comcFeeds.map((fd) => {
+      const dst = String(fd.discovery_status || "active");
+      const badgeCfg = dst === "awaiting_checklist" ? { label: "Awaiting Checklist", cls: "bg-sky-950 border-sky-700 text-sky-200" } : dst === "awaiting_comc_listing" ? { label: "Awaiting COMC", cls: "bg-amber-950 border-amber-700 text-amber-200" } : dst === "manual_review" ? { label: "Manual Review", cls: "bg-rose-950 border-rose-700 text-rose-200" } : { label: "Active", cls: "bg-emerald-950 border-emerald-700 text-emerald-200" };
+      return /* @__PURE__ */ React.createElement("div", { key: fd.feed_id, className: "flex items-center justify-between gap-2 text-[10.5px]" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: `px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${badgeCfg.cls}` }, badgeCfg.label), /* @__PURE__ */ React.createElement("span", { className: "truncate text-slate-200 font-semibold", title: fd.feed_url || fd.set_name }, fd.set_name, fd.subset_hint ? ` [${fd.subset_hint}]` : "", " \u2022 ", fd.last_item_count || 0, " items")), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => handleDeleteComcFeed(fd.feed_id), className: "text-rose-400 hover:text-rose-300 font-bold shrink-0" }, "\u2715"));
+    })), (comcSummary?.sets || []).length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-slate-800 bg-slate-900/80 p-2 space-y-1 max-h-28 overflow-auto" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-bold text-slate-400" }, "Cached Set Floors (", (comcSummary?.sets || []).length, ")"), (comcSummary.sets || []).map((st) => /* @__PURE__ */ React.createElement("div", { key: st.set_norm, className: "flex items-center justify-between gap-2 text-[10.5px] font-mono" }, /* @__PURE__ */ React.createElement("span", { className: "truncate text-emerald-200" }, st.set_name), /* @__PURE__ */ React.createElement("span", { className: "text-slate-300 shrink-0" }, st.card_count, " cards", st.base_median_net_usd != null ? ` \u2022 med $${safeNum(st.base_median_net_usd, 0).toFixed(2)}` : "")))))), billingCircuitOpen && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-amber-950/75 border border-rose-500/75 p-3 flex flex-wrap items-center justify-between gap-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-0.5 min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-amber-200" }, "\u26A0\uFE0F Gemini API HTTP 402 Billing Circuit-Breaker Open"), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-rose-100/90" }, "Google AI Studio Prepay billing requires a >$0 balance ($5 min deposit to unlock Ultra monthly credits). Top up your Prepay balance, then click Reset Circuit Breaker without restarting the server.", billingCircuitReason ? /* @__PURE__ */ React.createElement("span", { className: "ml-1 font-mono text-amber-300" }, "(", billingCircuitReason, ")") : null)), /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        disabled: resettingCircuit,
+        onClick: handleResetBillingCircuit,
+        className: "px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 text-white font-bold text-xs shrink-0 disabled:opacity-50"
+      },
+      resettingCircuit ? "\u23F3 Resetting..." : "\u{1F504} Reset Circuit Breaker"
+    )));
+  }
+  var StorefrontPricingPolicyStudioCard = PricingSettingsPanel;
+
   // frontend/src/register_modules.js
   if (typeof window !== "undefined") {
     window.__TABULAS_MODULES__ = Object.assign(
@@ -1308,14 +1775,16 @@
         CardIdentityEditor,
         AttributeAuditWorkspace,
         RedundantSubsetsWorkspace,
-        RefCardImage
+        RefCardImage,
+        PricingSettingsPanel,
+        StorefrontPricingPolicyStudioCard
       }
     );
   }
 
   // App.jsx
   var { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
-  var APP_VERSION = "0.31.0-beta.2";
+  var APP_VERSION = "0.31.0-beta.3";
   function safeLocalStorageGet(key, fallback = "") {
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -1509,6 +1978,9 @@
   var SET_LIBRARY_ROOT = "D:\\Tabulas Set Library";
   var API_ORIGIN = typeof window !== "undefined" && window.location && window.location.origin && !window.location.origin.startsWith("file://") && window.location.origin !== "null" ? window.location.origin : "";
   var NODE_API_BASE = `${API_ORIGIN}/api`;
+  if (typeof window !== "undefined" && !window.NODE_API_BASE) {
+    window.NODE_API_BASE = NODE_API_BASE;
+  }
   function parseLaneTimestampMs(rawTs) {
     if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
       return rawTs > 1e12 ? rawTs : rawTs * 1e3;
@@ -2261,12 +2733,12 @@
     "Grading & Authentication Fees",
     "Other / Miscellaneous"
   ];
-  function safeNum(val, fallback = 0) {
+  function safeNum2(val, fallback = 0) {
     const n = parseFloat(String(val ?? "").replace(/[^0-9.\-]/g, ""));
     return Number.isFinite(n) ? n : fallback;
   }
   function fmtCurrency(val, signed = false) {
-    const n = safeNum(val, 0);
+    const n = safeNum2(val, 0);
     const absStr = Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     if (signed) return n >= 0 ? `+$${absStr}` : `-$${absStr}`;
     return n < 0 ? `-$${absStr}` : `$${absStr}`;
@@ -2402,31 +2874,31 @@
   }
   function computeLaneElapsedSecAt(st, nowSec = Date.now() / 1e3) {
     if (!st) return 0;
-    const totalPaused = Math.max(0, safeNum(st.total_paused_seconds, 0));
+    const totalPaused = Math.max(0, safeNum2(st.total_paused_seconds, 0));
     const hasServerActive = st.active_elapsed_seconds != null;
-    const serverActive = hasServerActive ? Math.max(0, safeNum(st.active_elapsed_seconds, 0)) : Math.max(0, safeNum(st.elapsed_seconds, 0));
+    const serverActive = hasServerActive ? Math.max(0, safeNum2(st.active_elapsed_seconds, 0)) : Math.max(0, safeNum2(st.elapsed_seconds, 0));
     if (st.status === "PAUSED") {
       if (hasServerActive) return Math.round(serverActive);
-      const startEp = safeNum(st.start_epoch, 0);
-      const pausedEp = safeNum(st.paused_at_epoch, 0);
+      const startEp = safeNum2(st.start_epoch, 0);
+      const pausedEp = safeNum2(st.paused_at_epoch, 0);
       if (startEp > 0 && pausedEp > 0) {
         return Math.max(0, Math.round(pausedEp - startEp - totalPaused));
       }
       return Math.round(serverActive);
     }
-    if ((st.status === "STARTING" || st.status === "RUNNING") && safeNum(st.start_epoch, 0) > 0) {
-      const liveActive = Math.max(0, nowSec - safeNum(st.start_epoch, 0) - totalPaused);
+    if ((st.status === "STARTING" || st.status === "RUNNING") && safeNum2(st.start_epoch, 0) > 0) {
+      const liveActive = Math.max(0, nowSec - safeNum2(st.start_epoch, 0) - totalPaused);
       return Math.max(Math.round(serverActive), Math.round(liveActive));
     }
     return Math.round(serverActive);
   }
   function computeSubElapsedSecAt(st, nowSec = Date.now() / 1e3) {
     if (!st) return 0;
-    const subPaused = Math.max(0, safeNum(st.sub_total_paused_seconds, 0));
-    const serverSub = Math.max(0, safeNum(st.sub_elapsed_seconds, 0));
+    const subPaused = Math.max(0, safeNum2(st.sub_total_paused_seconds, 0));
+    const serverSub = Math.max(0, safeNum2(st.sub_elapsed_seconds, 0));
     if (st.status === "PAUSED") return Math.round(serverSub);
-    if ((st.status === "STARTING" || st.status === "RUNNING") && safeNum(st.sub_start_epoch, 0) > 0) {
-      const liveSub = Math.max(0, nowSec - safeNum(st.sub_start_epoch, 0) - subPaused);
+    if ((st.status === "STARTING" || st.status === "RUNNING") && safeNum2(st.sub_start_epoch, 0) > 0) {
+      const liveSub = Math.max(0, nowSec - safeNum2(st.sub_start_epoch, 0) - subPaused);
       return Math.max(Math.round(serverSub), Math.round(liveSub));
     }
     return Math.round(serverSub);
@@ -2775,9 +3247,9 @@
     return cat === "updater" && (txt.includes("restart required") || txt.includes("restart recommended") || txt.includes("relaunch tabulas"));
   }
   function parseCardIdTier(card) {
-    const ocr = Math.round(safeNum(card?.OCR_Confidence, 0));
+    const ocr = Math.round(safeNum2(card?.OCR_Confidence, 0));
     const sig = String(card?.OCR_Signals || "");
-    const vis = safeNum(card?.Template_Similarity, 0);
+    const vis = safeNum2(card?.Template_Similarity, 0);
     const visPct = vis > 0 ? Math.min(100, Math.round(vis * 100)) : null;
     const visBadgeCls = visPct === null ? "bg-slate-900 border-slate-700 text-slate-500" : visPct >= 85 ? "bg-emerald-950/80 border-emerald-600/70 text-emerald-300" : visPct >= 75 ? "bg-cyan-950/80 border-cyan-600/70 text-cyan-200" : visPct >= 65 ? "bg-amber-950/80 border-amber-600/70 text-amber-200" : "bg-rose-950/85 border-rose-600/80 text-rose-200";
     const needsRev = String(card?.Needs_Review || "").toLowerCase() === "true";
@@ -2884,15 +3356,27 @@
   }
   var _chimedCloudflareAlertKeys = /* @__PURE__ */ new Set();
   var _dismissedCloudflareAlertKeys = /* @__PURE__ */ new Set();
+  function isBellUnreadWorthy(n) {
+    if (!n || typeof n !== "object") return false;
+    if (n.unread_badge === true) return true;
+    if (String(n.Unread_Badge || "").trim().toLowerCase() === "true") return true;
+    const sev = String(n.Severity || n.severity || "").trim().toLowerCase();
+    if (sev === "error" || sev === "warning" || sev === "high" || sev === "urgent") return true;
+    const imp = String(n.importance || n.Importance || "").trim().toLowerCase();
+    if (imp === "high" || imp === "urgent") return true;
+    if (Boolean(n.high_importance)) return true;
+    return false;
+  }
   function getCloudflareAlertKey(alertObj) {
-    if (!alertObj || !alertObj.needed) return "";
+    if (!alertObj || !alertObj.needed && !alertObj.active) return "";
     const alertId = String(alertObj.alert_id || "").trim();
     if (alertId) return alertId;
-    const ts = Number(alertObj.ts || 0);
+    const ts = Number(alertObj.ts || alertObj.started_at || 0);
     const lane = String(alertObj.lane || "").trim();
-    if (ts > 0) return `${lane}:${ts}`;
+    const domainSlug = String(alertObj.domain_slug || alertObj.domain || "").trim();
+    if (ts > 0) return `${lane}:${domainSlug || "cf"}:${ts}`;
     const reason = String(alertObj.reason || "").trim();
-    return `${lane}:${reason || "cloudflare"}`;
+    return `${lane}:${domainSlug || "cf"}:${reason || "cloudflare"}`;
   }
   function playCloudflareAlertChime() {
     try {
@@ -7758,7 +8242,7 @@
   var CHART_DONUT_COLORS = ["#06b6d4", "#10b981", "#f59e0b", "#a855f7", "#f43f5e", "#3b82f6", "#ec4899", "#84cc16", "#94a3b8"];
   function SvgDonutChart({ data = [], centerLabel = "", centerSub = "" }) {
     const safeData = Array.isArray(data) ? data : [];
-    const total = safeData.reduce((acc, d) => acc + Math.max(0, safeNum(d?.value, 0)), 0);
+    const total = safeData.reduce((acc, d) => acc + Math.max(0, safeNum2(d?.value, 0)), 0);
     if (total <= 0) {
       return /* @__PURE__ */ React.createElement("div", { className: "py-8 text-center text-xs text-slate-500" }, "No in-stock card data yet.");
     }
@@ -7766,7 +8250,7 @@
     const circ = 2 * Math.PI * r;
     let offsetAcc = 0;
     return /* @__PURE__ */ React.createElement("div", { className: "flex flex-col sm:flex-row items-center gap-4" }, /* @__PURE__ */ React.createElement("div", { className: "relative w-36 h-36 shrink-0" }, /* @__PURE__ */ React.createElement("svg", { viewBox: "0 0 120 120", className: "w-full h-full -rotate-90" }, /* @__PURE__ */ React.createElement("circle", { cx: "60", cy: "60", r, fill: "none", stroke: "#1e293b", strokeWidth: "16" }), safeData.map((d, i) => {
-      const valN = Math.max(0, safeNum(d?.value, 0));
+      const valN = Math.max(0, safeNum2(d?.value, 0));
       const frac = valN / total;
       const dash = frac * circ;
       const segOffset = offsetAcc;
@@ -7787,7 +8271,7 @@
         /* @__PURE__ */ React.createElement("title", null, `${d?.label || "\u2014"}: ${valN.toLocaleString()} (${(frac * 100).toFixed(1)}%)`)
       );
     })), /* @__PURE__ */ React.createElement("div", { className: "absolute inset-0 flex flex-col items-center justify-center pointer-events-none" }, /* @__PURE__ */ React.createElement("span", { className: "text-sm font-extrabold text-white font-mono" }, centerLabel || total.toLocaleString()), centerSub && /* @__PURE__ */ React.createElement("span", { className: "text-[9.5px] text-slate-400 uppercase" }, centerSub))), /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-w-0 w-full space-y-1.5 text-[11px] max-h-40 overflow-y-auto pr-1" }, safeData.map((d, i) => {
-      const valN = Math.max(0, safeNum(d?.value, 0));
+      const valN = Math.max(0, safeNum2(d?.value, 0));
       const pct = (valN / total * 100).toFixed(1);
       return /* @__PURE__ */ React.createElement("div", { key: `${d?.label || "seg"}-${i}`, className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full shrink-0", style: { backgroundColor: CHART_DONUT_COLORS[i % CHART_DONUT_COLORS.length] } }), /* @__PURE__ */ React.createElement("span", { className: "text-slate-200 truncate", title: d?.label || "" }, d?.label || "\u2014")), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-slate-300 shrink-0" }, valN.toLocaleString(), " ", /* @__PURE__ */ React.createElement("span", { className: "text-slate-500" }, "(", pct, "%)")));
     })));
@@ -12010,6 +12494,7 @@
       return true;
     }, []);
     const stagingPollInFlightRef = useRef(false);
+    const stagingPollAbortRef = useRef(null);
     const fetchStagingState = useCallback((opts = {}) => {
       const isRefresh = Boolean(opts && opts.refresh);
       const isSilentPoll = Boolean(opts && opts.silent);
@@ -12021,8 +12506,33 @@
       if (!isRefresh && isSilentPoll && stagingEtagRef.current) {
         headers["If-None-Match"] = stagingEtagRef.current;
       }
-      if (isSilentPoll) stagingPollInFlightRef.current = true;
-      return fetchWithPollerGuard(
+      let controller = null;
+      let timeoutId = null;
+      if (isSilentPoll) {
+        stagingPollInFlightRef.current = true;
+        if (typeof AbortController !== "undefined") {
+          if (stagingPollAbortRef.current) {
+            try {
+              stagingPollAbortRef.current.abort();
+            } catch (_e) {
+            }
+          }
+          controller = new AbortController();
+          stagingPollAbortRef.current = controller;
+          timeoutId = setTimeout(() => {
+            try {
+              controller.abort();
+            } catch (_e) {
+            }
+          }, 5e3);
+        }
+      }
+      const reqPromise = isSilentPoll ? fetch(`${NODE_API_BASE}/scan-staging/state${qs}`, {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: controller ? controller.signal : void 0
+      }) : fetchWithPollerGuard(
         "/api/scan-staging/state",
         `${NODE_API_BASE}/scan-staging/state${qs}`,
         {
@@ -12030,8 +12540,9 @@
           headers,
           cache: "no-store"
         },
-        { timeoutMs: 5e3, allowConcurrent: !isSilentPoll }
-      ).then((r) => {
+        { timeoutMs: 5e3, allowConcurrent: true }
+      );
+      return reqPromise.then((r) => {
         if (!r || r.status === 304) return null;
         const etag = r.headers.get("ETag");
         if (etag) stagingEtagRef.current = etag;
@@ -12040,8 +12551,17 @@
       }).then((d) => {
         if (d) applyStagingPayload(d);
         return d;
-      }).catch(() => null).finally(() => {
-        if (isSilentPoll) stagingPollInFlightRef.current = false;
+      }).catch((err) => {
+        if (err && err.name === "AbortError") return null;
+        return null;
+      }).finally(() => {
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (isSilentPoll) {
+          if (!controller || stagingPollAbortRef.current === controller) {
+            stagingPollAbortRef.current = null;
+            stagingPollInFlightRef.current = false;
+          }
+        }
       });
     }, [applyStagingPayload]);
     const incomingScansSignature = useMemo(() => {
@@ -12066,14 +12586,45 @@
     );
     const isQueueActive = isStagingServerActive || Boolean(stagingState.active_queue_summary?.is_running) || Boolean(isIngestLaneRunning);
     useEffect(() => {
-      if (!isQueueActive || !isVisible) return void 0;
+      if (!isQueueActive || !isVisible) {
+        if (stagingPollAbortRef.current) {
+          try {
+            stagingPollAbortRef.current.abort();
+          } catch (_e) {
+          }
+          stagingPollAbortRef.current = null;
+          stagingPollInFlightRef.current = false;
+        }
+        return void 0;
+      }
       const pollIntervalMs = isStagingServerActive ? 500 : 1500;
       const timer = registerPollerInterval(setInterval(() => {
         if (typeof document !== "undefined" && document.hidden) return;
+        if (!isVisible) return;
         fetchStagingState({ refresh: false, silent: true });
       }, pollIntervalMs));
-      return () => unregisterPollerInterval(timer);
+      return () => {
+        unregisterPollerInterval(timer);
+        if (stagingPollAbortRef.current) {
+          try {
+            stagingPollAbortRef.current.abort();
+          } catch (_e) {
+          }
+          stagingPollAbortRef.current = null;
+          stagingPollInFlightRef.current = false;
+        }
+      };
     }, [isQueueActive, isStagingServerActive, isVisible, fetchStagingState]);
+    useEffect(() => () => {
+      if (stagingPollAbortRef.current) {
+        try {
+          stagingPollAbortRef.current.abort();
+        } catch (_e) {
+        }
+        stagingPollAbortRef.current = null;
+        stagingPollInFlightRef.current = false;
+      }
+    }, []);
     const unassignedBatches = useMemo(() => {
       if (stagingState.loaded) return stagingState.unassigned_batches || [];
       return Array.isArray(incomingScans) ? incomingScans : [];
@@ -12561,7 +13112,7 @@
         preset_name: useUnscopedAuto ? "" : activePresetName || "",
         fast_id_only: Boolean(fastIdOnly),
         card_size: preselectCardSize || "auto",
-        default_raw_price: safeNum(defaultRawPrice, 1),
+        default_raw_price: safeNum2(defaultRawPrice, 1),
         apply_uniform_crop: Boolean(ingestAutoCrop),
         parallel_heavy_mode: Boolean(ingestParallelHeavy),
         auto_split_flatbed: Boolean(ingestAutoSplitFlatbed),
@@ -12810,7 +13361,7 @@
         batch_names: targetNames,
         fast_id_only: Boolean(fastIdOnly),
         card_size: preselectCardSize || "auto",
-        default_raw_price: safeNum(defaultRawPrice, 1),
+        default_raw_price: safeNum2(defaultRawPrice, 1),
         apply_uniform_crop: Boolean(ingestAutoCrop),
         parallel_heavy_mode: Boolean(ingestParallelHeavy),
         auto_split_flatbed: Boolean(ingestAutoSplitFlatbed),
@@ -15627,7 +16178,7 @@ Click to pair orphan scans`,
       return s.length >= 10 ? s.slice(5, 10) : s || "Now";
     };
     const hovered = hoverIdx !== null && pts[hoverIdx] ? pts[hoverIdx] : null;
-    return /* @__PURE__ */ React.createElement("div", { className: "rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-3" }, seriesMeta.map((s) => /* @__PURE__ */ React.createElement("span", { key: s.key, className: "inline-flex items-center gap-1 text-slate-300 font-semibold" }, /* @__PURE__ */ React.createElement("span", { className: "inline-block w-2.5 h-2.5 rounded-full", style: { backgroundColor: s.color } }), s.label))), hovered && /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10.5px] text-sky-300" }, String(hovered.timestamp || "").slice(0, 10), " \u2022 Active: ", hovered.active_value != null && hovered.active_value !== "" && Number.isFinite(safeNum(hovered.active_value, NaN)) ? `$${safeNum(hovered.active_value, 0).toFixed(2)}` : "\u2014", " \u2022 ", hovered.source || "")), /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-52 overflow-visible select-none" }, yTicks.map((tk, i) => /* @__PURE__ */ React.createElement("g", { key: i }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: tk.y, x2: W - padR, y2: tk.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 6, y: tk.y + 3, textAnchor: "end", fill: "#94a3b8", fontSize: "10", fontFamily: "monospace" }, "$", tk.val.toFixed(tk.val >= 100 ? 0 : 2)))), seriesMeta.map((s) => {
+    return /* @__PURE__ */ React.createElement("div", { className: "rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-3" }, seriesMeta.map((s) => /* @__PURE__ */ React.createElement("span", { key: s.key, className: "inline-flex items-center gap-1 text-slate-300 font-semibold" }, /* @__PURE__ */ React.createElement("span", { className: "inline-block w-2.5 h-2.5 rounded-full", style: { backgroundColor: s.color } }), s.label))), hovered && /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10.5px] text-sky-300" }, String(hovered.timestamp || "").slice(0, 10), " \u2022 Active: ", hovered.active_value != null && hovered.active_value !== "" && Number.isFinite(safeNum2(hovered.active_value, NaN)) ? `$${safeNum2(hovered.active_value, 0).toFixed(2)}` : "\u2014", " \u2022 ", hovered.source || "")), /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-52 overflow-visible select-none" }, yTicks.map((tk, i) => /* @__PURE__ */ React.createElement("g", { key: i }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: tk.y, x2: W - padR, y2: tk.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 6, y: tk.y + 3, textAnchor: "end", fill: "#94a3b8", fontSize: "10", fontFamily: "monospace" }, "$", tk.val.toFixed(tk.val >= 100 ? 0 : 2)))), seriesMeta.map((s) => {
       const validCoords = pts.map((p, idx) => {
         const rawVal = p?.[s.key];
         if (rawVal === null || rawVal === void 0 || rawVal === "") return null;
@@ -15662,7 +16213,15 @@ Click to pair orphan scans`,
   function ValuesCompsWorkspace({ skin, inventory, openInventoryEditorForSkus, onOpenCompAudit, pushNotification, onInventoryUpdated, triggerJob, pendingActionKeys = {} }) {
     const [rows, setRows] = useState([]);
     const [filterOpts, setFilterOpts] = useState({ sets: [], subsets: [], sources: [], value_kinds: ["value", "comp"] });
-    const [loadingList, setLoadingList] = useState(false);
+    const [loadingList, setLoadingList] = useState(true);
+    const listReqSeqRef = useRef(0);
+    const listAbortRef = useRef(null);
+    const detailReqSeqRef = useRef(0);
+    const detailAbortRef = useRef(null);
+    const hasLoadedOnceRef = useRef(false);
+    const firstLoadRetriedRef = useRef(false);
+    const invHydrationRetriedRef = useRef(false);
+    const firstLoadRetryTimerRef = useRef(null);
     const [searchQ, setSearchQ] = useState("");
     const [setFilter, setSetFilter] = useState("");
     const [subsetFilter, setSubsetFilter] = useState("");
@@ -15742,10 +16301,23 @@ Click to pair orphan scans`,
     );
     const fmtMoney = (v) => {
       if (v === null || v === void 0 || v === "") return "\u2014";
-      const n = safeNum(v, NaN);
+      const n = safeNum2(v, NaN);
       return Number.isFinite(n) ? `$${n.toFixed(2)}` : "\u2014";
     };
-    const fetchList = () => {
+    const fetchList = useCallback(() => {
+      if (firstLoadRetryTimerRef.current != null) {
+        clearTimeout(firstLoadRetryTimerRef.current);
+        firstLoadRetryTimerRef.current = null;
+      }
+      if (listAbortRef.current) {
+        try {
+          listAbortRef.current.abort();
+        } catch (_e) {
+        }
+      }
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      listAbortRef.current = controller;
+      const seq = ++listReqSeqRef.current;
       setLoadingList(true);
       const params = new URLSearchParams();
       if (searchQ.trim()) params.set("search", searchQ.trim());
@@ -15756,20 +16328,52 @@ Click to pair orphan scans`,
       if (gradedFilter) params.set("graded_filter", gradedFilter);
       params.set("sort_by", sortBy);
       params.set("sort_dir", sortDir);
-      fetch(`${NODE_API_BASE}/values-comps/list?${params.toString()}`).then((r) => r.json()).then((res) => {
+      fetch(`${NODE_API_BASE}/values-comps/list?${params.toString()}`, {
+        signal: controller ? controller.signal : void 0
+      }).then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      }).then((res) => {
+        if (seq !== listReqSeqRef.current) return;
         if (res && res.success) {
+          hasLoadedOnceRef.current = true;
           setRows(Array.isArray(res.rows) ? res.rows : []);
           if (res.filters) setFilterOpts(res.filters);
         }
-      }).catch(() => {
-      }).finally(() => setLoadingList(false));
-    };
-    const fetchDetail = (cardKeyToLoad, keepSelectedSku = "") => {
+      }).catch((err) => {
+        if (err && err.name === "AbortError") return;
+        if (seq !== listReqSeqRef.current) return;
+        if (!hasLoadedOnceRef.current && !firstLoadRetriedRef.current) {
+          firstLoadRetriedRef.current = true;
+          firstLoadRetryTimerRef.current = setTimeout(() => {
+            firstLoadRetryTimerRef.current = null;
+            fetchList();
+          }, 800);
+        }
+      }).finally(() => {
+        if (seq === listReqSeqRef.current) {
+          setLoadingList(false);
+        }
+      });
+    }, [searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, sortBy, sortDir]);
+    const fetchDetail = useCallback((cardKeyToLoad, keepSelectedSku = "") => {
       if (!cardKeyToLoad) return;
+      if (detailAbortRef.current) {
+        try {
+          detailAbortRef.current.abort();
+        } catch (_e) {
+        }
+      }
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      detailAbortRef.current = controller;
+      const seq = ++detailReqSeqRef.current;
       setLoadingDetail(true);
       setSelectedCardKey(cardKeyToLoad);
       setLastRefreshDiag(null);
-      fetch(`${NODE_API_BASE}/values-comps/detail?card_key=${encodeURIComponent(cardKeyToLoad)}`).then((r) => r.json()).then((res) => {
+      fetch(`${NODE_API_BASE}/values-comps/detail?card_key=${encodeURIComponent(cardKeyToLoad)}`, {
+        signal: controller ? controller.signal : void 0
+      }).then((r) => r.json()).then((res) => {
+        if (seq !== detailReqSeqRef.current) return;
         if (res && res.success && res.detail) {
           setDetail(res.detail);
           const copiesList = Array.isArray(res.detail.copies) ? res.detail.copies : [];
@@ -15779,12 +16383,41 @@ Click to pair orphan scans`,
             setSelectedCopySku(copiesList[0]?.sku || "");
           }
         }
-      }).catch(() => {
-      }).finally(() => setLoadingDetail(false));
-    };
+      }).catch((err) => {
+        if (err && err.name === "AbortError") return;
+      }).finally(() => {
+        if (seq === detailReqSeqRef.current) {
+          setLoadingDetail(false);
+        }
+      });
+    }, []);
     useEffect(() => {
       fetchList();
-    }, [searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, sortBy, sortDir]);
+    }, [fetchList]);
+    useEffect(() => {
+      if (hasLoadedOnceRef.current && !loadingList && rows.length === 0 && Array.isArray(inventory) && inventory.length > 0 && !invHydrationRetriedRef.current && !searchQ.trim() && !setFilter && !subsetFilter && !sourceFilter && !kindFilter && !gradedFilter) {
+        invHydrationRetriedRef.current = true;
+        fetchList();
+      }
+    }, [inventory?.length, loadingList, rows.length, searchQ, setFilter, subsetFilter, sourceFilter, kindFilter, gradedFilter, fetchList]);
+    useEffect(() => () => {
+      if (firstLoadRetryTimerRef.current != null) {
+        clearTimeout(firstLoadRetryTimerRef.current);
+        firstLoadRetryTimerRef.current = null;
+      }
+      if (listAbortRef.current) {
+        try {
+          listAbortRef.current.abort();
+        } catch (_e) {
+        }
+      }
+      if (detailAbortRef.current) {
+        try {
+          detailAbortRef.current.abort();
+        } catch (_e) {
+        }
+      }
+    }, []);
     const toggleSort = (colKey) => {
       if (sortBy === colKey) {
         setSortDir((prev) => prev === "asc" ? "desc" : "asc");
@@ -16221,7 +16854,7 @@ Click to pair orphan scans`,
           sku: activeCopy.sku,
           card_key: detail?.card_key || selectedCardKey,
           action,
-          amount: action === "set" ? safeNum(manualAmount, NaN) : void 0,
+          amount: action === "set" ? safeNum2(manualAmount, NaN) : void 0,
           grade_context: manualGradeCtx,
           note: manualNote,
           apply_to_all_copies: manualApplyAllCopies
@@ -16233,7 +16866,7 @@ Click to pair orphan scans`,
           fetchList();
           pushNotification(
             action === "clear" ? "Manual Value Cleared" : "Manual Value Saved",
-            action === "clear" ? `Cleared manual override on ${manualApplyAllCopies ? "all active copies" : `SKU ${activeCopy.sku}`}.` : `Set manual value $${safeNum(manualAmount, 0).toFixed(2)} on ${manualApplyAllCopies ? "all active copies" : `SKU ${activeCopy.sku}`}.`,
+            action === "clear" ? `Cleared manual override on ${manualApplyAllCopies ? "all active copies" : `SKU ${activeCopy.sku}`}.` : `Set manual value $${safeNum2(manualAmount, 0).toFixed(2)} on ${manualApplyAllCopies ? "all active copies" : `SKU ${activeCopy.sku}`}.`,
             "Collection",
             "success",
             { toastOnly: true }
@@ -16582,7 +17215,7 @@ Click to pair orphan scans`,
         const exclActiveCnt = activeList.length - incActiveCnt;
         const clRngD = detail?.current_listings_range || detail?.v2_valuation?.current_listings_range || {};
         const recTiersD = detail?.recommended_list_prices || detail?.v2_valuation?.recommended_list_prices || {};
-        return /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-sky-300" }, "\u{1F3F7}\uFE0F Active Listings \u2014 Range 2 (", incActiveCnt, " active", exclActiveCnt > 0 ? ` \u2022 ${exclActiveCnt} excluded` : "", ")"), clRngD.lowest_bin_usd != null && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-sky-950 border border-sky-700 text-[10.5px] font-mono text-sky-200" }, "Floor $", safeNum(clRngD.lowest_bin_usd, 0).toFixed(2), " \u2022 Med $", safeNum(clRngD.active_median_usd ?? clRngD.lowest_bin_usd, 0).toFixed(2)), detail?.str_pct != null && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300" }, Number(detail.str_pct).toFixed(0), "% STR \u2022 ", detail.liquidity_tier || "ILLIQUID")), recTiersD.market_clearing_bin_obo_usd != null && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-mono text-cyan-300" }, "Tiers: A $", safeNum(recTiersD.quick_liquidation_usd, 0).toFixed(2), " \u2022 B $", safeNum(recTiersD.market_clearing_bin_obo_usd, 0).toFixed(2), " \u2022 C $", safeNum(recTiersD.patient_breakout_ask_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-800" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Active Listing Title"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Qty"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Total"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Action"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/80" }, activeList.map((al, idx) => {
+        return /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-sky-300" }, "\u{1F3F7}\uFE0F Active Listings \u2014 Range 2 (", incActiveCnt, " active", exclActiveCnt > 0 ? ` \u2022 ${exclActiveCnt} excluded` : "", ")"), clRngD.lowest_bin_usd != null && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-sky-950 border border-sky-700 text-[10.5px] font-mono text-sky-200" }, "Floor $", safeNum2(clRngD.lowest_bin_usd, 0).toFixed(2), " \u2022 Med $", safeNum2(clRngD.active_median_usd ?? clRngD.lowest_bin_usd, 0).toFixed(2)), detail?.str_pct != null && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10.5px] font-mono text-slate-300" }, Number(detail.str_pct).toFixed(0), "% STR \u2022 ", detail.liquidity_tier || "ILLIQUID")), recTiersD.market_clearing_bin_obo_usd != null && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-mono text-cyan-300" }, "Tiers: A $", safeNum2(recTiersD.quick_liquidation_usd, 0).toFixed(2), " \u2022 B $", safeNum2(recTiersD.market_clearing_bin_obo_usd, 0).toFixed(2), " \u2022 C $", safeNum2(recTiersD.patient_breakout_ask_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto max-h-64 overflow-y-auto rounded-xl border border-slate-800" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Active Listing Title"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Qty"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Total"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Action"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/80" }, activeList.map((al, idx) => {
           const isExcl = Boolean(al.user_excluded);
           const fp = String(al.listing_fingerprint || al.url || al.title || idx);
           const srcRaw = String(al.source || "ebay_browse").toLowerCase();
@@ -17128,7 +17761,7 @@ Click to pair orphan scans`,
     const [companionModalData, setCompanionModalData] = useState(null);
     const fmtMoney = (v) => {
       if (v === null || v === void 0 || v === "") return "\u2014";
-      const n = safeNum(v, NaN);
+      const n = safeNum2(v, NaN);
       return Number.isFinite(n) ? `$${n.toFixed(2)}` : "\u2014";
     };
     const INTEGRATION_BADGES = {
@@ -17531,7 +18164,7 @@ Click to pair orphan scans`,
         className: `px-3.5 py-2 rounded-xl text-xs font-bold border transition ${subTab === tab.id ? `${skin.accentActive} shadow-sm` : "bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-600"}`
       },
       tab.label
-    )))), subTab === "pricing_policy" && /* @__PURE__ */ React.createElement(StorefrontPricingPolicyStudioCard, { skin, pushNotification }), subTab === "platforms" && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "Connected Marketplaces & Adapter Contracts"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-slate-400" }, "Toggle Sandbox / Dry-Run, Manual Approval gates, and per-platform automation capabilities.")), /* @__PURE__ */ React.createElement(
+    )))), subTab === "pricing_policy" && (window.__TABULAS_MODULES__?.PricingSettingsPanel ? React.createElement(window.__TABULAS_MODULES__.PricingSettingsPanel, { skin, pushNotification, apiBase: NODE_API_BASE }) : /* @__PURE__ */ React.createElement(StorefrontPricingPolicyStudioCard2, { skin, pushNotification })), subTab === "platforms" && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "Connected Marketplaces & Adapter Contracts"), /* @__PURE__ */ React.createElement("p", { className: "text-xs text-slate-400" }, "Toggle Sandbox / Dry-Run, Manual Approval gates, and per-platform automation capabilities.")), /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -19050,7 +19683,7 @@ Click to pair orphan scans`,
       "Revoke"
     )))))))));
   }
-  function StorefrontPricingPolicyStudioCard({ skin, pushNotification }) {
+  function StorefrontPricingPolicyStudioCard2({ skin, pushNotification }) {
     const [policy, setPolicy] = useState(null);
     const [preview, setPreview] = useState(null);
     const [portfolioFloor, setPortfolioFloor] = useState(null);
@@ -19066,6 +19699,8 @@ Click to pair orphan scans`,
     const [comcDiscoverBusy, setComcDiscoverBusy] = useState(false);
     const [comcDragOver, setComcDragOver] = useState(false);
     const comcFileRef = useRef(null);
+    const comcDiscoverInFlightRef = useRef(false);
+    const comcSyncInFlightRef = useRef(false);
     const [calcParams, setCalcParams] = useState({
       unit_price: "2.50",
       card_count: "3",
@@ -19241,8 +19876,6 @@ Click to pair orphan scans`,
       }).catch(() => {
       });
     };
-    const comcDiscoverInFlightRef = useRef(false);
-    const comcSyncInFlightRef = useRef(false);
     const handleDiscoverComcFeeds = () => {
       if (comcDiscoverInFlightRef.current || comcDiscoverBusy) return;
       comcDiscoverInFlightRef.current = true;
@@ -19400,7 +20033,7 @@ Click to pair orphan scans`,
         },
         className: "accent-emerald-500"
       }
-    ), /* @__PURE__ */ React.createElement("span", null, "Buyer pays shipping")))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-6 gap-2 font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Gross / Bundle Sale"), /* @__PURE__ */ React.createElement("div", { className: "text-white font-bold" }, "$", safeNum(activePrev.discounted_sale_price, 0).toFixed(2), safeNum(activePrev.discount_pct, 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-amber-300 ml-1" }, "(-", activePrev.discount_pct, "%)"))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Shipping Tier"), /* @__PURE__ */ React.createElement("div", { className: "text-sky-300 font-bold text-[11px] truncate" }, activePrev.shipping_tier || "PWE")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Est. Postage"), /* @__PURE__ */ React.createElement("div", { className: "text-slate-200 font-bold" }, "$", safeNum(activePrev.shipping_cost_est, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Platform Fee"), /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "-$", safeNum(activePrev.platform_fee, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Supplies COGS"), /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "-$", safeNum(activePrev.supplies_cost, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-emerald-950/75 border border-emerald-600/75 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-emerald-300 font-sans font-bold" }, "Net Pocket Profit"), /* @__PURE__ */ React.createElement("div", { className: `text-sm font-extrabold ${safeNum(activePrev.net_pocket_profit, 0) >= 0 ? "text-emerald-300" : "text-rose-300"}` }, "$", safeNum(activePrev.net_pocket_profit, 0).toFixed(2)))), activePrev.requires_bundle_min_order && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-amber-300 font-semibold" }, "\u26A0\uFE0F Below min-order policy ($", safeNum(activePrev.min_order_total, 2).toFixed(2), " or ", activePrev.min_cards_under_dollar ?? 2, "+ sub-$1 cards) \u2014 recommend bundling!")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-7 bg-slate-950/90 border border-fuchsia-700/45 rounded-xl p-3 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-fuchsia-300" }, "\u{1F9E0} Valuation Engine v2 Controls & Fee Rules"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 font-mono text-[10px] text-sky-300" }, "eBay Tiered Fee: 13.25% + $", safeNum(bf.ebay_fixed_fee_under_10, 0.3).toFixed(2), " (\u2264$10) / $", safeNum(bf.ebay_fixed_fee_over_10, 0.4).toFixed(2), " (>$10)")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Escalation Floor ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", min: "0", value: v2.ai_escalation_min_usd ?? 5, onChange: (e) => patchNested("valuation_v2", "ai_escalation_min_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Daily Cap ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", min: "0", value: v2.ai_daily_budget_usd ?? 5, onChange: (e) => patchNested("valuation_v2", "ai_daily_budget_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Monthly Cap ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "1.00", min: "0", value: v2.ai_monthly_budget_usd ?? 50, onChange: (e) => patchNested("valuation_v2", "ai_monthly_budget_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Stale Comp Days"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: v2.stale_comp_days ?? 90, onChange: (e) => patchNested("valuation_v2", "stale_comp_days", parseInt(e.target.value, 10) || 90), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Default AI Model"), /* @__PURE__ */ React.createElement("select", { value: v2.default_ai_model || "gemini-4-hydrogen", onChange: (e) => patchNested("valuation_v2", "default_ai_model", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }, /* @__PURE__ */ React.createElement("option", { value: "gemini-4-hydrogen" }, "gemini-4-hydrogen"), /* @__PURE__ */ React.createElement("option", { value: "gemini-4-neon" }, "gemini-4-neon"))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Thinking Level"), /* @__PURE__ */ React.createElement("select", { value: v2.default_thinking_level || "medium", onChange: (e) => patchNested("valuation_v2", "default_thinking_level", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }, /* @__PURE__ */ React.createElement("option", { value: "low" }, "low"), /* @__PURE__ */ React.createElement("option", { value: "medium" }, "medium"), /* @__PURE__ */ React.createElement("option", { value: "high" }, "high"), /* @__PURE__ */ React.createElement("option", { value: "xhigh" }, "xhigh"))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "SlabSquatch Reminder (h)"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", step: "1", value: sq.pending_reminder_hours ?? 48, onChange: (e) => patchNested("slabsquatch_automation", "pending_reminder_hours", parseFloat(e.target.value) || 48), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "SlabSquatch Drive Folder"), /* @__PURE__ */ React.createElement("input", { type: "text", value: sq.watched_gdrive_dir || "", onChange: (e) => patchNested("slabsquatch_automation", "watched_gdrive_dir", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-[10.5px]" })))), /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-5 bg-slate-950/90 border border-cyan-700/45 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "inline-flex items-center gap-2 cursor-pointer font-extrabold text-cyan-300" }, /* @__PURE__ */ React.createElement(
+    ), /* @__PURE__ */ React.createElement("span", null, "Buyer pays shipping")))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-6 gap-2 font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Gross / Bundle Sale"), /* @__PURE__ */ React.createElement("div", { className: "text-white font-bold" }, "$", safeNum2(activePrev.discounted_sale_price, 0).toFixed(2), safeNum2(activePrev.discount_pct, 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-amber-300 ml-1" }, "(-", activePrev.discount_pct, "%)"))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Shipping Tier"), /* @__PURE__ */ React.createElement("div", { className: "text-sky-300 font-bold text-[11px] truncate" }, activePrev.shipping_tier || "PWE")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Est. Postage"), /* @__PURE__ */ React.createElement("div", { className: "text-slate-200 font-bold" }, "$", safeNum2(activePrev.shipping_cost_est, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Platform Fee"), /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "-$", safeNum2(activePrev.platform_fee, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Supplies COGS"), /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "-$", safeNum2(activePrev.supplies_cost, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-emerald-950/75 border border-emerald-600/75 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-emerald-300 font-sans font-bold" }, "Net Pocket Profit"), /* @__PURE__ */ React.createElement("div", { className: `text-sm font-extrabold ${safeNum2(activePrev.net_pocket_profit, 0) >= 0 ? "text-emerald-300" : "text-rose-300"}` }, "$", safeNum2(activePrev.net_pocket_profit, 0).toFixed(2)))), activePrev.requires_bundle_min_order && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-amber-300 font-semibold" }, "\u26A0\uFE0F Below min-order policy ($", safeNum2(activePrev.min_order_total, 2).toFixed(2), " or ", activePrev.min_cards_under_dollar ?? 2, "+ sub-$1 cards) \u2014 recommend bundling!")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-7 bg-slate-950/90 border border-fuchsia-700/45 rounded-xl p-3 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-fuchsia-300" }, "\u{1F9E0} Valuation Engine v2 Controls & Fee Rules"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 font-mono text-[10px] text-sky-300" }, "eBay Tiered Fee: 13.25% + $", safeNum2(bf.ebay_fixed_fee_under_10, 0.3).toFixed(2), " (\u2264$10) / $", safeNum2(bf.ebay_fixed_fee_over_10, 0.4).toFixed(2), " (>$10)")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Escalation Floor ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", min: "0", value: v2.ai_escalation_min_usd ?? 5, onChange: (e) => patchNested("valuation_v2", "ai_escalation_min_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Daily Cap ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.50", min: "0", value: v2.ai_daily_budget_usd ?? 5, onChange: (e) => patchNested("valuation_v2", "ai_daily_budget_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "AI Monthly Cap ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "1.00", min: "0", value: v2.ai_monthly_budget_usd ?? 50, onChange: (e) => patchNested("valuation_v2", "ai_monthly_budget_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Stale Comp Days"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", value: v2.stale_comp_days ?? 90, onChange: (e) => patchNested("valuation_v2", "stale_comp_days", parseInt(e.target.value, 10) || 90), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Default AI Model"), /* @__PURE__ */ React.createElement("select", { value: v2.default_ai_model || "gemini-4-hydrogen", onChange: (e) => patchNested("valuation_v2", "default_ai_model", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }, /* @__PURE__ */ React.createElement("option", { value: "gemini-4-hydrogen" }, "gemini-4-hydrogen"), /* @__PURE__ */ React.createElement("option", { value: "gemini-4-neon" }, "gemini-4-neon"))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Thinking Level"), /* @__PURE__ */ React.createElement("select", { value: v2.default_thinking_level || "medium", onChange: (e) => patchNested("valuation_v2", "default_thinking_level", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }, /* @__PURE__ */ React.createElement("option", { value: "low" }, "low"), /* @__PURE__ */ React.createElement("option", { value: "medium" }, "medium"), /* @__PURE__ */ React.createElement("option", { value: "high" }, "high"), /* @__PURE__ */ React.createElement("option", { value: "xhigh" }, "xhigh"))), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "SlabSquatch Reminder (h)"), /* @__PURE__ */ React.createElement("input", { type: "number", min: "1", step: "1", value: sq.pending_reminder_hours ?? 48, onChange: (e) => patchNested("slabsquatch_automation", "pending_reminder_hours", parseFloat(e.target.value) || 48), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "SlabSquatch Drive Folder"), /* @__PURE__ */ React.createElement("input", { type: "text", value: sq.watched_gdrive_dir || "", onChange: (e) => patchNested("slabsquatch_automation", "watched_gdrive_dir", e.target.value), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono text-[10.5px]" })))), /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-5 bg-slate-950/90 border border-cyan-700/45 rounded-xl p-3 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "inline-flex items-center gap-2 cursor-pointer font-extrabold text-cyan-300" }, /* @__PURE__ */ React.createElement(
       "input",
       {
         type: "checkbox",
@@ -19408,7 +20041,7 @@ Click to pair orphan scans`,
         onChange: (e) => patchNested("dynamic_portfolio_floor", "enabled", e.target.checked),
         className: "accent-cyan-500"
       }
-    ), /* @__PURE__ */ React.createElement("span", null, "\u2696\uFE0F Dynamic Portfolio Floor")), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-bold border ${pfSum.portfolio_breakeven_met ? "bg-emerald-950 border-emerald-600 text-emerald-200" : "bg-slate-900 border-slate-700 text-slate-300"}` }, pfSum.portfolio_breakeven_met ? "\u2713 Portfolio Breakeven Met" : "Aggregate Preview")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "For-Sale COGS"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-white" }, "$", safeNum(pfSum.total_amortized_cogs_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Hit Surplus Pool"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, "$", safeNum(pfSum.hit_surplus_pool_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sub-$1 Subsidized"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, pfSum.sub_dollar_base_count ?? 0, " ($", safeNum(pfSum.total_subsidy_applied_usd, 0).toFixed(2), ")")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Avg Net / Card"), /* @__PURE__ */ React.createElement("div", { className: `font-bold ${safeNum(pfSum.projected_avg_profit_per_card_usd, 0) >= 0 ? "text-cyan-300" : "text-rose-300"}` }, "$", safeNum(pfSum.projected_avg_profit_per_card_usd, 0).toFixed(2)))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "font-sans font-bold text-slate-300" }, "\u{1F4E1} API Quotas & AI Telemetry:"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300" }, "eBay Browse: ", v2Quotas?.ebay_browse?.used ?? 0, "/", v2Quotas?.ebay_browse?.daily_budget ?? 5e3, "/d"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-emerald-300" }, "CardSightAI: ", v2Quotas?.cardsight?.used ?? 0, "/", v2Quotas?.cardsight?.limit ?? 750, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-300" }, "CompSniper: ", v2Quotas?.compsniper?.used ?? 0, "/", v2Quotas?.compsniper?.limit ?? 100, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300" }, "CompsAPI: ", v2Quotas?.compsapi?.used ?? 0, "/", v2Quotas?.compsapi?.limit ?? 100, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-fuchsia-950/80 border border-fuchsia-700/70 text-fuchsia-200" }, "Gemini 4: $", safeNum(aiBud.daily_spent_usd, 0).toFixed(3), "/$", safeNum(aiBud.daily_cap_usd, 5).toFixed(2), " d \u2022 $", safeNum(aiBud.monthly_spent_usd, 0).toFixed(2), "/$", safeNum(aiBud.monthly_cap_usd, 50).toFixed(2), " mo (", safeNum(aiBud.cached_hit_rate_pct, 0).toFixed(0), "% cache)"))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-emerald-700/45 p-3 space-y-2.5 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-emerald-300" }, "\u{1F3F7}\uFE0F COMC Feeds (Level-1 Active Floors, Auto-Discovery & Fee Normalization)"), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] text-slate-400" }, "Polite public ", /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "/SearchFeed"), " (\u226560m TTL, \u22652.5s delay) cached in SQLite \u2022 ", comcSummary?.total_cards_cached ?? 0, " card floor(s) across ", (comcSummary?.sets || []).length, " set(s)")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement(
+    ), /* @__PURE__ */ React.createElement("span", null, "\u2696\uFE0F Dynamic Portfolio Floor")), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-bold border ${pfSum.portfolio_breakeven_met ? "bg-emerald-950 border-emerald-600 text-emerald-200" : "bg-slate-900 border-slate-700 text-slate-300"}` }, pfSum.portfolio_breakeven_met ? "\u2713 Portfolio Breakeven Met" : "Aggregate Preview")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "For-Sale COGS"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-white" }, "$", safeNum2(pfSum.total_amortized_cogs_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Hit Surplus Pool"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, "$", safeNum2(pfSum.hit_surplus_pool_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sub-$1 Subsidized"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, pfSum.sub_dollar_base_count ?? 0, " ($", safeNum2(pfSum.total_subsidy_applied_usd, 0).toFixed(2), ")")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Avg Net / Card"), /* @__PURE__ */ React.createElement("div", { className: `font-bold ${safeNum2(pfSum.projected_avg_profit_per_card_usd, 0) >= 0 ? "text-cyan-300" : "text-rose-300"}` }, "$", safeNum2(pfSum.projected_avg_profit_per_card_usd, 0).toFixed(2)))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "font-sans font-bold text-slate-300" }, "\u{1F4E1} API Quotas & AI Telemetry:"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300" }, "eBay Browse: ", v2Quotas?.ebay_browse?.used ?? 0, "/", v2Quotas?.ebay_browse?.daily_budget ?? 5e3, "/d"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-emerald-300" }, "CardSightAI: ", v2Quotas?.cardsight?.used ?? 0, "/", v2Quotas?.cardsight?.limit ?? 750, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-300" }, "CompSniper: ", v2Quotas?.compsniper?.used ?? 0, "/", v2Quotas?.compsniper?.limit ?? 100, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300" }, "CompsAPI: ", v2Quotas?.compsapi?.used ?? 0, "/", v2Quotas?.compsapi?.limit ?? 100, "/mo"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-fuchsia-950/80 border border-fuchsia-700/70 text-fuchsia-200" }, "Gemini 4: $", safeNum2(aiBud.daily_spent_usd, 0).toFixed(3), "/$", safeNum2(aiBud.daily_cap_usd, 5).toFixed(2), " d \u2022 $", safeNum2(aiBud.monthly_spent_usd, 0).toFixed(2), "/$", safeNum2(aiBud.monthly_cap_usd, 50).toFixed(2), " mo (", safeNum2(aiBud.cached_hit_rate_pct, 0).toFixed(0), "% cache)"))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-emerald-700/45 p-3 space-y-2.5 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-emerald-300" }, "\u{1F3F7}\uFE0F COMC Feeds (Level-1 Active Floors, Auto-Discovery & Fee Normalization)"), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] text-slate-400" }, "Polite public ", /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, "/SearchFeed"), " (\u226560m TTL, \u22652.5s delay) cached in SQLite \u2022 ", comcSummary?.total_cards_cached ?? 0, " card floor(s) across ", (comcSummary?.sets || []).length, " set(s)")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -19426,7 +20059,7 @@ Click to pair orphan scans`,
         className: "px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-bold text-xs"
       },
       comcSyncBusy ? "\u23F3 Syncing..." : "\u{1F504} Sync Feeds Now"
-    ))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-6 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Std Raw S&H Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.standard_raw ?? 0.5, onChange: (e) => patchComcShipFee("standard_raw", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Relic / Jumbo Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.thick_relic_jumbo ?? 1, onChange: (e) => patchComcShipFee("thick_relic_jumbo", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Graded Slab Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.graded_slab ?? 2, onChange: (e) => patchComcShipFee("graded_slab", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Verify eBay Min ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", min: "0", value: comcPol.verify_ebay_min_usd ?? 4, onChange: (e) => patchNested("comc_rss", "verify_ebay_min_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "HTML Guest Markup (%)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.5", min: "0", max: "50", value: Math.round(safeNum(comcPol.guest_html_markup_pct, 0.15) * 1e3) / 10, onChange: (e) => patchNested("comc_rss", "guest_html_markup_pct", Math.max(0, Math.min(0.5, (parseFloat(e.target.value) || 0) / 100))), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "HTML Guest Fixed ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcPol.guest_html_fixed_fee_usd ?? 0.25, onChange: (e) => patchNested("comc_rss", "guest_html_fixed_fee_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-12 gap-2 items-center" }, /* @__PURE__ */ React.createElement(
+    ))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-6 gap-2" }, /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Std Raw S&H Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.standard_raw ?? 0.5, onChange: (e) => patchComcShipFee("standard_raw", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Relic / Jumbo Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.thick_relic_jumbo ?? 1, onChange: (e) => patchComcShipFee("thick_relic_jumbo", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Graded Slab Back-Out ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcShipFees.graded_slab ?? 2, onChange: (e) => patchComcShipFee("graded_slab", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "Verify eBay Min ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", min: "0", value: comcPol.verify_ebay_min_usd ?? 4, onChange: (e) => patchNested("comc_rss", "verify_ebay_min_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "HTML Guest Markup (%)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.5", min: "0", max: "50", value: Math.round(safeNum2(comcPol.guest_html_markup_pct, 0.15) * 1e3) / 10, onChange: (e) => patchNested("comc_rss", "guest_html_markup_pct", Math.max(0, Math.min(0.5, (parseFloat(e.target.value) || 0) / 100))), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" })), /* @__PURE__ */ React.createElement("label", { className: "block" }, /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, "HTML Guest Fixed ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.05", min: "0", value: comcPol.guest_html_fixed_fee_usd ?? 0.25, onChange: (e) => patchNested("comc_rss", "guest_html_fixed_fee_usd", parseFloat(e.target.value) || 0), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 font-mono" }))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-12 gap-2 items-center" }, /* @__PURE__ */ React.createElement(
       "input",
       {
         type: "text",
@@ -19489,7 +20122,7 @@ Click to pair orphan scans`,
       const dst = String(fd.discovery_status || "active");
       const badgeCfg = dst === "awaiting_checklist" ? { label: "Awaiting Checklist", cls: "bg-sky-950 border-sky-700 text-sky-200" } : dst === "awaiting_comc_listing" ? { label: "Awaiting COMC", cls: "bg-amber-950 border-amber-700 text-amber-200" } : dst === "manual_review" ? { label: "Manual Review", cls: "bg-rose-950 border-rose-700 text-rose-200" } : { label: "Active", cls: "bg-emerald-950 border-emerald-700 text-emerald-200" };
       return /* @__PURE__ */ React.createElement("div", { key: fd.feed_id, className: "flex items-center justify-between gap-2 text-[10.5px]" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: `px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${badgeCfg.cls}` }, badgeCfg.label), /* @__PURE__ */ React.createElement("span", { className: "truncate text-slate-200 font-semibold", title: fd.feed_url || fd.set_name }, fd.set_name, fd.subset_hint ? ` [${fd.subset_hint}]` : "", " \u2022 ", fd.last_item_count || 0, " items")), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => handleDeleteComcFeed(fd.feed_id), className: "text-rose-400 hover:text-rose-300 font-bold shrink-0" }, "\u2715"));
-    })), (comcSummary?.sets || []).length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-slate-800 bg-slate-900/80 p-2 space-y-1 max-h-28 overflow-auto" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-bold text-slate-400" }, "Cached Set Floors (", (comcSummary?.sets || []).length, ")"), (comcSummary.sets || []).map((st) => /* @__PURE__ */ React.createElement("div", { key: st.set_norm, className: "flex items-center justify-between gap-2 text-[10.5px] font-mono" }, /* @__PURE__ */ React.createElement("span", { className: "truncate text-emerald-200" }, st.set_name), /* @__PURE__ */ React.createElement("span", { className: "text-slate-300 shrink-0" }, st.card_count, " cards", st.base_median_net_usd != null ? ` \u2022 med $${safeNum(st.base_median_net_usd, 0).toFixed(2)}` : "")))))), billingCircuitOpen && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-amber-950/75 border border-rose-500/75 p-3 flex flex-wrap items-center justify-between gap-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-0.5 min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-amber-200" }, "\u26A0\uFE0F Gemini API HTTP 402 Billing Circuit-Breaker Open"), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-rose-100/90" }, "Google AI Studio Prepay billing requires a >$0 balance ($5 min deposit to unlock Ultra monthly credits). Top up your Prepay balance, then click Reset Circuit Breaker without restarting the server.", billingCircuitReason ? /* @__PURE__ */ React.createElement("span", { className: "ml-1 font-mono text-amber-300" }, "(", billingCircuitReason, ")") : null)), /* @__PURE__ */ React.createElement(
+    })), (comcSummary?.sets || []).length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg border border-slate-800 bg-slate-900/80 p-2 space-y-1 max-h-28 overflow-auto" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-bold text-slate-400" }, "Cached Set Floors (", (comcSummary?.sets || []).length, ")"), (comcSummary.sets || []).map((st) => /* @__PURE__ */ React.createElement("div", { key: st.set_norm, className: "flex items-center justify-between gap-2 text-[10.5px] font-mono" }, /* @__PURE__ */ React.createElement("span", { className: "truncate text-emerald-200" }, st.set_name), /* @__PURE__ */ React.createElement("span", { className: "text-slate-300 shrink-0" }, st.card_count, " cards", st.base_median_net_usd != null ? ` \u2022 med $${safeNum2(st.base_median_net_usd, 0).toFixed(2)}` : "")))))), billingCircuitOpen && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-amber-950/75 border border-rose-500/75 p-3 flex flex-wrap items-center justify-between gap-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-0.5 min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-amber-200" }, "\u26A0\uFE0F Gemini API HTTP 402 Billing Circuit-Breaker Open"), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-rose-100/90" }, "Google AI Studio Prepay billing requires a >$0 balance ($5 min deposit to unlock Ultra monthly credits). Top up your Prepay balance, then click Reset Circuit Breaker without restarting the server.", billingCircuitReason ? /* @__PURE__ */ React.createElement("span", { className: "ml-1 font-mono text-amber-300" }, "(", billingCircuitReason, ")") : null)), /* @__PURE__ */ React.createElement(
       "button",
       {
         type: "button",
@@ -19613,8 +20246,8 @@ Click to pair orphan scans`,
           setBilling402Error(null);
           fetchAudit();
           if (onValuationUpdated) onValuationUpdated(res);
-          const costNote = res.est_cost_usd != null ? ` \u2022 $${safeNum(res.est_cost_usd, 0).toFixed(4)}` : "";
-          pushNotification("\u{1F9E0} AI Deep-Comp Complete", `Grounded valuation via ${aiModel} (${thinkingLevel}): Market $${safeNum(res.Market_Value ?? res.market_value, 0).toFixed(2)}${costNote}`, "Valuation", "success");
+          const costNote = res.est_cost_usd != null ? ` \u2022 $${safeNum2(res.est_cost_usd, 0).toFixed(4)}` : "";
+          pushNotification("\u{1F9E0} AI Deep-Comp Complete", `Grounded valuation via ${aiModel} (${thinkingLevel}): Market $${safeNum2(res.Market_Value ?? res.market_value, 0).toFixed(2)}${costNote}`, "Valuation", "success");
         } else if (status === 402 || res?.http_status === 402 || res?.billing_circuit_open) {
           const msg = res?.billing_circuit_reason || res?.error || "Gemini API returned HTTP 402 Payment Required.";
           setBilling402Error(msg);
@@ -19657,7 +20290,7 @@ Click to pair orphan scans`,
         if (res && (res.ok || res.success)) {
           fetchAudit();
           if (onValuationUpdated) onValuationUpdated(res);
-          pushNotification("Listing Price Updated", `Applied $${safeNum(res.applied_price_usd, tierPrice).toFixed(2)} to SKU ${sku} Rec_Sale_Price.`, "Valuation", "success", { toastOnly: true });
+          pushNotification("Listing Price Updated", `Applied $${safeNum2(res.applied_price_usd, tierPrice).toFixed(2)} to SKU ${sku} Rec_Sale_Price.`, "Valuation", "success", { toastOnly: true });
         } else {
           pushNotification("Apply Tier Failed", res?.error || "Could not apply tier price.", "Valuation", "error");
         }
@@ -19746,9 +20379,9 @@ Click to pair orphan scans`,
       return v > 0 ? Math.max(0, v * 0.9) : 0;
     };
     const tierDefs = [
-      { key: "quick_liquidation_usd", short: "Tier A", label: "Quick Liquidation", desc: "Fast-turn undercut / P35", val: safeNum(recTiers.quick_liquidation_usd ?? audit?.tier_a_usd ?? audit?.Min_Sale_Price, 0) },
-      { key: "market_clearing_bin_obo_usd", short: "Tier B", label: "Market-Clearing BIN/OBO", desc: "Primary list ask (Default)", val: safeNum(recTiers.market_clearing_bin_obo_usd ?? audit?.tier_b_usd ?? audit?.suggested_list_price, 0) },
-      { key: "patient_breakout_ask_usd", short: "Tier C", label: "Patient / Breakout Ask", desc: "High-conviction ceiling", val: safeNum(recTiers.patient_breakout_ask_usd ?? audit?.tier_c_usd, 0) }
+      { key: "quick_liquidation_usd", short: "Tier A", label: "Quick Liquidation", desc: "Fast-turn undercut / P35", val: safeNum2(recTiers.quick_liquidation_usd ?? audit?.tier_a_usd ?? audit?.Min_Sale_Price, 0) },
+      { key: "market_clearing_bin_obo_usd", short: "Tier B", label: "Market-Clearing BIN/OBO", desc: "Primary list ask (Default)", val: safeNum2(recTiers.market_clearing_bin_obo_usd ?? audit?.tier_b_usd ?? audit?.suggested_list_price, 0) },
+      { key: "patient_breakout_ask_usd", short: "Tier C", label: "Patient / Breakout Ask", desc: "High-conviction ceiling", val: safeNum2(recTiers.patient_breakout_ask_usd ?? audit?.tier_c_usd, 0) }
     ];
     const activeTierDef = tierDefs.find((t) => t.key === selectedTier) || tierDefs[1];
     const VENUE_BP_LABELS = { goldin: "Goldin 22% BP", fanatics_collect: "Fanatics 20% BP", fanatics: "Fanatics 20% BP", heritage: "Heritage 20% BP", pwcc: "PWCC 20% BP", alt: "Alt 6% BP", myslabs: "MySlabs 2% BP" };
@@ -19815,15 +20448,15 @@ Click to pair orphan scans`,
           }
         })),
         loading && /* @__PURE__ */ React.createElement("div", { className: "p-6 text-center text-slate-400 font-mono" }, "Loading valuation audit for SKU ", sku, "..."),
-        !loading && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/90 border border-emerald-700/50 rounded-xl p-3 space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-emerald-300" }, "\u{1F4C9} Completed Sales Range"), csRange.stale_warning ? /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[10px] font-bold" }, "\u26A0\uFE0F Stale >90d") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-600/75 text-emerald-200 text-[10px] font-bold" }, "\u2713 Fresh 90d")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-1.5 font-mono text-center" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sold Low"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, csRange.low_usd != null ? `$${safeNum(csRange.low_usd, 0).toFixed(2)}` : "\u2014")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-emerald-700/60 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-emerald-300 font-sans" }, "Sold Median"), /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-emerald-300" }, csRange.median_usd != null ? `$${safeNum(csRange.median_usd, 0).toFixed(2)}` : `$${safeNum(audit?.market_value ?? cardObj.Raw_Price, 0).toFixed(2)}`)), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sold High"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, csRange.high_usd != null ? `$${safeNum(csRange.high_usd, 0).toFixed(2)}` : "\u2014"))), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-mono text-slate-400 flex flex-wrap justify-between gap-1" }, /* @__PURE__ */ React.createElement("span", null, "n=", csRange.sample_size ?? accepted.length, " (", csRange.sold_90d_count ?? 0, " in 90d)"), /* @__PURE__ */ React.createElement("span", null, "Lookback: ", csRange.lookback_days ?? 90, "d", csRange.median_age_days != null ? ` \u2022 Med Age ${csRange.median_age_days}d` : ""))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/90 border border-sky-700/50 rounded-xl p-3 space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-sky-300" }, "\u{1F3F7}\uFE0F Current Listings Range"), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-bold border ${liqTier === "HIGH" ? "bg-emerald-950 border-emerald-600 text-emerald-200" : liqTier === "MODERATE" ? "bg-sky-950 border-sky-600 text-sky-200" : "bg-slate-900 border-slate-700 text-slate-300"}` }, strPctVal != null ? `${Number(strPctVal).toFixed(0)}% STR` : "\u2014 STR", " \u2022 ", liqTier)), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-1.5 font-mono text-center" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-sky-300 font-sans" }, "Lowest BIN"), /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-sky-300" }, clRange.lowest_bin_usd != null ? `$${safeNum(clRange.lowest_bin_usd, 0).toFixed(2)}` : "\u2014")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Active Med"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, clRange.active_median_usd != null ? `$${safeNum(clRange.active_median_usd, 0).toFixed(2)}` : "\u2014")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Active High"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, clRange.active_high_usd != null ? `$${safeNum(clRange.active_high_usd, 0).toFixed(2)}` : "\u2014"))), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-mono text-slate-400 flex flex-wrap justify-between gap-1" }, /* @__PURE__ */ React.createElement("span", null, "Active BINs: ", clRange.active_count ?? audit?.active_bin_count ?? 0), /* @__PURE__ */ React.createElement("span", null, "Shipping: ", audit?.shipping_tier || profit.shipping_tier || "PWE", " ($", safeNum(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est, 0.78).toFixed(2), ")")), audit?.comc_floor && /* @__PURE__ */ React.createElement(
+        !loading && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/90 border border-emerald-700/50 rounded-xl p-3 space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-emerald-300" }, "\u{1F4C9} Completed Sales Range"), csRange.stale_warning ? /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-amber-950/90 border border-amber-500/80 text-amber-200 text-[10px] font-bold" }, "\u26A0\uFE0F Stale >90d") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-600/75 text-emerald-200 text-[10px] font-bold" }, "\u2713 Fresh 90d")), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-1.5 font-mono text-center" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sold Low"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, csRange.low_usd != null ? `$${safeNum2(csRange.low_usd, 0).toFixed(2)}` : "\u2014")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-emerald-700/60 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-emerald-300 font-sans" }, "Sold Median"), /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-emerald-300" }, csRange.median_usd != null ? `$${safeNum2(csRange.median_usd, 0).toFixed(2)}` : `$${safeNum2(audit?.market_value ?? cardObj.Raw_Price, 0).toFixed(2)}`)), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Sold High"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, csRange.high_usd != null ? `$${safeNum2(csRange.high_usd, 0).toFixed(2)}` : "\u2014"))), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-mono text-slate-400 flex flex-wrap justify-between gap-1" }, /* @__PURE__ */ React.createElement("span", null, "n=", csRange.sample_size ?? accepted.length, " (", csRange.sold_90d_count ?? 0, " in 90d)"), /* @__PURE__ */ React.createElement("span", null, "Lookback: ", csRange.lookback_days ?? 90, "d", csRange.median_age_days != null ? ` \u2022 Med Age ${csRange.median_age_days}d` : ""))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/90 border border-sky-700/50 rounded-xl p-3 space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-sky-300" }, "\u{1F3F7}\uFE0F Current Listings Range"), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-bold border ${liqTier === "HIGH" ? "bg-emerald-950 border-emerald-600 text-emerald-200" : liqTier === "MODERATE" ? "bg-sky-950 border-sky-600 text-sky-200" : "bg-slate-900 border-slate-700 text-slate-300"}` }, strPctVal != null ? `${Number(strPctVal).toFixed(0)}% STR` : "\u2014 STR", " \u2022 ", liqTier)), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-1.5 font-mono text-center" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-sky-300 font-sans" }, "Lowest BIN"), /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-sky-300" }, clRange.lowest_bin_usd != null ? `$${safeNum2(clRange.lowest_bin_usd, 0).toFixed(2)}` : "\u2014")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Active Med"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, clRange.active_median_usd != null ? `$${safeNum2(clRange.active_median_usd, 0).toFixed(2)}` : "\u2014")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "Active High"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-200" }, clRange.active_high_usd != null ? `$${safeNum2(clRange.active_high_usd, 0).toFixed(2)}` : "\u2014"))), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-mono text-slate-400 flex flex-wrap justify-between gap-1" }, /* @__PURE__ */ React.createElement("span", null, "Active BINs: ", clRange.active_count ?? audit?.active_bin_count ?? 0), /* @__PURE__ */ React.createElement("span", null, "Shipping: ", audit?.shipping_tier || profit.shipping_tier || "PWE", " ($", safeNum2(profit.shipping_cost_est ?? audit?.Shipping_Cost_Est, 0.78).toFixed(2), ")")), audit?.comc_floor && /* @__PURE__ */ React.createElement(
           "div",
           {
-            title: `RSS $${safeNum(audit.comc_floor.rss_price_usd, 0).toFixed(2)} - $${safeNum(audit.comc_floor.shipping_deduction_usd, 0.5).toFixed(2)} S&H (${audit.comc_floor.condition_bucket || "RAW_NM_MT"})`,
+            title: `RSS $${safeNum2(audit.comc_floor.rss_price_usd, 0).toFixed(2)} - $${safeNum2(audit.comc_floor.shipping_deduction_usd, 0.5).toFixed(2)} S&H (${audit.comc_floor.condition_bucket || "RAW_NM_MT"})`,
             className: "mt-1 px-2 py-1 rounded-lg bg-emerald-950/50 border border-emerald-700/60 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]"
           },
-          /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-emerald-200" }, "\u{1F3F7}\uFE0F COMC Floor: $", safeNum(audit.comc_floor.net_floor_usd, 0).toFixed(2), " (Qty ", audit.comc_floor.qty ?? 1, ")"),
+          /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-emerald-200" }, "\u{1F3F7}\uFE0F COMC Floor: $", safeNum2(audit.comc_floor.net_floor_usd, 0).toFixed(2), " (Qty ", audit.comc_floor.qty ?? 1, ")"),
           /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5" }, (audit.comc_floor.ask_premium_flagged || Array.isArray(audit.audit_flags) && audit.audit_flags.includes("comc_ask_premium")) && /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.5 rounded bg-amber-950 border border-amber-500/80 text-amber-200 font-bold text-[9.5px]" }, "\u26A0\uFE0F COMC Ask Premium"), audit.comc_floor.comc_url && /* @__PURE__ */ React.createElement("a", { href: audit.comc_floor.comc_url, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline font-bold" }, "COMC \u2197"))
-        ), comcAskLadder.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-1 px-2 py-1 rounded-lg bg-sky-950/40 border border-sky-700/50 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-sky-200" }, "\u{1F4CA} COMC Ask Ladder (", comcAskLadder.length, " ", comcAskLadder.length === 1 ? "copy" : "copies", ")"), /* @__PURE__ */ React.createElement("span", { className: "text-slate-300" }, "$", safeNum(comcAskLadder[0]?.net_floor_usd, 0).toFixed(2), " \u2013 $", safeNum(comcAskLadder[comcAskLadder.length - 1]?.net_floor_usd, 0).toFixed(2))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-cyan-700/50 p-3.5 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-cyan-300" }, "\u{1F3AF} 3-Tier List Price Selector"), /* @__PURE__ */ React.createElement("span", { className: "ml-2 text-[10.5px] text-slate-400" }, "Net eBay (13.25% + $0.30/$0.40) vs. CollX (10%)")), /* @__PURE__ */ React.createElement(
+        ), comcAskLadder.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-1 px-2 py-1 rounded-lg bg-sky-950/40 border border-sky-700/50 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] font-mono" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-sky-200" }, "\u{1F4CA} COMC Ask Ladder (", comcAskLadder.length, " ", comcAskLadder.length === 1 ? "copy" : "copies", ")"), /* @__PURE__ */ React.createElement("span", { className: "text-slate-300" }, "$", safeNum2(comcAskLadder[0]?.net_floor_usd, 0).toFixed(2), " \u2013 $", safeNum2(comcAskLadder[comcAskLadder.length - 1]?.net_floor_usd, 0).toFixed(2))))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-cyan-700/50 p-3.5 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-cyan-300" }, "\u{1F3AF} 3-Tier List Price Selector"), /* @__PURE__ */ React.createElement("span", { className: "ml-2 text-[10.5px] text-slate-400" }, "Net eBay (13.25% + $0.30/$0.40) vs. CollX (10%)")), /* @__PURE__ */ React.createElement(
           "button",
           {
             type: "button",
@@ -19846,7 +20479,7 @@ Click to pair orphan scans`,
             /* @__PURE__ */ React.createElement("div", { className: "text-base font-mono font-extrabold text-white mt-0.5" }, "$", td.val.toFixed(2)),
             /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-mono text-slate-300 mt-1 flex flex-wrap justify-between gap-1" }, /* @__PURE__ */ React.createElement("span", { className: "text-emerald-300" }, "eBay Net: $", calcNetEbay(td.val).toFixed(2)), /* @__PURE__ */ React.createElement("span", { className: "text-sky-300" }, "CollX Net: $", calcNetCollx(td.val).toFixed(2)))
           );
-        })), (dynFloor.bundle_recommended || dynFloor.subsidy_applied_usd > 0) && /* @__PURE__ */ React.createElement("div", { className: "px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u2696\uFE0F Dynamic Portfolio Floor: Unsubsidized BE $", safeNum(dynFloor.unsubsidized_breakeven_usd, 0).toFixed(2), " \u2192 Floor $", safeNum(dynFloor.dynamic_floor_usd, 0).toFixed(2), " (Subsidy $", safeNum(dynFloor.subsidy_applied_usd, 0).toFixed(2), ")"), dynFloor.bundle_recommended && /* @__PURE__ */ React.createElement("span", { className: "font-bold" }, "\u{1F4E6} Bundle Base Recommended"))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-violet-600/45 p-3.5 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement(
+        })), (dynFloor.bundle_recommended || dynFloor.subsidy_applied_usd > 0) && /* @__PURE__ */ React.createElement("div", { className: "px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u2696\uFE0F Dynamic Portfolio Floor: Unsubsidized BE $", safeNum2(dynFloor.unsubsidized_breakeven_usd, 0).toFixed(2), " \u2192 Floor $", safeNum2(dynFloor.dynamic_floor_usd, 0).toFixed(2), " (Subsidy $", safeNum2(dynFloor.subsidy_applied_usd, 0).toFixed(2), ")"), dynFloor.bundle_recommended && /* @__PURE__ */ React.createElement("span", { className: "font-bold" }, "\u{1F4E6} Bundle Base Recommended"))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-violet-600/45 p-3.5 space-y-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement(
           "button",
           {
             type: "button",
@@ -19854,18 +20487,18 @@ Click to pair orphan scans`,
             className: "font-extrabold text-violet-300 hover:text-violet-200 flex items-center gap-1.5"
           },
           /* @__PURE__ */ React.createElement("span", null, showIvalBreakdown ? "\u25BE" : "\u25B8"),
-          /* @__PURE__ */ React.createElement("span", null, "\u{1F48E} 5-Factor IVal ($", safeNum(ivalObj.ival_usd ?? audit?.ival_usd, 0).toFixed(2), "), Grading EV & GYR"),
+          /* @__PURE__ */ React.createElement("span", null, "\u{1F48E} 5-Factor IVal ($", safeNum2(ivalObj.ival_usd ?? audit?.ival_usd, 0).toFixed(2), "), Grading EV & GYR"),
           (ivalObj.comc_calibrated || audit?.comc_calibration?.active) && /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.5 rounded-full bg-emerald-950 border border-emerald-600/80 text-emerald-200 text-[9.5px] font-bold" }, "COMC Calibrated")
-        ), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full border font-bold text-[10px] ${popDilution === "HIGH" ? "bg-rose-950 border-rose-500 text-rose-200" : popDilution === "MODERATE" ? "bg-amber-950 border-amber-600 text-amber-200" : "bg-emerald-950 border-emerald-600 text-emerald-200"}` }, "Pop-Dilution ", popDilution, gyrVal != null ? ` (${Number(gyrVal).toFixed(2)}\xD7)` : ""), lowGradeGuarded && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-rose-950 border border-rose-500 text-rose-200 font-bold text-[10px]" }, "< 7.0 Grade Guard"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-0.5 rounded-full bg-violet-950 border border-violet-500/80 text-violet-200 font-bold" }, grading.Recommended_Action || grading.recommended_action || cardObj.Recommended_Action || "\u{1F4B5} Sell Raw"))), showIvalBreakdown && /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[10.5px] pt-1" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "1. Base Tier"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-white" }, "$", safeNum(ivalObj.base_tier_usd, 0.25).toFixed(2)), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, ivalObj.brand_tier || "flagship")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "2. Rarity Mult"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-sky-300" }, safeNum(ivalObj.rarity_multiplier, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, "/", ivalObj.effective_print_run ?? "\u2014", " (", ivalObj.print_run_type || "tier", ")")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "3. Attr / Role"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, safeNum(ivalObj.attribute_multiplier, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, ivalObj.auto_type || "None", " / ", ivalObj.card_role || "Vet")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "4. Player Factor"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, safeNum(ivalObj.effective_player_factor, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, "Idx ", safeNum(ivalObj.player_index, 1).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "5. Cond Mult"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-violet-300" }, safeNum(ivalObj.condition_multiplier, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, "Gem-rate scaled"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Proj. PSA 9"), /* @__PURE__ */ React.createElement("div", { className: "text-white font-bold" }, "$", safeNum(grading.projected_psa9 ?? grading.PSA_9_Price, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Proj. PSA 10"), /* @__PURE__ */ React.createElement("div", { className: "text-emerald-300 font-bold" }, "$", safeNum(grading.projected_psa10 ?? grading.PSA_10_Price, 0).toFixed(2))), /* @__PURE__ */ React.createElement(
+        ), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full border font-bold text-[10px] ${popDilution === "HIGH" ? "bg-rose-950 border-rose-500 text-rose-200" : popDilution === "MODERATE" ? "bg-amber-950 border-amber-600 text-amber-200" : "bg-emerald-950 border-emerald-600 text-emerald-200"}` }, "Pop-Dilution ", popDilution, gyrVal != null ? ` (${Number(gyrVal).toFixed(2)}\xD7)` : ""), lowGradeGuarded && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-rose-950 border border-rose-500 text-rose-200 font-bold text-[10px]" }, "< 7.0 Grade Guard"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-0.5 rounded-full bg-violet-950 border border-violet-500/80 text-violet-200 font-bold" }, grading.Recommended_Action || grading.recommended_action || cardObj.Recommended_Action || "\u{1F4B5} Sell Raw"))), showIvalBreakdown && /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[10.5px] pt-1" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "1. Base Tier"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-white" }, "$", safeNum2(ivalObj.base_tier_usd, 0.25).toFixed(2)), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, ivalObj.brand_tier || "flagship")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "2. Rarity Mult"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-sky-300" }, safeNum2(ivalObj.rarity_multiplier, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, "/", ivalObj.effective_print_run ?? "\u2014", " (", ivalObj.print_run_type || "tier", ")")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "3. Attr / Role"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, safeNum2(ivalObj.attribute_multiplier, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, ivalObj.auto_type || "None", " / ", ivalObj.card_role || "Vet")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "4. Player Factor"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, safeNum2(ivalObj.effective_player_factor, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, "Idx ", safeNum2(ivalObj.player_index, 1).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 border border-slate-800 rounded-lg p-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-sans" }, "5. Cond Mult"), /* @__PURE__ */ React.createElement("div", { className: "font-bold text-violet-300" }, safeNum2(ivalObj.condition_multiplier, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 truncate" }, "Gem-rate scaled"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Proj. PSA 9"), /* @__PURE__ */ React.createElement("div", { className: "text-white font-bold" }, "$", safeNum2(grading.projected_psa9 ?? grading.PSA_9_Price, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Proj. PSA 10"), /* @__PURE__ */ React.createElement("div", { className: "text-emerald-300 font-bold" }, "$", safeNum2(grading.projected_psa10 ?? grading.PSA_10_Price, 0).toFixed(2))), /* @__PURE__ */ React.createElement(
           "div",
           {
             className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800",
-            title: `PSA: $${safeNum(grading.grading_fee_psa, 24.99).toFixed(2)} (${grading.grading_tier_psa || "Policy"}) | BGS: $${safeNum(grading.grading_fee_bgs, 34.95).toFixed(2)} (${grading.grading_tier_bgs || "Policy"}) | Policy defaults: PSA $${safeNum(grading.policy_fee_psa, 24.99).toFixed(2)} / BGS $${safeNum(grading.policy_fee_bgs, 34.95).toFixed(2)}`
+            title: `PSA: $${safeNum2(grading.grading_fee_psa, 24.99).toFixed(2)} (${grading.grading_tier_psa || "Policy"}) | BGS: $${safeNum2(grading.grading_fee_bgs, 34.95).toFixed(2)} (${grading.grading_tier_bgs || "Policy"}) | Policy defaults: PSA $${safeNum2(grading.policy_fee_psa, 24.99).toFixed(2)} / BGS $${safeNum2(grading.policy_fee_bgs, 34.95).toFixed(2)}`
           },
           /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "PSA Fee"),
-          /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "$", safeNum(grading.grading_fee_psa, 24.99).toFixed(2)),
+          /* @__PURE__ */ React.createElement("div", { className: "text-rose-300 font-bold" }, "$", safeNum2(grading.grading_fee_psa, 24.99).toFixed(2)),
           /* @__PURE__ */ React.createElement("div", { className: "text-[9px] text-slate-500 font-sans truncate" }, grading.grading_fee_source === "dugout_vault_tier" ? `Tier: ${grading.grading_tier_psa || "Live"}` : "Policy")
-        ), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Gem Rate"), /* @__PURE__ */ React.createElement("div", { className: "text-sky-300 font-bold" }, grading.gem_rate !== null && grading.gem_rate !== void 0 && Number.isFinite(safeNum(grading.gem_rate, NaN)) ? `${(safeNum(grading.gem_rate, 0) * 100).toFixed(1)}%` : "Est. Matrix")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Grading Net EV"), /* @__PURE__ */ React.createElement("div", { className: "text-violet-200 font-bold" }, "$", safeNum(grading.grading_net_ev ?? grading.Grading_Net_EV, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Grading ROI %"), /* @__PURE__ */ React.createElement("div", { className: `font-bold ${safeNum(grading.grading_roi_pct ?? grading.Grading_ROI_Pct, 0) >= 25 ? "text-emerald-300" : "text-amber-300"}` }, safeNum(grading.grading_roi_pct ?? grading.Grading_ROI_Pct, 0).toFixed(1), "%")))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-fuchsia-950/25 border border-fuchsia-600/50 p-3.5 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-fuchsia-200 flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F9E0} Gemini 4 Deep AI Valuation"), audit?.disambiguation_confidence && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-fuchsia-700/70 text-[10px] font-mono text-fuchsia-200" }, "Conf: ", audit.disambiguation_confidence)), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] text-slate-400" }, "GA Interactions API with \u22654,096-token implicit cache & local Python math reconciliation.")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement(
+        ), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Gem Rate"), /* @__PURE__ */ React.createElement("div", { className: "text-sky-300 font-bold" }, grading.gem_rate !== null && grading.gem_rate !== void 0 && Number.isFinite(safeNum2(grading.gem_rate, NaN)) ? `${(safeNum2(grading.gem_rate, 0) * 100).toFixed(1)}%` : "Est. Matrix")), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Grading Net EV"), /* @__PURE__ */ React.createElement("div", { className: "text-violet-200 font-bold" }, "$", safeNum2(grading.grading_net_ev ?? grading.Grading_Net_EV, 0).toFixed(2))), /* @__PURE__ */ React.createElement("div", { className: "bg-slate-900/90 rounded-lg p-2 border border-slate-800" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-sans" }, "Grading ROI %"), /* @__PURE__ */ React.createElement("div", { className: `font-bold ${safeNum2(grading.grading_roi_pct ?? grading.Grading_ROI_Pct, 0) >= 25 ? "text-emerald-300" : "text-amber-300"}` }, safeNum2(grading.grading_roi_pct ?? grading.Grading_ROI_Pct, 0).toFixed(1), "%")))), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-fuchsia-950/25 border border-fuchsia-600/50 p-3.5 space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-fuchsia-200 flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F9E0} Gemini 4 Deep AI Valuation"), audit?.disambiguation_confidence && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-slate-900 border border-fuchsia-700/70 text-[10px] font-mono text-fuchsia-200" }, "Conf: ", audit.disambiguation_confidence)), /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] text-slate-400" }, "GA Interactions API with \u22654,096-token implicit cache & local Python math reconciliation.")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement(
           "select",
           {
             value: aiModel,
@@ -19908,7 +20541,7 @@ Click to pair orphan scans`,
             className: "px-2.5 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 text-white font-bold shrink-0 disabled:opacity-50"
           },
           resettingCircuit ? "\u23F3 Resetting..." : "\u{1F504} Reset Circuit Breaker"
-        )), (aiUsage.input_tokens > 0 || aiMeta.est_cost_usd != null) && /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-fuchsia-200 bg-slate-950/80 border border-fuchsia-900/60 rounded-lg px-2.5 py-1.5" }, /* @__PURE__ */ React.createElement("span", null, "Cache Hit: ", (aiUsage.cached_tokens || 0).toLocaleString(), " / ", (aiUsage.input_tokens || 0).toLocaleString(), " tok (", safeNum(aiMeta.cached_hit_rate_pct, 0).toFixed(1), "%)"), /* @__PURE__ */ React.createElement("span", null, "\u2022"), /* @__PURE__ */ React.createElement("span", null, "Est. Cost: $", safeNum(aiMeta.est_cost_usd, 0).toFixed(5))), rationale && /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/90 border border-fuchsia-800/60 rounded-lg p-2.5 text-[11px] text-slate-200 leading-relaxed" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-fuchsia-300" }, "AI Notes: "), rationale), lateralComps.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-bold text-fuchsia-300" }, "Lateral Comps (", lateralComps.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80" }, lateralComps.map((lc, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "p-2 flex items-center justify-between gap-2 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, lc.url ? /* @__PURE__ */ React.createElement("a", { href: lc.url, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline font-semibold truncate block" }, lc.title) : /* @__PURE__ */ React.createElement("span", { className: "text-slate-200 font-semibold truncate block" }, lc.title), /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, lc.relationship || "Lateral Anchor", " ", lc.sale_date ? `\u2022 ${lc.sale_date}` : "")), /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-emerald-300" }, "$", safeNum(lc.item_price ?? lc.price, 0).toFixed(2))))))), (audit?.fallback_tier === "COMC_Cross_Ratio" || Boolean(comcCrossRatio)) && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-teal-950/25 border border-teal-600/50 p-3 space-y-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-teal-300" }, "\u{1F9EE} COMC Cross-Ratio Est. ($", safeNum(comcCrossRatio?.estimated_usd ?? thTrace?.anchor_usd, 0).toFixed(2), ")"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-teal-950 border border-teal-700 text-[10px] font-mono text-teal-200" }, comcCrossRatio?.method === "comc_intra_player_curve" ? `1D Curve (b=${safeNum(comcCrossRatio?.elasticity_b, 0.65).toFixed(2)})` : `${comcCrossRatio?.peer_count ?? 0} peers via ${(comcCrossRatio?.shared_subsets || []).join(", ") || "shared subsets"}`)), Array.isArray(comcCrossRatio?.sample_peers) && comcCrossRatio.sample_peers.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80" }, comcCrossRatio.sample_peers.slice(0, 4).map((sp, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "p-2 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-white truncate" }, sp.peer_player), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-mono" }, "via ", sp.shared_subset, ": Peer $", safeNum(sp.peer_shared_usd, 0).toFixed(2), " \u2192 $", safeNum(sp.peer_target_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-teal-300" }, "$", safeNum(sp.implied_usd, 0).toFixed(2)))))), (audit?.fallback_tier === "Thesaurus_Cross_Player" || Array.isArray(thTrace.synthesized_comps) && thTrace.synthesized_comps.length > 0) && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-indigo-950/25 border border-indigo-600/50 p-3 space-y-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-indigo-300" }, "\u{1F9EC} Cross-Player Position-Locked Thesaurus Trace (", audit?.fallback_tier || thTrace.fallback_tier, ")"), /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80" }, (thTrace.synthesized_comps || []).map((sc, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "p-2 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-white truncate" }, sc.peer_player || sc.title), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-mono" }, "Raw Peer $", safeNum(sc.raw_peer_sale_usd, 0).toFixed(2), " \u2022 Anchor Ratio ", safeNum(sc.anchor_ratio, 1).toFixed(2), "\xD7")), /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-indigo-300" }, "$", safeNum(sc.item_price, 0).toFixed(2)))))), activeListings.length > 0 && (() => {
+        )), (aiUsage.input_tokens > 0 || aiMeta.est_cost_usd != null) && /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-fuchsia-200 bg-slate-950/80 border border-fuchsia-900/60 rounded-lg px-2.5 py-1.5" }, /* @__PURE__ */ React.createElement("span", null, "Cache Hit: ", (aiUsage.cached_tokens || 0).toLocaleString(), " / ", (aiUsage.input_tokens || 0).toLocaleString(), " tok (", safeNum2(aiMeta.cached_hit_rate_pct, 0).toFixed(1), "%)"), /* @__PURE__ */ React.createElement("span", null, "\u2022"), /* @__PURE__ */ React.createElement("span", null, "Est. Cost: $", safeNum2(aiMeta.est_cost_usd, 0).toFixed(5))), rationale && /* @__PURE__ */ React.createElement("div", { className: "bg-slate-950/90 border border-fuchsia-800/60 rounded-lg p-2.5 text-[11px] text-slate-200 leading-relaxed" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-fuchsia-300" }, "AI Notes: "), rationale), lateralComps.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-bold text-fuchsia-300" }, "Lateral Comps (", lateralComps.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80" }, lateralComps.map((lc, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "p-2 flex items-center justify-between gap-2 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, lc.url ? /* @__PURE__ */ React.createElement("a", { href: lc.url, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline font-semibold truncate block" }, lc.title) : /* @__PURE__ */ React.createElement("span", { className: "text-slate-200 font-semibold truncate block" }, lc.title), /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-slate-400" }, lc.relationship || "Lateral Anchor", " ", lc.sale_date ? `\u2022 ${lc.sale_date}` : "")), /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-emerald-300" }, "$", safeNum2(lc.item_price ?? lc.price, 0).toFixed(2))))))), (audit?.fallback_tier === "COMC_Cross_Ratio" || Boolean(comcCrossRatio)) && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-teal-950/25 border border-teal-600/50 p-3 space-y-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-teal-300" }, "\u{1F9EE} COMC Cross-Ratio Est. ($", safeNum2(comcCrossRatio?.estimated_usd ?? thTrace?.anchor_usd, 0).toFixed(2), ")"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-teal-950 border border-teal-700 text-[10px] font-mono text-teal-200" }, comcCrossRatio?.method === "comc_intra_player_curve" ? `1D Curve (b=${safeNum2(comcCrossRatio?.elasticity_b, 0.65).toFixed(2)})` : `${comcCrossRatio?.peer_count ?? 0} peers via ${(comcCrossRatio?.shared_subsets || []).join(", ") || "shared subsets"}`)), Array.isArray(comcCrossRatio?.sample_peers) && comcCrossRatio.sample_peers.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80" }, comcCrossRatio.sample_peers.slice(0, 4).map((sp, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "p-2 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-white truncate" }, sp.peer_player), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-mono" }, "via ", sp.shared_subset, ": Peer $", safeNum2(sp.peer_shared_usd, 0).toFixed(2), " \u2192 $", safeNum2(sp.peer_target_usd, 0).toFixed(2))), /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-teal-300" }, "$", safeNum2(sp.implied_usd, 0).toFixed(2)))))), (audit?.fallback_tier === "Thesaurus_Cross_Player" || Array.isArray(thTrace.synthesized_comps) && thTrace.synthesized_comps.length > 0) && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-indigo-950/25 border border-indigo-600/50 p-3 space-y-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-extrabold text-indigo-300" }, "\u{1F9EC} Cross-Player Position-Locked Thesaurus Trace (", audit?.fallback_tier || thTrace.fallback_tier, ")"), /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/80" }, (thTrace.synthesized_comps || []).map((sc, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "p-2 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-white truncate" }, sc.peer_player || sc.title), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-mono" }, "Raw Peer $", safeNum2(sc.raw_peer_sale_usd, 0).toFixed(2), " \u2022 Anchor Ratio ", safeNum2(sc.anchor_ratio, 1).toFixed(2), "\xD7")), /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-indigo-300" }, "$", safeNum2(sc.item_price, 0).toFixed(2)))))), activeListings.length > 0 && (() => {
           const incAct = activeListings.filter((a) => !a.user_excluded).length;
           const excAct = activeListings.length - incAct;
           return /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-sky-300" }, "\u{1F3F7}\uFE0F Active Listings \u2014 Range 2 (", incAct, " active", excAct > 0 ? ` \u2022 ${excAct} excluded` : "", ")"), /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/80 max-h-56 overflow-y-auto" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Active Listing Title"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Qty"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Total"), /* @__PURE__ */ React.createElement("th", { className: "p-2 text-right" }, "Action"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/80" }, activeListings.map((al, idx) => {
@@ -19921,10 +20554,10 @@ Click to pair orphan scans`,
               "td",
               {
                 className: `p-2 font-mono font-bold text-right whitespace-nowrap ${isExcl ? "line-through text-slate-500" : "text-sky-300"}`,
-                title: al.shipping_price ? `Item $${safeNum(al.item_price, 0).toFixed(2)} + Ship $${safeNum(al.shipping_price, 0).toFixed(2)}` : ""
+                title: al.shipping_price ? `Item $${safeNum2(al.item_price, 0).toFixed(2)} + Ship $${safeNum2(al.shipping_price, 0).toFixed(2)}` : ""
               },
               "$",
-              safeNum(totP, 0).toFixed(2)
+              safeNum2(totP, 0).toFixed(2)
             ), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right whitespace-nowrap" }, /* @__PURE__ */ React.createElement(
               "button",
               {
@@ -19942,7 +20575,7 @@ Click to pair orphan scans`,
           const fp = String(c.listing_fingerprint || link || c.title || idx);
           const vKey = String(c.venue || c.source || "").toLowerCase().replace(/[^a-z0-9]+/g, "_");
           const bpNote = VENUE_BP_LABELS[vKey];
-          return /* @__PURE__ */ React.createElement("tr", { key: `${fp}-${idx}`, className: isExcl ? "opacity-50 bg-slate-950/60" : "" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 max-w-xs" }, /* @__PURE__ */ React.createElement("div", { className: `truncate ${isExcl ? "line-through text-slate-500" : ""}` }, link ? /* @__PURE__ */ React.createElement("a", { href: link, target: "_blank", rel: "noopener noreferrer", className: "text-sky-300 hover:underline font-semibold" }, c.title || link, " \u2197") : /* @__PURE__ */ React.createElement("span", { className: "text-slate-200" }, c.title || "Sold Comp")), bpNote && /* @__PURE__ */ React.createElement("span", { className: "inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-700/70 text-[9.5px] font-mono text-amber-200" }, bpNote, " \u2192 eBay parity")), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-slate-400 whitespace-nowrap" }, c.sale_date || c.date || "\u2014"), /* @__PURE__ */ React.createElement("td", { className: `p-2 font-mono font-bold text-right ${isExcl ? "line-through text-slate-500" : "text-emerald-300"}` }, "$", safeNum(c.item_price ?? c.price, 0).toFixed(2)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-slate-400 text-right" }, safeNum(c.recency_weight ?? c.weight, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right whitespace-nowrap" }, /* @__PURE__ */ React.createElement(
+          return /* @__PURE__ */ React.createElement("tr", { key: `${fp}-${idx}`, className: isExcl ? "opacity-50 bg-slate-950/60" : "" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 max-w-xs" }, /* @__PURE__ */ React.createElement("div", { className: `truncate ${isExcl ? "line-through text-slate-500" : ""}` }, link ? /* @__PURE__ */ React.createElement("a", { href: link, target: "_blank", rel: "noopener noreferrer", className: "text-sky-300 hover:underline font-semibold" }, c.title || link, " \u2197") : /* @__PURE__ */ React.createElement("span", { className: "text-slate-200" }, c.title || "Sold Comp")), bpNote && /* @__PURE__ */ React.createElement("span", { className: "inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-700/70 text-[9.5px] font-mono text-amber-200" }, bpNote, " \u2192 eBay parity")), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-slate-400 whitespace-nowrap" }, c.sale_date || c.date || "\u2014"), /* @__PURE__ */ React.createElement("td", { className: `p-2 font-mono font-bold text-right ${isExcl ? "line-through text-slate-500" : "text-emerald-300"}` }, "$", safeNum2(c.item_price ?? c.price, 0).toFixed(2)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-slate-400 text-right" }, safeNum2(c.recency_weight ?? c.weight, 1).toFixed(2), "\xD7"), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right whitespace-nowrap" }, /* @__PURE__ */ React.createElement(
             "button",
             {
               type: "button",
@@ -19967,7 +20600,7 @@ Click to pair orphan scans`,
           const fp = String(vc.listing_fingerprint || vc.url || vc.title || idx);
           const isIncOvr = Boolean(vc.user_included_override);
           const vBucket = String(vc.bucket || "sold").toLowerCase() === "active" ? "active" : "sold";
-          return /* @__PURE__ */ React.createElement("tr", { key: `${fp}-${idx}` }, /* @__PURE__ */ React.createElement("td", { className: "p-2 max-w-xs truncate text-slate-400" }, vc.url ? /* @__PURE__ */ React.createElement("a", { href: vc.url, target: "_blank", rel: "noopener noreferrer", className: "text-sky-300 hover:underline" }, vc.title || "Rejected Listing", " \u2197") : /* @__PURE__ */ React.createElement("span", null, vc.title || "Rejected Listing")), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-rose-950/90 border border-rose-600/80 text-rose-200 font-bold text-[10px] whitespace-nowrap" }, badgeText)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-slate-500 text-right" }, vc.item_price || vc.price ? `$${safeNum(vc.item_price ?? vc.price, 0).toFixed(2)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right whitespace-nowrap" }, /* @__PURE__ */ React.createElement(
+          return /* @__PURE__ */ React.createElement("tr", { key: `${fp}-${idx}` }, /* @__PURE__ */ React.createElement("td", { className: "p-2 max-w-xs truncate text-slate-400" }, vc.url ? /* @__PURE__ */ React.createElement("a", { href: vc.url, target: "_blank", rel: "noopener noreferrer", className: "text-sky-300 hover:underline" }, vc.title || "Rejected Listing", " \u2197") : /* @__PURE__ */ React.createElement("span", null, vc.title || "Rejected Listing")), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-rose-950/90 border border-rose-600/80 text-rose-200 font-bold text-[10px] whitespace-nowrap" }, badgeText)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-slate-500 text-right" }, vc.item_price || vc.price ? `$${safeNum2(vc.item_price ?? vc.price, 0).toFixed(2)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right whitespace-nowrap" }, /* @__PURE__ */ React.createElement(
             "button",
             {
               type: "button",
@@ -20046,14 +20679,14 @@ Click to pair orphan scans`,
           "\u{1F6E1}\uFE0F Clear 130point CF"
         )), /* @__PURE__ */ React.createElement("div", { className: "space-y-1" }, drawerSitesQ.map((sq, idx) => /* @__PURE__ */ React.createElement("div", { key: `${sq.site || idx}-${idx}`, className: "p-2 rounded-lg bg-slate-950/80 border border-slate-800 text-[10.5px] space-y-0.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-slate-200" }, sq.site), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-[10px] text-slate-400" }, sq.error_detail || sq.status, " \u2022 raw:", sq.raw_count ?? 0, " acc:", sq.accepted_count ?? 0, " vet:", sq.vetoed_count ?? 0)), Array.isArray(sq.queries_used) && sq.queries_used.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10px] text-sky-300/90 break-all" }, sq.queries_used.join(" | "))))))), (v2SourceRows.length > 0 || valHistory.length > 0) && /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5 pt-1 border-t border-slate-800" }, v2SourceRows.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-cyan-300" }, "\u{1F517} v2 Valuation Sources (", v2SourceRows.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2" }, v2SourceRows.map((src) => {
           const href = src.direct_url || src.effective_url || src.url || "";
-          const inner = /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-slate-100 truncate" }, src.name), /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[9.5px] font-mono text-slate-300 shrink-0" }, src.match_kind || "v2")), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-mono font-bold text-emerald-300" }, src.raw_value != null ? `$${safeNum(src.raw_value, 0).toFixed(2)}` : "\u2014", Number(src.comp_count || 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "ml-1.5 text-[10px] text-slate-400 font-normal" }, "(", src.comp_count, ")"), src.note && /* @__PURE__ */ React.createElement("span", { className: "ml-1.5 text-[10px] text-slate-400 font-normal" }, "\u2022 ", src.note)), src.fetched_at && (() => {
+          const inner = /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-slate-100 truncate" }, src.name), /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[9.5px] font-mono text-slate-300 shrink-0" }, src.match_kind || "v2")), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-mono font-bold text-emerald-300" }, src.raw_value != null ? `$${safeNum2(src.raw_value, 0).toFixed(2)}` : "\u2014", Number(src.comp_count || 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "ml-1.5 text-[10px] text-slate-400 font-normal" }, "(", src.comp_count, ")"), src.note && /* @__PURE__ */ React.createElement("span", { className: "ml-1.5 text-[10px] text-slate-400 font-normal" }, "\u2022 ", src.note)), src.fetched_at && (() => {
             const sTs = formatLocalTimestampWithUtc(src.fetched_at);
             return /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] font-mono text-slate-500", title: sTs.utc ? `UTC: ${sTs.utc}` : "" }, sTs.short);
           })());
           return href ? /* @__PURE__ */ React.createElement("a", { key: src.id, href, target: "_blank", rel: "noopener noreferrer", className: "p-2 rounded-xl bg-emerald-950/30 hover:bg-emerald-950/50 border border-emerald-700/60 flex flex-col gap-1" }, inner) : /* @__PURE__ */ React.createElement("div", { key: src.id, className: "p-2 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col gap-1" }, inner);
         }))), valHistory.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-300" }, "\u{1F4C8} Valuation History (", valHistory.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto max-h-40 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/80" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[10.5px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Date"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Raw"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "List"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/80" }, valHistory.slice().reverse().slice(0, 10).map((h, i) => {
           const hTs = formatLocalTimestampWithUtc(h.timestamp);
-          return /* @__PURE__ */ React.createElement("tr", { key: `${h.timestamp || i}-${i}` }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-slate-400 whitespace-nowrap", title: hTs.utc ? `UTC: ${hTs.utc}` : "" }, hTs.short), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-emerald-300" }, h.raw_value != null ? `$${safeNum(h.raw_value, 0).toFixed(2)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-sky-300" }, h.active_value != null ? `$${safeNum(h.active_value, 0).toFixed(2)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-slate-300 truncate max-w-[180px]", title: h.note || h.source || "" }, h.source || "\u2014"));
+          return /* @__PURE__ */ React.createElement("tr", { key: `${h.timestamp || i}-${i}` }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-slate-400 whitespace-nowrap", title: hTs.utc ? `UTC: ${hTs.utc}` : "" }, hTs.short), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-emerald-300" }, h.raw_value != null ? `$${safeNum2(h.raw_value, 0).toFixed(2)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-sky-300" }, h.active_value != null ? `$${safeNum2(h.active_value, 0).toFixed(2)}` : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-slate-300 truncate max-w-[180px]", title: h.note || h.source || "" }, h.source || "\u2014"));
         })))))))
       )
     );
@@ -20398,7 +21031,7 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
       /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between border-b border-slate-800 pb-1" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-sky-300" }, "\u{1F4E6} Phase 2 Archive Status"), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setShowPhase2Popover(false), className: "text-slate-400 hover:text-white font-bold" }, "\u2716")),
       phase2Jobs.slice(0, 6).map((j, idx) => /* @__PURE__ */ React.createElement("div", { key: j.manifest || idx, className: "p-1.5 rounded-lg bg-slate-900/80 border border-slate-800 space-y-0.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono text-white truncate" }, Array.isArray(j.batches) && j.batches.length > 0 ? j.batches.join(", ") : j.manifest || "Phase 2 Job"), /* @__PURE__ */ React.createElement("span", { className: `px-1.5 py-0.2 rounded text-[9.5px] font-bold uppercase ${j.status === "completed" ? "bg-emerald-950 text-emerald-300" : j.status === "running" ? "bg-sky-950 text-sky-300" : "bg-amber-950 text-amber-300"}` }, j.status || "pending")), j.completed_at && /* @__PURE__ */ React.createElement("div", { className: "text-[9.5px] text-slate-400 font-mono" }, "Completed: ", j.completed_at)))
     )), lockBanner && /* @__PURE__ */ React.createElement("div", { className: "px-2.5 py-1 rounded-xl bg-amber-950/95 border border-amber-500/80 text-amber-100 text-[11px] flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F512} ", lockBanner.error), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setLockBanner(null), className: "text-amber-300 hover:text-white font-bold" }, "\u2716")), confirmUnreviewedInfo && ReactDOM.createPortal(
-      /* @__PURE__ */ React.createElement("div", { className: "fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" }, /* @__PURE__ */ React.createElement("div", { className: `w-full max-w-xl ${skin?.cardBg || "bg-slate-900"} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-4 text-xs` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-extrabold text-amber-300 flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F17F}\uFE0F"), /* @__PURE__ */ React.createElement("span", null, "Smart Commit \u2014 ", Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString(), " Ready &", " ", Number(confirmUnreviewedInfo.totalHoldouts || confirmUnreviewedInfo.totalUnreviewed || 0).toLocaleString(), " Holdout(s)")), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] text-slate-300 mt-1" }, Number(confirmUnreviewedInfo.totalUnknown || 0) > 0 ? "Unknown Set / Card rows cannot be committed directly into Inventory. Park holdouts safely into _Parked_Unknowns (preserving exact 7-digit SKUs) and commit all ready cards now." : "This batch still has unconfirmed cards flagged Needs_Review = True. Park holdouts into _Parked_Unknowns while committing all confirmed cards now, or review them first.")), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setConfirmUnreviewedInfo(null), className: "text-slate-400 hover:text-white font-bold" }, "\u2716")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-emerald-950/90 border border-emerald-600/70 text-emerald-200 font-bold" }, "\u2705 Ready to Commit: ", Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString()), Number(confirmUnreviewedInfo.totalUnknown || 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-amber-950/95 border border-amber-500/80 text-amber-200 font-bold" }, "\u2753 Unknown / Missing Set: ", Number(confirmUnreviewedInfo.totalUnknown || 0).toLocaleString()), Math.max(0, Number(confirmUnreviewedInfo.totalHoldouts || 0) - Number(confirmUnreviewedInfo.totalUnknown || 0)) > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-rose-950/90 border border-rose-600/70 text-rose-200 font-bold" }, "\u{1F6A9} Unconfirmed: ", Math.max(0, Number(confirmUnreviewedInfo.totalHoldouts || 0) - Number(confirmUnreviewedInfo.totalUnknown || 0)).toLocaleString())), /* @__PURE__ */ React.createElement("div", { className: "max-h-56 overflow-y-auto divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/80" }, confirmUnreviewedInfo.batches.map((b) => /* @__PURE__ */ React.createElement("div", { key: b.batchName, className: "px-3 py-2 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-white truncate" }, b.batchName), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-700/70 text-emerald-200 font-bold" }, safeNum(b.readyCount, Math.max(0, safeNum(b.cardCount, 0) - safeNum(b.needsReviewCount, 0))).toLocaleString(), " ready"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold" }, safeNum(b.holdoutCount ?? b.needsReviewCount, 0).toLocaleString(), " holdout(s)"))))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-end gap-2 pt-1" }, /* @__PURE__ */ React.createElement(
+      /* @__PURE__ */ React.createElement("div", { className: "fixed inset-0 z-[9999] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" }, /* @__PURE__ */ React.createElement("div", { className: `w-full max-w-xl ${skin?.cardBg || "bg-slate-900"} border border-amber-500/70 rounded-2xl p-5 shadow-2xl space-y-4 text-xs` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-extrabold text-amber-300 flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F17F}\uFE0F"), /* @__PURE__ */ React.createElement("span", null, "Smart Commit \u2014 ", Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString(), " Ready &", " ", Number(confirmUnreviewedInfo.totalHoldouts || confirmUnreviewedInfo.totalUnreviewed || 0).toLocaleString(), " Holdout(s)")), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] text-slate-300 mt-1" }, Number(confirmUnreviewedInfo.totalUnknown || 0) > 0 ? "Unknown Set / Card rows cannot be committed directly into Inventory. Park holdouts safely into _Parked_Unknowns (preserving exact 7-digit SKUs) and commit all ready cards now." : "This batch still has unconfirmed cards flagged Needs_Review = True. Park holdouts into _Parked_Unknowns while committing all confirmed cards now, or review them first.")), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setConfirmUnreviewedInfo(null), className: "text-slate-400 hover:text-white font-bold" }, "\u2716")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-emerald-950/90 border border-emerald-600/70 text-emerald-200 font-bold" }, "\u2705 Ready to Commit: ", Number(confirmUnreviewedInfo.totalReady || 0).toLocaleString()), Number(confirmUnreviewedInfo.totalUnknown || 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-amber-950/95 border border-amber-500/80 text-amber-200 font-bold" }, "\u2753 Unknown / Missing Set: ", Number(confirmUnreviewedInfo.totalUnknown || 0).toLocaleString()), Math.max(0, Number(confirmUnreviewedInfo.totalHoldouts || 0) - Number(confirmUnreviewedInfo.totalUnknown || 0)) > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-rose-950/90 border border-rose-600/70 text-rose-200 font-bold" }, "\u{1F6A9} Unconfirmed: ", Math.max(0, Number(confirmUnreviewedInfo.totalHoldouts || 0) - Number(confirmUnreviewedInfo.totalUnknown || 0)).toLocaleString())), /* @__PURE__ */ React.createElement("div", { className: "max-h-56 overflow-y-auto divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-950/80" }, confirmUnreviewedInfo.batches.map((b) => /* @__PURE__ */ React.createElement("div", { key: b.batchName, className: "px-3 py-2 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-mono font-bold text-white truncate" }, b.batchName), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-emerald-950 border border-emerald-700/70 text-emerald-200 font-bold" }, safeNum2(b.readyCount, Math.max(0, safeNum2(b.cardCount, 0) - safeNum2(b.needsReviewCount, 0))).toLocaleString(), " ready"), /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-amber-950 border border-amber-600/70 text-amber-200 font-bold" }, safeNum2(b.holdoutCount ?? b.needsReviewCount, 0).toLocaleString(), " holdout(s)"))))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-end gap-2 pt-1" }, /* @__PURE__ */ React.createElement(
         "button",
         {
           type: "button",
@@ -20443,7 +21076,15 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
     ));
   }
   function UndoCommitModal({ open, onClose, skin, pushNotification, onUndone }) {
-    const [loadingList, setLoadingList] = useState(false);
+    const [loadingList, setLoadingList] = useState(true);
+    const listReqSeqRef = useRef(0);
+    const listAbortRef = useRef(null);
+    const detailReqSeqRef = useRef(0);
+    const detailAbortRef = useRef(null);
+    const hasLoadedOnceRef = useRef(false);
+    const firstLoadRetriedRef = useRef(false);
+    const invHydrationRetriedRef = useRef(false);
+    const firstLoadRetryTimerRef = useRef(null);
     const [batchesList, setBatchesList] = useState([]);
     const [listError, setListError] = useState("");
     const [searchQ, setSearchQ] = useState("");
@@ -21757,7 +22398,7 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
         placeholder: "Paste SlabSquatch print-run table, HTML, or lines like: Base Foil Filagree- ~820 ea",
         className: "w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-[11px] font-mono text-slate-200"
       }
-    )), /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-6 rounded-xl bg-slate-950/85 border border-slate-800 p-2.5 space-y-1 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, "\u{1F4C2} Watched Folders & \u{1F9EC} Thesaurus Status"), /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10px] text-slate-400 truncate", title: sqLog.imports_dir }, "Local: ", sqLog.imports_dir || "Data/Checklists_and_Resources/SlabSquatch_Imports"), /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10px] text-slate-400 truncate", title: sqLog.gdrive_dir || "Not mounted / Sandbox isolated" }, "G:\\My Drive: ", sqLog.gdrive_dir || "Not mounted / Sandbox isolated"), /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10.5px] text-indigo-300 pt-0.5" }, "Thesaurus: ", thesaurusStats?.clusters_count ?? 0, " clusters \u2022 ", thesaurusStats?.benchmarks_count ?? 0, " benchmarks \u2022 ", thesaurusStats?.overrides_count ?? 0, " overrides"))), rssResult && Array.isArray(rssResult.entries) && rssResult.entries.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-amber-600/50 p-2.5 space-y-1 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, "\u{1F4E1} Latest SlabSquatch RSS Posts (", rssResult.entries.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "space-y-0.5" }, rssResult.entries.slice(0, 5).map((e, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("a", { href: e.link, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline truncate" }, e.title || e.link), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-[10px] text-slate-400 shrink-0" }, e.pub_date || ""))))), sqLog.pending_stubs.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-amber-950/25 border border-amber-600/50 p-2.5 space-y-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, "\u23F3 Unresolved Pending SlabSquatch Stubs (", sqLog.pending_stubs.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/80" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[10.5px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Set / Post"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5 text-right" }, "Age (h)"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Post & Detected Links"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/70" }, sqLog.pending_stubs.map((st, idx) => /* @__PURE__ */ React.createElement("tr", { key: st.stub_file || idx }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-semibold text-white" }, st.set_name || st.post_title), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-slate-400" }, st.source_dir), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-right font-mono text-amber-300" }, safeNum(st.age_hours, 0).toFixed(1), "h"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 space-x-2" }, st.post_url && /* @__PURE__ */ React.createElement("a", { href: st.post_url, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline font-semibold" }, "Open Post"), (st.detected_links || []).filter((l) => l && l !== st.post_url).slice(0, 2).map((lnk, li) => /* @__PURE__ */ React.createElement("a", { key: li, href: lnk, target: "_blank", rel: "noreferrer", className: "text-emerald-300 hover:underline font-mono" }, "Link ", li + 1))))))))), sqLog.entries.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 space-y-1 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-300" }, "\u{1F9FE} Recent SlabSquatch Ingest Log (", sqLog.entries.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "max-h-28 overflow-auto divide-y divide-slate-800/70 font-mono text-[10.5px]" }, sqLog.entries.slice(0, 8).map((en, idx) => /* @__PURE__ */ React.createElement("div", { key: en.ingest_id || idx, className: "py-1 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-white truncate" }, en.set_name, " (", en.source_name, ")"), /* @__PURE__ */ React.createElement("span", { className: "text-emerald-300 shrink-0" }, en.subsets_parsed, " subsets \u2022 ", en.anchors_derived, " anchors"))))), uploadError && /* @__PURE__ */ React.createElement("div", { className: "px-3 py-2 rounded-xl bg-rose-950/85 border border-rose-500/70 text-xs text-rose-200" }, "\u26A0\uFE0F ", uploadError), uploadResult && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-emerald-600/50 p-3 space-y-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 text-emerald-200" }, /* @__PURE__ */ React.createElement("span", null, "\u2705 ", /* @__PURE__ */ React.createElement("b", null, uploadResult.setName || "Set"), " (", uploadResult.sourceType || "auto", ") \u2014", " ", /* @__PURE__ */ React.createElement("b", null, uploadResult.subsetsUpdated || 0), " subset(s) updated"), uploadResult.message && /* @__PURE__ */ React.createElement("span", { className: "text-[11px] text-slate-400" }, uploadResult.message)), Array.isArray(uploadResult.sample) && uploadResult.sample.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "max-h-36 overflow-auto rounded-lg border border-slate-800" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Subset"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5 text-right" }, "Est. Print Run"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5 text-right" }, "Rarity Rank"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/70" }, uploadResult.sample.map((row, idx) => /* @__PURE__ */ React.createElement("tr", { key: `${row.subset_name || idx}-${idx}` }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-white font-semibold" }, row.subset_name || "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-right font-mono text-amber-300" }, row.est_print_run != null ? Number(row.est_print_run).toLocaleString() : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-right font-mono text-sky-300" }, row.rarity_rank ?? "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-slate-400" }, row.source || "\u2014"))))))));
+    )), /* @__PURE__ */ React.createElement("div", { className: "lg:col-span-6 rounded-xl bg-slate-950/85 border border-slate-800 p-2.5 space-y-1 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-emerald-300" }, "\u{1F4C2} Watched Folders & \u{1F9EC} Thesaurus Status"), /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10px] text-slate-400 truncate", title: sqLog.imports_dir }, "Local: ", sqLog.imports_dir || "Data/Checklists_and_Resources/SlabSquatch_Imports"), /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10px] text-slate-400 truncate", title: sqLog.gdrive_dir || "Not mounted / Sandbox isolated" }, "G:\\My Drive: ", sqLog.gdrive_dir || "Not mounted / Sandbox isolated"), /* @__PURE__ */ React.createElement("div", { className: "font-mono text-[10.5px] text-indigo-300 pt-0.5" }, "Thesaurus: ", thesaurusStats?.clusters_count ?? 0, " clusters \u2022 ", thesaurusStats?.benchmarks_count ?? 0, " benchmarks \u2022 ", thesaurusStats?.overrides_count ?? 0, " overrides"))), rssResult && Array.isArray(rssResult.entries) && rssResult.entries.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-amber-600/50 p-2.5 space-y-1 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, "\u{1F4E1} Latest SlabSquatch RSS Posts (", rssResult.entries.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "space-y-0.5" }, rssResult.entries.slice(0, 5).map((e, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("a", { href: e.link, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline truncate" }, e.title || e.link), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-[10px] text-slate-400 shrink-0" }, e.pub_date || ""))))), sqLog.pending_stubs.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-amber-950/25 border border-amber-600/50 p-2.5 space-y-1.5 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-amber-300" }, "\u23F3 Unresolved Pending SlabSquatch Stubs (", sqLog.pending_stubs.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/80" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[10.5px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Set / Post"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5 text-right" }, "Age (h)"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Post & Detected Links"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/70" }, sqLog.pending_stubs.map((st, idx) => /* @__PURE__ */ React.createElement("tr", { key: st.stub_file || idx }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-semibold text-white" }, st.set_name || st.post_title), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-slate-400" }, st.source_dir), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-right font-mono text-amber-300" }, safeNum2(st.age_hours, 0).toFixed(1), "h"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 space-x-2" }, st.post_url && /* @__PURE__ */ React.createElement("a", { href: st.post_url, target: "_blank", rel: "noreferrer", className: "text-sky-300 hover:underline font-semibold" }, "Open Post"), (st.detected_links || []).filter((l) => l && l !== st.post_url).slice(0, 2).map((lnk, li) => /* @__PURE__ */ React.createElement("a", { key: li, href: lnk, target: "_blank", rel: "noreferrer", className: "text-emerald-300 hover:underline font-mono" }, "Link ", li + 1))))))))), sqLog.entries.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/80 border border-slate-800 p-2.5 space-y-1 text-[11px]" }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-slate-300" }, "\u{1F9FE} Recent SlabSquatch Ingest Log (", sqLog.entries.length, ")"), /* @__PURE__ */ React.createElement("div", { className: "max-h-28 overflow-auto divide-y divide-slate-800/70 font-mono text-[10.5px]" }, sqLog.entries.slice(0, 8).map((en, idx) => /* @__PURE__ */ React.createElement("div", { key: en.ingest_id || idx, className: "py-1 flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-white truncate" }, en.set_name, " (", en.source_name, ")"), /* @__PURE__ */ React.createElement("span", { className: "text-emerald-300 shrink-0" }, en.subsets_parsed, " subsets \u2022 ", en.anchors_derived, " anchors"))))), uploadError && /* @__PURE__ */ React.createElement("div", { className: "px-3 py-2 rounded-xl bg-rose-950/85 border border-rose-500/70 text-xs text-rose-200" }, "\u26A0\uFE0F ", uploadError), uploadResult && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-slate-950/90 border border-emerald-600/50 p-3 space-y-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 text-emerald-200" }, /* @__PURE__ */ React.createElement("span", null, "\u2705 ", /* @__PURE__ */ React.createElement("b", null, uploadResult.setName || "Set"), " (", uploadResult.sourceType || "auto", ") \u2014", " ", /* @__PURE__ */ React.createElement("b", null, uploadResult.subsetsUpdated || 0), " subset(s) updated"), uploadResult.message && /* @__PURE__ */ React.createElement("span", { className: "text-[11px] text-slate-400" }, uploadResult.message)), Array.isArray(uploadResult.sample) && uploadResult.sample.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "max-h-36 overflow-auto rounded-lg border border-slate-800" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px]" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Subset"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5 text-right" }, "Est. Print Run"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5 text-right" }, "Rarity Rank"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/70" }, uploadResult.sample.map((row, idx) => /* @__PURE__ */ React.createElement("tr", { key: `${row.subset_name || idx}-${idx}` }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-white font-semibold" }, row.subset_name || "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-right font-mono text-amber-300" }, row.est_print_run != null ? Number(row.est_print_run).toLocaleString() : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-right font-mono text-sky-300" }, row.rarity_rank ?? "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-slate-400" }, row.source || "\u2014"))))))));
   }
   function DevToolsMemoryAndShutdownPanel({ skin, pushNotification, onRunDevAction, activePage = "dev_tools", devMode = true }) {
     const [memStats, setMemStats] = useState(null);
@@ -22699,8 +23340,31 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
       setShowMonitor(false);
       setActivePage("live_monitor");
     };
+    const monitorStagingInFlightRef = useRef(false);
+    const monitorStagingAbortRef = useRef(null);
     const fetchMonitorStagingState = useCallback(() => {
-      return fetchWithPollerGuard("/api/scan-staging/state:monitor", `${NODE_API_BASE}/scan-staging/state`, {}, { timeoutMs: 5e3 }).then((r) => r && r.ok ? r.json() : null).then((d) => {
+      if (monitorStagingInFlightRef.current) return Promise.resolve(null);
+      monitorStagingInFlightRef.current = true;
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (controller) {
+        if (monitorStagingAbortRef.current) {
+          try {
+            monitorStagingAbortRef.current.abort();
+          } catch (_e) {
+          }
+        }
+        monitorStagingAbortRef.current = controller;
+      }
+      const timeoutId = controller ? setTimeout(() => {
+        try {
+          controller.abort();
+        } catch (_e) {
+        }
+      }, 5e3) : null;
+      return fetch(`${NODE_API_BASE}/scan-staging/state`, {
+        cache: "no-store",
+        signal: controller ? controller.signal : void 0
+      }).then((r) => r && r.ok ? r.json() : null).then((d) => {
         if (!d || typeof d !== "object") return;
         const scoped = Array.isArray(d.scoped_batches) ? d.scoped_batches : [];
         const unassigned = Array.isArray(d.unassigned_batches) ? d.unassigned_batches : [];
@@ -22711,7 +23375,14 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
           active_queue_summary: summary
         });
         if (summary) setActiveQueueSummary(summary);
-      }).catch(() => {
+      }).catch((err) => {
+        if (err && err.name === "AbortError") return;
+      }).finally(() => {
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (!controller || monitorStagingAbortRef.current === controller) {
+          monitorStagingAbortRef.current = null;
+          monitorStagingInFlightRef.current = false;
+        }
       });
     }, []);
     const [monitorQueueActionBusy, setMonitorQueueActionBusy] = useState("");
@@ -22789,14 +23460,110 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
       }).finally(() => setMonitorQueueActionBusy(""));
     }, [monitorQueueActionBusy, fetchMonitorStagingState]);
     useEffect(() => {
-      if (activePage !== "live_monitor" && !showMonitor) return void 0;
-      fetchMonitorStagingState();
+      if (activePage !== "live_monitor" && !showMonitor) {
+        if (monitorStagingAbortRef.current) {
+          try {
+            monitorStagingAbortRef.current.abort();
+          } catch (_e) {
+          }
+          monitorStagingAbortRef.current = null;
+          monitorStagingInFlightRef.current = false;
+        }
+        return void 0;
+      }
+      if (typeof document === "undefined" || !document.hidden) {
+        fetchMonitorStagingState();
+      }
       const timer = setInterval(() => {
         if (typeof document !== "undefined" && document.hidden) return;
+        if (activePageRef.current !== "live_monitor" && !showMonitor) return;
         fetchMonitorStagingState();
-      }, 2e3);
-      return () => clearInterval(timer);
+      }, 5e3);
+      return () => {
+        clearInterval(timer);
+        if (monitorStagingAbortRef.current) {
+          try {
+            monitorStagingAbortRef.current.abort();
+          } catch (_e) {
+          }
+          monitorStagingAbortRef.current = null;
+          monitorStagingInFlightRef.current = false;
+        }
+      };
     }, [activePage, showMonitor, fetchMonitorStagingState]);
+    const [idleGovStatus, setIdleGovStatus] = useState(null);
+    const [idleGovRunBusy, setIdleGovRunBusy] = useState(false);
+    const idleGovInFlightRef = useRef(false);
+    const idleGovAbortRef = useRef(null);
+    const fetchIdleGovStatus = useCallback(() => {
+      if (idleGovInFlightRef.current) return Promise.resolve(null);
+      idleGovInFlightRef.current = true;
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (controller) {
+        if (idleGovAbortRef.current) {
+          try {
+            idleGovAbortRef.current.abort();
+          } catch (_e) {
+          }
+        }
+        idleGovAbortRef.current = controller;
+      }
+      const timeoutId = controller ? setTimeout(() => {
+        try {
+          controller.abort();
+        } catch (_e) {
+        }
+      }, 5e3) : null;
+      return fetch(`${NODE_API_BASE}/idle-governor/status`, {
+        cache: "no-store",
+        signal: controller ? controller.signal : void 0
+      }).then((r) => r && r.ok ? r.json() : null).then((d) => {
+        if (d && typeof d === "object" && (d.ok !== false && d.success !== false)) {
+          setIdleGovStatus(d);
+        }
+        return d;
+      }).catch((err) => {
+        if (err && err.name === "AbortError") return null;
+        return null;
+      }).finally(() => {
+        if (timeoutId != null) clearTimeout(timeoutId);
+        if (!controller || idleGovAbortRef.current === controller) {
+          idleGovAbortRef.current = null;
+          idleGovInFlightRef.current = false;
+        }
+      });
+    }, []);
+    useEffect(() => {
+      if (activePage !== "live_monitor" && !showMonitor) {
+        if (idleGovAbortRef.current) {
+          try {
+            idleGovAbortRef.current.abort();
+          } catch (_e) {
+          }
+          idleGovAbortRef.current = null;
+          idleGovInFlightRef.current = false;
+        }
+        return void 0;
+      }
+      if (typeof document === "undefined" || !document.hidden) {
+        fetchIdleGovStatus();
+      }
+      const timer = setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        fetchIdleGovStatus();
+      }, 1e4);
+      return () => {
+        clearInterval(timer);
+        if (idleGovAbortRef.current) {
+          try {
+            idleGovAbortRef.current.abort();
+          } catch (_e) {
+          }
+          idleGovAbortRef.current = null;
+          idleGovInFlightRef.current = false;
+        }
+      };
+    }, [activePage, showMonitor, fetchIdleGovStatus]);
     const openLogsFolder = () => {
       fetch(`${NODE_API_BASE}/logs/open-folder`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then((r) => r.json()).then((res) => {
         if (!res?.success) pushNotification("Logs Folder", res?.error || "Could not open Logs folder.", "System", "warning");
@@ -22865,6 +23632,7 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
       }).catch((err) => pushNotification(`${title} Error`, err?.message || "Request failed.", "Maintenance", "error")).finally(() => setSetLibActionBusy(""));
     };
     const [notifications, setNotifications2] = useState([]);
+    const [readNotifIds, setReadNotifIds] = useState(() => /* @__PURE__ */ new Set());
     const [notificationHistory, setNotificationHistory2] = useState([]);
     const [notifHistoryFilter, setNotifHistoryFilter] = useState("all");
     const [showNotifPopup, setShowNotifPopup] = useState(false);
@@ -22872,12 +23640,17 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
     const notifContainerRef = useRef(null);
     const [showAppearancePopover, setShowAppearancePopover] = useState(false);
     const appearancePopoverRef = useRef(null);
+    const unreadBellCount = useMemo(
+      () => notifications.filter((n) => isBellUnreadWorthy(n) && !readNotifIds.has(n.Notification_ID)).length,
+      [notifications, readNotifIds]
+    );
     const pushNotification = useCallback((title, message, category = "System", severity = "info", extra = {}) => {
       const nowMs = Date.now();
       const id = `NTF-${nowMs}-${Math.floor(Math.random() * 1e3)}`;
       const ts = (/* @__PURE__ */ new Date()).toISOString().replace("T", " ").slice(0, 19);
       const sevLow = String(severity || "info").toLowerCase();
       const isToastOnly = Boolean(extra && (extra.toastOnly || extra.toast_only)) && sevLow !== "error" && sevLow !== "warning";
+      const unreadBadge = isBellUnreadWorthy({ Severity: severity, ...extra });
       const obj = {
         Notification_ID: id,
         Timestamp: ts,
@@ -22888,9 +23661,11 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
         Cleared: "False",
         Toast_Only: isToastOnly ? "True" : "False",
         Inbox: isToastOnly ? "False" : "True",
+        Unread_Badge: unreadBadge ? "True" : "False",
         ...extra,
         toast_only: isToastOnly,
-        inbox: !isToastOnly
+        inbox: !isToastOnly,
+        unread_badge: unreadBadge
       };
       setActiveToasts((prev) => {
         const nextCount = Math.min(3, prev.length + 1);
@@ -24363,9 +25138,151 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
       } catch (_e) {
       }
     }, [cfAudioMuted]);
-    const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, alert_id: "", reason: "", proxy_profile: "", lane: "" });
+    const [cloudflareAlert, setCloudflareAlert] = useState({ needed: false, ts: 0, alert_id: "", reason: "", proxy_profile: "", lane: "", domain: "", domain_slug: "", url: "", waiting_count: 0, domains: [] });
+    const [cfStatus, setCfStatus] = useState({ active: false, domain: "", domain_slug: "", url: "", lane: "", reason: "", alert_id: "", started_at: 0, waiting_count: 0, domains: [] });
+    const [cfSkipBusy, setCfSkipBusy] = useState(false);
     const [dismissedCfAlertKey, setDismissedCfAlertKey] = useState("");
     const chimedCfAlertKeysRef = useRef(_chimedCloudflareAlertKeys);
+    const lastActivityPingAtRef = useRef(0);
+    const sendActivityPing = useCallback((source = "ui", routeOverride = "") => {
+      const now = Date.now();
+      if (now - lastActivityPingAtRef.current < 3e4) return;
+      lastActivityPingAtRef.current = now;
+      const route = routeOverride || String(activePageRef.current || "dashboard");
+      fetch(`${NODE_API_BASE}/activity/ping`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source, route })
+      }).catch(() => {
+      });
+    }, []);
+    useEffect(() => {
+      if (typeof window === "undefined") return void 0;
+      const onPointerDown = () => sendActivityPing("click");
+      const onKeyDown = () => sendActivityPing("keydown");
+      window.addEventListener("pointerdown", onPointerDown, { passive: true });
+      window.addEventListener("keydown", onKeyDown, { passive: true });
+      return () => {
+        window.removeEventListener("pointerdown", onPointerDown);
+        window.removeEventListener("keydown", onKeyDown);
+      };
+    }, [sendActivityPing]);
+    useEffect(() => {
+      sendActivityPing("nav", String(activePage || "dashboard"));
+    }, [activePage, sendActivityPing]);
+    const handleIdleGovRunNow = useCallback((taskId = "") => {
+      if (idleGovRunBusy) return;
+      setIdleGovRunBusy(true);
+      fetch(`${NODE_API_BASE}/idle-governor/run-now`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task_id: taskId || void 0 })
+      }).then((r) => r.json().then((res) => ({ ok: r.ok, res }))).then(({ ok, res }) => {
+        if (res && res.status) setIdleGovStatus(res.status);
+        else fetchIdleGovStatus();
+        if (ok && res && (res.ok || res.success)) {
+          pushNotification("Idle Task Triggered", res.message || `Started ${taskId || "next queued micro-task"}.`, "Idle Governor", "info", { toastOnly: true });
+        } else {
+          pushNotification("Idle Task Not Started", res?.error || res?.message || "Could not start micro-task right now.", "Idle Governor", "warning");
+        }
+      }).catch((err) => {
+        pushNotification("Idle Governor Error", err?.message || "Network error starting micro-task.", "Idle Governor", "error");
+      }).finally(() => setIdleGovRunBusy(false));
+    }, [idleGovRunBusy, fetchIdleGovStatus, pushNotification]);
+    const handleSkipCfDomain = useCallback((targetDomain = "") => {
+      if (cfSkipBusy) return;
+      const dom = String(targetDomain || cfStatus?.domain || cloudflareAlert?.domain || "tcdb.com").trim();
+      const activeKey = getCloudflareAlertKey(cfStatus?.active ? { ...cfStatus, needed: true } : cloudflareAlert);
+      setCfSkipBusy(true);
+      fetch(`${NODE_API_BASE}/cf/skip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: dom, cooldown_seconds: 3600 })
+      }).then((r) => r.json().then((res) => ({ ok: r.ok, res }))).then(({ ok, res }) => {
+        if (activeKey) {
+          _dismissedCloudflareAlertKeys.add(activeKey);
+          chimedCfAlertKeysRef.current.add(activeKey);
+          setDismissedCfAlertKey(activeKey);
+        }
+        const nextStatus = res?.status && typeof res.status === "object" ? res.status : { active: false, domain: "", domain_slug: "", url: "", lane: "", reason: "", alert_id: "", started_at: 0, waiting_count: 0, domains: [] };
+        setCfStatus(nextStatus);
+        if (!nextStatus.active) {
+          setCloudflareAlert({ needed: false, ts: 0, alert_id: "", reason: "", proxy_profile: "", lane: "", domain: "", domain_slug: "", url: "", waiting_count: 0, domains: [] });
+        }
+        if (ok && (res?.ok !== false && res?.success !== false)) {
+          pushNotification("Cloudflare Domain Skipped", `Skipped ${dom} for this session (1h cooldown).`, "Cloudflare", "info", { toastOnly: true });
+        } else {
+          pushNotification("Skip Failed", res?.error || `Could not skip ${dom}.`, "Cloudflare", "warning");
+        }
+      }).catch((err) => {
+        pushNotification("Skip Error", err?.message || `Could not skip ${dom}.`, "Cloudflare", "warning");
+      }).finally(() => setCfSkipBusy(false));
+    }, [cfSkipBusy, cfStatus, cloudflareAlert, pushNotification]);
+    const renderUnifiedCfBanner = useCallback((variant = "monitor") => {
+      const unifiedCf = cfStatus && cfStatus.active ? {
+        needed: true,
+        domain: cfStatus.domain || "",
+        domain_slug: cfStatus.domain_slug || "",
+        url: cfStatus.url || "",
+        lane: cfStatus.lane || "",
+        reason: cfStatus.reason || "Complete manual Cloudflare verification in the browser window, then resume.",
+        alert_id: cfStatus.alert_id || "",
+        ts: Number(cfStatus.started_at || 0),
+        waiting_count: Number(cfStatus.waiting_count || 0),
+        domains: Array.isArray(cfStatus.domains) ? cfStatus.domains : [],
+        proxy_profile: cloudflareAlert?.proxy_profile || ""
+      } : cloudflareAlert;
+      const activeCfAlertKey = getCloudflareAlertKey(unifiedCf);
+      const showCfBanner = Boolean(
+        unifiedCf && unifiedCf.needed && activeCfAlertKey && !_dismissedCloudflareAlertKeys.has(activeCfAlertKey) && dismissedCfAlertKey !== activeCfAlertKey
+      );
+      if (!showCfBanner) return null;
+      const domLabel = String(unifiedCf.domain || (PROCESS_LANES[unifiedCf.lane]?.shortName || "target site")).trim();
+      const waitCount = Number(unifiedCf.waiting_count || 0);
+      const extraWrap = variant === "global" ? "tabulas-banner w-full px-4 py-2 bg-amber-950/95 border-b border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg shrink-0 z-20" : "px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0";
+      return /* @__PURE__ */ React.createElement("div", { "data-testid": `unified-cf-banner-${variant}`, className: extraWrap }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-amber-300 mr-1.5" }, "\u{1F6E1}\uFE0F Cloudflare Clearance Needed: ", domLabel), /* @__PURE__ */ React.createElement("span", { className: "break-words" }, unifiedCf.reason || "Complete manual Cloudflare verification in the browser window, then resume."), waitCount > 1 && /* @__PURE__ */ React.createElement("span", { className: "ml-2 px-1.5 py-0.5 rounded bg-amber-900/90 border border-amber-500/70 font-mono text-[10px] text-amber-100" }, waitCount, " waiting"), unifiedCf.proxy_profile && /* @__PURE__ */ React.createElement("span", { className: "ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200" }, "\u{1F310} ", unifiedCf.proxy_profile)), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          disabled: cfSkipBusy,
+          onClick: () => handleSkipCfDomain(unifiedCf.domain || domLabel),
+          title: `Skip ${domLabel} for this session (1h cooldown)`,
+          className: "px-2.5 py-0.5 rounded-lg bg-rose-700/90 hover:bg-rose-600 disabled:opacity-50 text-white text-[10px] font-bold shrink-0"
+        },
+        cfSkipBusy ? "\u23F3 Skipping..." : `\u23ED\uFE0F Skip ${domLabel} for this session`
+      ), /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => playCloudflareAlertChime(),
+          title: "Replay alert chime",
+          className: "px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
+        },
+        "\u{1F514} Replay"
+      ), /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => setCfAudioMuted((m) => !m),
+          title: cfAudioMuted ? "Unmute Cloudflare audio alert chime" : "Mute Cloudflare audio alert chime",
+          className: "px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
+        },
+        cfAudioMuted ? "\u{1F515} Muted" : "\u{1F50A} Sound On"
+      ), /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => {
+            _dismissedCloudflareAlertKeys.add(activeCfAlertKey);
+            chimedCfAlertKeysRef.current.add(activeCfAlertKey);
+            setDismissedCfAlertKey(activeCfAlertKey);
+          },
+          title: "Silence and dismiss this Cloudflare alert banner while completing verification (future new prompts will still alert)",
+          className: "px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
+        },
+        "\u2713 Dismiss"
+      )));
+    }, [cfStatus, cloudflareAlert, dismissedCfAlertKey, cfSkipBusy, cfAudioMuted, handleSkipCfDomain]);
     const [reconcileBusy, setReconcileBusy] = useState(false);
     const [reconcileApplying, setReconcileApplying] = useState(false);
     const [reconcileSetFilter, setReconcileSetFilter] = useState("");
@@ -25460,7 +26377,11 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
           target_queue: targetMap || null,
           force_refresh: useForce
         })
-      }).then((r) => r.json()).then((res) => {
+      }).then((r) => r.json().then((res) => ({ ok: r.ok, status: r.status, res }))).then(({ ok, status, res }) => {
+        if (!ok || res?.success === false) {
+          pushNotification("Plan Preview Failed", res?.error || `HTTP ${status} computing plan preview.`, "Scraper", "warning");
+          return;
+        }
         if (res && res.success) {
           if (res.plans_by_mode && typeof res.plans_by_mode === "object") {
             setPlansByMode(res.plans_by_mode);
@@ -25469,7 +26390,8 @@ ${parkedBlockerTooltip}` : ""}` : parkedBlockerTooltip || "Download missing TCDB
             setPlanPreview(res.plan);
           }
         }
-      }).catch(() => {
+      }).catch((err) => {
+        pushNotification("Plan Preview Error", err?.message || "Could not compute plan preview.", "Scraper", "warning");
       }).finally(() => setPlanPreviewLoading(false));
     };
     const selectPlanPreviewMode = (mk, targetMap) => {
@@ -25977,6 +26899,16 @@ ${notif.Message || ""}`.trim();
           return;
         }
         if (res && Array.isArray(res.notifications)) setNotifications2(res.notifications);
+        if (clearAll) {
+          setReadNotifIds(/* @__PURE__ */ new Set());
+        } else if (notificationId) {
+          setReadNotifIds((prev) => {
+            if (!prev.has(notificationId)) return prev;
+            const next = new Set(prev);
+            next.delete(notificationId);
+            return next;
+          });
+        }
         if (res && Array.isArray(res.history)) setNotificationHistory2(res.history);
         else if (res && Array.isArray(res.notifications)) setNotificationHistory2(res.notifications);
       }).catch((err) => pushNotification("Clear Notifications Failed", err?.message || "Could not clear notifications.", "System", "error"));
@@ -26661,7 +27593,23 @@ ${notif.Message || ""}`.trim();
             if (Array.isArray(d.resumable_checkpoints)) {
               setResumableCheckpoints(filterDismissedCheckpoints(d.resumable_checkpoints));
             }
-            let cfAlertObj = d.cloudflare_alert && d.cloudflare_alert.needed ? d.cloudflare_alert : null;
+            const serverCfStatus = d.cf_status && typeof d.cf_status === "object" ? d.cf_status : null;
+            if (serverCfStatus) {
+              setCfStatus(serverCfStatus);
+            }
+            let cfAlertObj = serverCfStatus && serverCfStatus.active ? {
+              needed: true,
+              domain: String(serverCfStatus.domain || ""),
+              domain_slug: String(serverCfStatus.domain_slug || ""),
+              url: String(serverCfStatus.url || ""),
+              lane: String(serverCfStatus.lane || ""),
+              reason: String(serverCfStatus.reason || "Manual Cloudflare verification required"),
+              alert_id: String(serverCfStatus.alert_id || ""),
+              ts: Number(serverCfStatus.started_at || 0),
+              waiting_count: Number(serverCfStatus.waiting_count || 0),
+              domains: Array.isArray(serverCfStatus.domains) ? serverCfStatus.domains : [],
+              proxy_profile: String(d.lanes && serverCfStatus.lane && d.lanes[serverCfStatus.lane]?.proxy_profile || "")
+            } : d.cloudflare_alert && d.cloudflare_alert.needed ? d.cloudflare_alert : null;
             if (!cfAlertObj) {
               const alertEntry = Object.entries(d.lanes || {}).find(
                 ([, st]) => st && (st.status === "RUNNING" || st.status === "PAUSED") && st.cloudflare_captcha_needed
@@ -26681,20 +27629,35 @@ ${notif.Message || ""}`.trim();
               const alertKey = getCloudflareAlertKey(cfAlertObj);
               const normalizedAlert = { ...cfAlertObj, alert_id: String(cfAlertObj.alert_id || alertKey) };
               setCloudflareAlert(normalizedAlert);
+              if (!serverCfStatus) {
+                setCfStatus((prev) => ({
+                  ...prev,
+                  active: true,
+                  domain: normalizedAlert.domain || prev.domain || "",
+                  domain_slug: normalizedAlert.domain_slug || prev.domain_slug || "",
+                  lane: normalizedAlert.lane || "",
+                  reason: normalizedAlert.reason || "",
+                  alert_id: normalizedAlert.alert_id || "",
+                  started_at: Number(normalizedAlert.ts || 0)
+                }));
+              }
               if (alertKey && !chimedCfAlertKeysRef.current.has(alertKey)) {
                 chimedCfAlertKeysRef.current.add(alertKey);
                 if (!cfAudioMutedRef.current) {
                   playCloudflareAlertChime();
                 }
                 pushNotification(
-                  "\u{1F514} Cloudflare Verification Needed",
+                  `\u{1F6E1}\uFE0F Cloudflare Clearance Needed${normalizedAlert.domain ? `: ${normalizedAlert.domain}` : ""}`,
                   `${normalizedAlert.reason || "Complete verification in the browser window."}${normalizedAlert.proxy_profile ? ` (Proxy: ${normalizedAlert.proxy_profile})` : ""}`,
                   PROCESS_LANES[normalizedAlert.lane]?.shortName || "Cloudflare",
                   "warning"
                 );
               }
             } else {
-              setCloudflareAlert({ needed: false, ts: 0, alert_id: "", reason: "", proxy_profile: "", lane: "" });
+              if (!serverCfStatus) {
+                setCfStatus({ active: false, domain: "", domain_slug: "", url: "", lane: "", reason: "", alert_id: "", started_at: 0, waiting_count: 0, domains: [] });
+              }
+              setCloudflareAlert({ needed: false, ts: 0, alert_id: "", reason: "", proxy_profile: "", lane: "", domain: "", domain_slug: "", url: "", waiting_count: 0, domains: [] });
             }
             if (pausedJobs.length > 0) {
               pausedJobs.forEach((pj) => {
@@ -27067,14 +28030,14 @@ ${notif.Message || ""}`.trim();
           const sameLane = !jobObj.job_id && jobObj.lane && j.lane === jobObj.lane;
           if (!sameId && !sameLane) return j;
           matched = true;
-          const mergedCompleted = Math.max(safeNum(j.completed, 0), safeNum(jobObj.completed, 0));
-          const mergedTotal = Math.max(safeNum(j.total, 0), safeNum(jobObj.total, 0));
+          const mergedCompleted = Math.max(safeNum2(j.completed, 0), safeNum2(jobObj.completed, 0));
+          const mergedTotal = Math.max(safeNum2(j.total, 0), safeNum2(jobObj.total, 0));
           const isResumedSameJob = jobObj.job_id && j.job_id === jobObj.job_id;
           return {
             ...j,
             ...jobObj,
-            completed: isResumedSameJob ? mergedCompleted : safeNum(jobObj.completed, 0),
-            total: isResumedSameJob ? mergedTotal : safeNum(jobObj.total, 0)
+            completed: isResumedSameJob ? mergedCompleted : safeNum2(jobObj.completed, 0),
+            total: isResumedSameJob ? mergedTotal : safeNum2(jobObj.total, 0)
           };
         });
         if (!matched) nextJobs.unshift(jobObj);
@@ -27682,8 +28645,8 @@ ${notif.Message || ""}`.trim();
             if (holdLow.includes("personal collection") || holdLow === "pc" || stLow.includes("pc")) pcCount += 1;
             else forSaleCount += 1;
           }
-          const rVal = safeNum(m.Raw_Price, 0);
-          const sVal = safeNum(m.Rec_Sale_Price, rVal);
+          const rVal = safeNum2(m.Raw_Price, 0);
+          const sVal = safeNum2(m.Rec_Sale_Price, rVal);
           totalRawVal += rVal;
           if (stLow !== "sold") totalSaleVal += sVal;
         });
@@ -27881,18 +28844,18 @@ ${notif.Message || ""}`.trim();
       return filteredInventory.slice((safeInvP - 1) * effInvSize, safeInvP * effInvSize);
     }, [filteredInventory, invPage, invPageSize]);
     const financialSummary = useMemo(() => {
-      const totalExpenses = expensesLedger.reduce((acc, r) => acc + safeNum(r.Cost, 0), 0);
-      const cogsBoxes = expensesLedger.filter((r) => /box|pack|case|cogs|single/i.test(String(r.Category || ""))).reduce((acc, r) => acc + safeNum(r.Cost, 0), 0);
-      const grossSales = soldCards.reduce((acc, r) => acc + safeNum(r.Sale_Price, 0), 0);
-      const shipCollected = soldCards.reduce((acc, r) => acc + safeNum(r.Shipping_Collected, 0), 0);
-      const totalFees = soldCards.reduce((acc, r) => acc + safeNum(r.Marketplace_Fees, 0), 0);
-      const sellerPaidShipTotal = soldCards.reduce((acc, r) => acc + (String(r.Seller_Paid_Shipping).toLowerCase() === "true" ? safeNum(r.Shipping_Cost, 0) : 0), 0);
+      const totalExpenses = expensesLedger.reduce((acc, r) => acc + safeNum2(r.Cost, 0), 0);
+      const cogsBoxes = expensesLedger.filter((r) => /box|pack|case|cogs|single/i.test(String(r.Category || ""))).reduce((acc, r) => acc + safeNum2(r.Cost, 0), 0);
+      const grossSales = soldCards.reduce((acc, r) => acc + safeNum2(r.Sale_Price, 0), 0);
+      const shipCollected = soldCards.reduce((acc, r) => acc + safeNum2(r.Shipping_Collected, 0), 0);
+      const totalFees = soldCards.reduce((acc, r) => acc + safeNum2(r.Marketplace_Fees, 0), 0);
+      const sellerPaidShipTotal = soldCards.reduce((acc, r) => acc + (String(r.Seller_Paid_Shipping).toLowerCase() === "true" ? safeNum2(r.Shipping_Cost, 0) : 0), 0);
       const totalRevenue = grossSales + shipCollected;
       const netProfit = totalRevenue - totalFees - sellerPaidShipTotal - totalExpenses;
       const inStock = inventory.filter((c) => c.Status !== "Sold");
-      const totalRawVal = inStock.reduce((acc, c) => acc + safeNum(c.Raw_Price, 0), 0);
-      const totalRecVal = inStock.reduce((acc, c) => acc + safeNum(c.Rec_Sale_Price, safeNum(c.Raw_Price, 0)), 0);
-      const totalOptimalEv = inStock.reduce((acc, c) => acc + Math.max(safeNum(c.Raw_Price, 0), safeNum(c.EV_PSA, 0), safeNum(c.EV_BGS, 0)), 0);
+      const totalRawVal = inStock.reduce((acc, c) => acc + safeNum2(c.Raw_Price, 0), 0);
+      const totalRecVal = inStock.reduce((acc, c) => acc + safeNum2(c.Rec_Sale_Price, safeNum2(c.Raw_Price, 0)), 0);
+      const totalOptimalEv = inStock.reduce((acc, c) => acc + Math.max(safeNum2(c.Raw_Price, 0), safeNum2(c.EV_PSA, 0), safeNum2(c.EV_BGS, 0)), 0);
       const avgSalePrice = soldCards.length > 0 ? grossSales / soldCards.length : 0;
       const unitCostBasis = totalExpenses / Math.max(1, inStock.length);
       return {
@@ -27916,7 +28879,7 @@ ${notif.Message || ""}`.trim();
       const pickBest = (list) => {
         const open = (list || []).filter((t) => String(t.status).toLowerCase() === "open");
         const pool = open.length > 0 ? open : list || [];
-        return [...pool].sort((a, b) => safeNum(a.price, 999) - safeNum(b.price, 999))[0] || null;
+        return [...pool].sort((a, b) => safeNum2(a.price, 999) - safeNum2(b.price, 999))[0] || null;
       };
       return { PSA: pickBest(marketData.tiers?.PSA), BGS: pickBest(marketData.tiers?.BGS) };
     }, [marketData.tiers]);
@@ -27938,12 +28901,12 @@ ${notif.Message || ""}`.trim();
       setInventoryDirty2(true);
     }, []);
     const computeRecommendedPriceForRow = (row) => {
-      const raw = safeNum(row.Raw_Price, 1);
-      const minP = safeNum(row.Min_Sale_Price, safeNum(pricingStrategy.global_min_price_floor, 1.49));
+      const raw = safeNum2(row.Raw_Price, 1);
+      const minP = safeNum2(row.Min_Sale_Price, safeNum2(pricingStrategy.global_min_price_floor, 1.49));
       const isOffer = String(row.Hold_Tag || "").includes("Offer");
-      let pct = isOffer ? Math.max(safeNum(pricingStrategy.market_markup_pct, 50), safeNum(pricingStrategy.make_offer_markup_pct, 75)) : safeNum(pricingStrategy.market_markup_pct, 50);
-      if (row["Print Run"] || row.Subset && row.Subset !== "Base") pct += safeNum(pricingStrategy.rookie_serial_bonus_pct, 15);
-      if (Math.max(safeNum(row.Est_PSA, 0), safeNum(row.Est_BGS, 0)) >= 9.5) pct += safeNum(pricingStrategy.gem_mint_pregrade_bonus_pct, 20);
+      let pct = isOffer ? Math.max(safeNum2(pricingStrategy.market_markup_pct, 50), safeNum2(pricingStrategy.make_offer_markup_pct, 75)) : safeNum2(pricingStrategy.market_markup_pct, 50);
+      if (row["Print Run"] || row.Subset && row.Subset !== "Base") pct += safeNum2(pricingStrategy.rookie_serial_bonus_pct, 15);
+      if (Math.max(safeNum2(row.Est_PSA, 0), safeNum2(row.Est_BGS, 0)) >= 9.5) pct += safeNum2(pricingStrategy.gem_mint_pregrade_bonus_pct, 20);
       return Math.max(minP, raw * (1 + pct / 100)).toFixed(2);
     };
     const autoAssignRecPrice = (targetSkus = null) => {
@@ -28548,7 +29511,35 @@ ${notif.Message || ""}`.trim();
         },
         /* @__PURE__ */ React.createElement("span", null, "\u{1F3CF} Batting Order & Pipeline"),
         (monitorStagingState.scoped_batches?.length || 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.2 rounded-full bg-slate-900 border border-cyan-500/50 text-[10px] font-mono text-cyan-200" }, monitorStagingState.scoped_batches.length)
-      ))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement(
+      ))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, idleGovStatus && (() => {
+        const pendingTasks = Array.isArray(idleGovStatus.pending_micro_tasks) ? idleGovStatus.pending_micro_tasks : [];
+        const pendingCount = pendingTasks.length;
+        const firstTaskId = typeof pendingTasks[0] === "string" ? pendingTasks[0] : pendingTasks[0]?.task_id || pendingTasks[0]?.id || "";
+        const stLow = String(idleGovStatus.state || "").toLowerCase();
+        const pillTone = stLow.includes("running") || idleGovStatus.active_micro_task ? "bg-emerald-950/85 border-emerald-500/70 text-emerald-200" : stLow.includes("yield") || idleGovStatus.foreground_busy ? "bg-amber-950/85 border-amber-500/70 text-amber-200" : stLow.includes("cooldown") || stLow.includes("active") ? "bg-sky-950/85 border-sky-600/70 text-sky-200" : "bg-slate-900 border-slate-700 text-slate-300";
+        return /* @__PURE__ */ React.createElement(
+          "div",
+          {
+            "data-testid": "idle-governor-pill",
+            className: `flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-semibold ${pillTone}`,
+            title: idleGovStatus.active_micro_task ? `Active: ${idleGovStatus.active_micro_task}` : "Idle Governor background micro-task status"
+          },
+          /* @__PURE__ */ React.createElement("span", null, "\u23F3"),
+          /* @__PURE__ */ React.createElement("span", { className: "truncate max-w-[230px]" }, idleGovStatus.state_label || idleGovStatus.state || "Idle Governor"),
+          /* @__PURE__ */ React.createElement("span", { className: "px-1.5 py-0.2 rounded-full bg-slate-950/80 border border-slate-700 font-mono text-[10px]" }, pendingCount, " queued"),
+          pendingCount > 0 && idleGovStatus.manual_override_available !== false && /* @__PURE__ */ React.createElement(
+            "button",
+            {
+              type: "button",
+              disabled: idleGovRunBusy,
+              onClick: () => handleIdleGovRunNow(firstTaskId),
+              className: "px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[10px] font-bold",
+              title: "Override cooldown and run the next queued idle micro-task now"
+            },
+            idleGovRunBusy ? "\u23F3..." : "\u25B6 Run Now"
+          )
+        );
+      })(), /* @__PURE__ */ React.createElement(
         "button",
         {
           type: "button",
@@ -28590,36 +29581,7 @@ ${notif.Message || ""}`.trim();
           className: "w-7 h-7 rounded-lg bg-slate-800 hover:bg-rose-700 text-slate-300 hover:text-white border border-slate-700 flex items-center justify-center text-xs"
         },
         "\u2716"
-      ))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-1.5" }, /* @__PURE__ */ React.createElement("button", { onClick: clearSelectedLaneLog, title: "Clear displayed log stream", className: "py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-[11px] font-semibold" }, "\u{1F9F9} Clear"), /* @__PURE__ */ React.createElement("button", { onClick: () => setInvertTerminalLogs(!invertTerminalLogs), title: "Toggle newest-top or oldest-top log order", className: "py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold" }, invertTerminalLogs ? "\u2B07\uFE0F Newest" : "\u2B06\uFE0F Oldest"), /* @__PURE__ */ React.createElement("button", { onClick: openLogsFolder, title: `Open ${STORAGE_ROOT}\\Logs\\ in File Explorer`, className: "py-1.5 px-2 rounded-lg bg-sky-900/80 hover:bg-sky-700 text-sky-200 border border-sky-700 text-[11px] font-bold" }, "\u{1F4C2} View Logs"))), (() => {
-        const activeCfAlertKey = getCloudflareAlertKey(cloudflareAlert);
-        const showCfBanner = Boolean(
-          cloudflareAlert && cloudflareAlert.needed && activeCfAlertKey && !_dismissedCloudflareAlertKeys.has(activeCfAlertKey) && dismissedCfAlertKey !== activeCfAlertKey
-        );
-        if (!showCfBanner) return null;
-        return /* @__PURE__ */ React.createElement("div", { className: "px-3 py-2 rounded-xl bg-amber-950/90 border border-amber-400/80 text-amber-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shadow-lg animate-pulse shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-amber-300 mr-1.5" }, "\u{1F514} CLOUDFLARE ACTION REQUIRED:"), /* @__PURE__ */ React.createElement("span", { className: "break-words" }, cloudflareAlert.reason || "Complete manual Cloudflare verification in the browser window, then resume."), cloudflareAlert.proxy_profile && /* @__PURE__ */ React.createElement("span", { className: "ml-2 px-1.5 py-0.5 rounded bg-slate-950/90 border border-amber-500/60 font-mono text-[10px] text-amber-200" }, "\u{1F310} ", cloudflareAlert.proxy_profile)), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement(
-          "button",
-          {
-            type: "button",
-            onClick: () => playCloudflareAlertChime(),
-            title: "Replay alert chime",
-            className: "px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0"
-          },
-          "\u{1F514} Replay"
-        ), /* @__PURE__ */ React.createElement(
-          "button",
-          {
-            type: "button",
-            onClick: () => {
-              _dismissedCloudflareAlertKeys.add(activeCfAlertKey);
-              chimedCfAlertKeysRef.current.add(activeCfAlertKey);
-              setDismissedCfAlertKey(activeCfAlertKey);
-            },
-            title: "Silence and dismiss this Cloudflare alert banner while completing verification (future new prompts will still alert)",
-            className: "px-2 py-0.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-amber-500/60 text-amber-200 text-[10px] font-bold shrink-0"
-          },
-          "\u2713 Silence / Acknowledge"
-        )));
-      })(), isMonitorPage && monitorPageTab === "batting_order" ? (() => {
+      ))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-1.5" }, /* @__PURE__ */ React.createElement("button", { onClick: clearSelectedLaneLog, title: "Clear displayed log stream", className: "py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-amber-900/70 text-amber-300 border border-slate-700 text-[11px] font-semibold" }, "\u{1F9F9} Clear"), /* @__PURE__ */ React.createElement("button", { onClick: () => setInvertTerminalLogs(!invertTerminalLogs), title: "Toggle newest-top or oldest-top log order", className: "py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-semibold" }, invertTerminalLogs ? "\u2B07\uFE0F Newest" : "\u2B06\uFE0F Oldest"), /* @__PURE__ */ React.createElement("button", { onClick: openLogsFolder, title: `Open ${STORAGE_ROOT}\\Logs\\ in File Explorer`, className: "py-1.5 px-2 rounded-lg bg-sky-900/80 hover:bg-sky-700 text-sky-200 border border-sky-700 text-[11px] font-bold" }, "\u{1F4C2} View Logs"))), renderUnifiedCfBanner("monitor"), isMonitorPage && monitorPageTab === "batting_order" ? (() => {
         const qSum = monitorStagingState.active_queue_summary || activeQueueSummary || {};
         const scopedList = Array.isArray(monitorStagingState.scoped_batches) ? monitorStagingState.scoped_batches : [];
         const perBatchArr = Array.isArray(qSum.per_batch_progress) ? qSum.per_batch_progress : [];
@@ -28634,9 +29596,9 @@ ${notif.Message || ""}`.trim();
         const s1Worker = qSum.stage1_worker || {};
         const s1LaneKey = s1Worker.lane || "slot_1";
         const s1Lane = liveLanes[s1LaneKey] || {};
-        const s1Cps = safeNum(s1Worker.cards_per_sec ?? s1Lane.cards_per_sec, 0);
-        const s1SecPerCard = s1Cps > 0 ? 1 / s1Cps : safeNum(s1Worker.sec_per_card, 0);
-        const s1Cpm = s1Cps > 0 ? s1Cps * 60 : safeNum(s1Worker.cards_per_min, 0);
+        const s1Cps = safeNum2(s1Worker.cards_per_sec ?? s1Lane.cards_per_sec, 0);
+        const s1SecPerCard = s1Cps > 0 ? 1 / s1Cps : safeNum2(s1Worker.sec_per_card, 0);
+        const s1Cpm = s1Cps > 0 ? s1Cps * 60 : safeNum2(s1Worker.cards_per_min, 0);
         const s1Eta = s1Worker.eta_sec ?? s1Lane.eta_seconds ?? qSum.stage1_eta_sec;
         const s2WorkersRaw = Array.isArray(qSum.stage2_workers) ? qSum.stage2_workers : [];
         const s2Slots = ["slot_polish_1", "slot_polish_2"].map((lk, idx) => {
@@ -28648,8 +29610,8 @@ ${notif.Message || ""}`.trim();
         const s2Active = Number(qSum.stage2_in_progress ?? s2Slots.filter((x) => x.lane.status === "RUNNING" || x.q.status === "RUNNING").length);
         const s2Completed = Number(qSum.stage2_completed ?? 0);
         const s2Total = Number(qSum.stage2_total ?? s2Completed + s2Queued + s2Active);
-        const s2Cps = s2Slots.reduce((acc, x) => acc + safeNum(x.q.cards_per_sec ?? x.lane.cards_per_sec, 0), 0);
-        const s2Cpm = s2Cps > 0 ? s2Cps * 60 : safeNum(qSum.stage2_cards_per_min, 0);
+        const s2Cps = s2Slots.reduce((acc, x) => acc + safeNum2(x.q.cards_per_sec ?? x.lane.cards_per_sec, 0), 0);
+        const s2Cpm = s2Cps > 0 ? s2Cps * 60 : safeNum2(qSum.stage2_cards_per_min, 0);
         const s2Eta = qSum.stage2_eta_sec ?? (s2Cps > 0 && s2Queued + s2Active > 0 ? Math.round((s2Queued + s2Active) / s2Cps) : null);
         const totalT1 = perBatchArr.reduce((a, p) => a + Number(p?.t1_locked || 0), 0);
         const totalT2 = perBatchArr.reduce((a, p) => a + Number(p?.t2_visual || 0), 0);
@@ -28688,7 +29650,7 @@ ${notif.Message || ""}`.trim();
           const isRun = s1Lane.status === "RUNNING" || s1Worker.status === "RUNNING";
           const activeBatch = s1Worker.batch_name || s1Lane.active_set_name || s1Lane.sub_name || "\u2014";
           const curSku = s1Worker.current_sku || s1Lane.current_item || s1Lane.detail || "Idle";
-          const pct = safeNum(s1Worker.percent ?? s1Lane.percent, 0);
+          const pct = safeNum2(s1Worker.percent ?? s1Lane.percent, 0);
           return /* @__PURE__ */ React.createElement("div", { className: `p-3 rounded-xl border space-y-2 ${isRun ? "bg-cyan-950/35 border-cyan-500/60" : "bg-slate-950/80 border-slate-800"}` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs font-extrabold text-cyan-200" }, "\u26A1 Stage-1 GPU ID"), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${isRun ? "bg-emerald-950 text-emerald-300 border border-emerald-500/60" : "bg-slate-900 text-slate-400 border border-slate-700"}` }, isRun ? `\u{1F7E2} ${pct}%` : s1Lane.status || "IDLE")), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] space-y-0.5 font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "text-slate-300 truncate" }, "Batch: ", /* @__PURE__ */ React.createElement("span", { className: "text-white font-bold" }, activeBatch)), /* @__PURE__ */ React.createElement("div", { className: "text-slate-400 truncate" }, "Card/SKU: ", /* @__PURE__ */ React.createElement("span", { className: "text-cyan-200" }, curSku)), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between text-slate-400" }, /* @__PURE__ */ React.createElement("span", null, "Elapsed: ", /* @__PURE__ */ React.createElement(LiveElapsedTimer, { st: s1Lane, className: "text-slate-200 font-semibold" })), /* @__PURE__ */ React.createElement(
             "button",
             {
@@ -28705,7 +29667,7 @@ ${notif.Message || ""}`.trim();
           const isRun = lane.status === "RUNNING" || String(q.status || "").toUpperCase() === "RUNNING";
           const activeBatch = q.batch_name || q.active_batch || lane.batch || lane.batch_name || lane.active_set_name || lane.sub_name || "\u2014";
           const curSku = q.subtitle || (q.current_sku ? `Grading SKU ${q.current_sku}` : "") || lane.subtitle || (lane.current_sku ? `Grading SKU ${lane.current_sku}` : "") || lane.current_item || lane.detail || "Idle";
-          const pct = safeNum(q.percent ?? lane.percent, 0);
+          const pct = safeNum2(q.percent ?? lane.percent, 0);
           return /* @__PURE__ */ React.createElement("div", { key: laneKey, className: `p-3 rounded-xl border space-y-2 ${isRun ? "bg-violet-950/35 border-violet-500/60" : "bg-slate-950/80 border-slate-800"}` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs font-extrabold text-violet-200" }, "\u{1F4D0} Stage-2 CPU Pre-Grade #", idx), /* @__PURE__ */ React.createElement("span", { className: `px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${isRun ? "bg-emerald-950 text-emerald-300 border border-emerald-500/60" : "bg-slate-900 text-slate-400 border border-slate-700"}` }, isRun ? `\u{1F7E2} ${pct}%` : lane.status || "IDLE")), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] space-y-0.5 font-mono" }, /* @__PURE__ */ React.createElement("div", { className: "text-slate-300 truncate" }, "Batch: ", /* @__PURE__ */ React.createElement("span", { className: "text-white font-bold" }, activeBatch)), /* @__PURE__ */ React.createElement("div", { className: "text-slate-400 truncate" }, "Card/SKU: ", /* @__PURE__ */ React.createElement("span", { className: "text-violet-200" }, curSku)), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between text-slate-400" }, /* @__PURE__ */ React.createElement("span", null, "Elapsed: ", /* @__PURE__ */ React.createElement(LiveElapsedTimer, { st: lane, className: "text-slate-200 font-semibold" })), /* @__PURE__ */ React.createElement(
             "button",
             {
@@ -28901,10 +29863,10 @@ ${notif.Message || ""}`.trim();
           const isActiveOrPaused = isRun || isPaused;
           const isPrimaryRun = isRun && lk === primaryRunningKey;
           const isSel = selectedMonitorLane === lk;
-          const hasSub = isActiveOrPaused && safeNum(st.sub_total, 0) > 0;
-          const hasCards = safeNum(st.total_cards, 0) > 0;
-          const hasSubsets = safeNum(st.total_subsets, 0) > 0;
-          const cpsVal = safeNum(st.cards_per_sec, 0);
+          const hasSub = isActiveOrPaused && safeNum2(st.sub_total, 0) > 0;
+          const hasCards = safeNum2(st.total_cards, 0) > 0;
+          const hasSubsets = safeNum2(st.total_subsets, 0) > 0;
+          const cpsVal = safeNum2(st.cards_per_sec, 0);
           const speedBadge = cpsVal >= 1 ? `${cpsVal.toFixed(1)} cards/s` : cpsVal > 0 ? `${(cpsVal * 60).toFixed(1)} cards/min` : "";
           const hasRealTitle = Boolean(st.process_name || st.title && !String(st.title).endsWith(": Idle"));
           const procIcon = (isActiveOrPaused || hasRealTitle) && st.job_icon ? st.job_icon : meta.icon;
@@ -29086,9 +30048,9 @@ ${notif.Message || ""}`.trim();
           const isSel = selectedMonitorLane === tid;
           const isBgTask = Boolean(t.is_background);
           const triggerLbl = t.trigger === "scheduled" ? "Scheduled" : t.trigger === "manual" ? "Manual" : "";
-          const tot = safeNum(t.total, 0);
-          const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
-          const pct = t.percent != null ? safeNum(t.percent, 0) : tot > 0 ? Math.min(100, Math.round(proc / tot * 100)) : 0;
+          const tot = safeNum2(t.total, 0);
+          const proc = safeNum2(t.processed != null ? t.processed : t.current, 0);
+          const pct = t.percent != null ? safeNum2(t.percent, 0) : tot > 0 ? Math.min(100, Math.round(proc / tot * 100)) : 0;
           const isPausedInline = t.status === "PAUSED";
           const elapsedSec = getLaneElapsedSec(t);
           const curLabel = t.current_set || t.current_item || t.detail || "";
@@ -29236,8 +30198,8 @@ ${notif.Message || ""}`.trim();
       })(), Array.isArray(resumableCheckpoints) && resumableCheckpoints.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "p-2.5 rounded-xl bg-amber-950/35 border border-amber-500/45 space-y-2 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2 text-[11px]" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-amber-200 uppercase tracking-wide" }, "\u{1F4BE} Resumable Checkpoints (", resumableCheckpoints.length, ")"), /* @__PURE__ */ React.createElement("span", { className: "text-[10px] text-amber-300/80" }, "One-click resume skips completed items")), /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5 max-h-40 overflow-y-auto pr-0.5" }, resumableCheckpoints.map((cp) => {
         const cpId = cp.checkpoint_id;
         const prog = cp.progress || {};
-        const doneN = safeNum(prog.done, 0);
-        const totN = safeNum(prog.total, 0);
+        const doneN = safeNum2(prog.done, 0);
+        const totN = safeNum2(prog.total, 0);
         const pctN = totN > 0 ? Math.min(100, Math.round(doneN / totN * 100)) : 0;
         const busyState = checkpointActionBusy[cpId];
         const reasonLabel = cp.reason === "cloudflare_paused" ? "\u{1F514} CF Paused" : cp.reason === "paused" ? "\u23F8\uFE0F Paused" : "\u23F9\uFE0F Stopped";
@@ -29722,9 +30684,9 @@ ${notif.Message || ""}`.trim();
       const jStatus = String(activeLiveJob.status || "").toLowerCase();
       const isJobPaused = jStatus === "paused";
       const isJobRunning = jStatus === "running";
-      const jComp = safeNum(activeLiveJob.completed, 0);
-      const jTot = safeNum(activeLiveJob.total, 0);
-      const jPct = activeLiveJob.percent != null ? Math.min(100, Math.max(0, safeNum(activeLiveJob.percent, 0))) : jTot > 0 ? Math.min(100, Math.round(jComp / jTot * 100)) : 0;
+      const jComp = safeNum2(activeLiveJob.completed, 0);
+      const jTot = safeNum2(activeLiveJob.total, 0);
+      const jPct = activeLiveJob.percent != null ? Math.min(100, Math.max(0, safeNum2(activeLiveJob.percent, 0))) : jTot > 0 ? Math.min(100, Math.round(jComp / jTot * 100)) : 0;
       return /* @__PURE__ */ React.createElement(
         "div",
         {
@@ -29874,9 +30836,9 @@ ${notif.Message || ""}`.trim();
         const isPausedInlineTop = stU === "PAUSED";
         const isRunningInlineTop = stU === "RUNNING" || stU === "STARTING";
         const elapsedSec = getLaneElapsedSec(t);
-        const tot = safeNum(t.total, 0);
-        const proc = safeNum(t.processed != null ? t.processed : t.current, 0);
-        const pct = t.percent != null ? safeNum(t.percent, 0) : tot > 0 ? Math.min(100, Math.round(proc / tot * 100)) : 0;
+        const tot = safeNum2(t.total, 0);
+        const proc = safeNum2(t.processed != null ? t.processed : t.current, 0);
+        const pct = t.percent != null ? safeNum2(t.percent, 0) : tot > 0 ? Math.min(100, Math.round(proc / tot * 100)) : 0;
         return /* @__PURE__ */ React.createElement(
           "div",
           {
@@ -29939,7 +30901,7 @@ ${notif.Message || ""}`.trim();
         const isPrim = isRun && lk === primaryRunningKey;
         const bIcon = isPausedTop ? "\u23F8\uFE0F" : st.job_icon || meta.icon;
         const bTitle = st.process_name || st.title || meta.shortName;
-        const tip = `${bTitle}: ${isPausedTop ? "PAUSED" : `${st.percent || 0}%`}${safeNum(st.total_cards, 0) > 0 ? ` (${Number(st.completed_cards || 0).toLocaleString()}/${Number(st.total_cards).toLocaleString()} Cards)` : ""}${st.sub_name ? ` | ${st.sub_name} (${Number(st.sub_current || 0).toLocaleString()}/${Number(st.sub_total).toLocaleString()})` : ""} | Elapsed ${fmtEta(getLaneElapsedSec(st))} | ETA ${fmtEta(st.eta_seconds)}`;
+        const tip = `${bTitle}: ${isPausedTop ? "PAUSED" : `${st.percent || 0}%`}${safeNum2(st.total_cards, 0) > 0 ? ` (${Number(st.completed_cards || 0).toLocaleString()}/${Number(st.total_cards).toLocaleString()} Cards)` : ""}${st.sub_name ? ` | ${st.sub_name} (${Number(st.sub_current || 0).toLocaleString()}/${Number(st.sub_total).toLocaleString()})` : ""} | Elapsed ${fmtEta(getLaneElapsedSec(st))} | ETA ${fmtEta(st.eta_seconds)}`;
         return /* @__PURE__ */ React.createElement(
           "div",
           {
@@ -30029,12 +30991,24 @@ ${notif.Message || ""}`.trim();
     ), /* @__PURE__ */ React.createElement(CleanShutdownButton, { pushNotification, compact: true }), /* @__PURE__ */ React.createElement("div", { ref: notifContainerRef }, /* @__PURE__ */ React.createElement(
       "button",
       {
-        onClick: () => setShowNotifPopup(!showNotifPopup),
+        onClick: () => {
+          const nextOpen = !showNotifPopup;
+          setShowNotifPopup(nextOpen);
+          if (nextOpen) {
+            setReadNotifIds((prev) => {
+              const next = new Set(prev);
+              notifications.forEach((n) => {
+                if (isBellUnreadWorthy(n) && n.Notification_ID) next.add(n.Notification_ID);
+              });
+              return next;
+            });
+          }
+        },
         className: "relative w-10 h-10 rounded-2xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-lg flex items-center justify-center shadow transition hover:scale-105",
-        title: "Notifications"
+        title: unreadBellCount > 0 ? `${unreadBellCount} unread error/high-importance alert(s)` : "Notifications"
       },
       "\u{1F514}",
-      notifications.length > 0 && /* @__PURE__ */ React.createElement("span", { className: "absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center" }, notifications.length > 99 ? "99+" : notifications.length)
+      unreadBellCount > 0 && /* @__PURE__ */ React.createElement("span", { "data-testid": "notif-bell-unread-badge", className: "absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center" }, unreadBellCount > 99 ? "99+" : unreadBellCount)
     ), /* @__PURE__ */ React.createElement(
       FloatingPortalPopover,
       {
@@ -30131,7 +31105,7 @@ ${notif.Message || ""}`.trim();
         className: `w-10 h-10 rounded-2xl border text-lg flex items-center justify-center shadow transition hover:scale-105 shrink-0 ${activePage === "general_settings" ? `${skin.accentActive} ring-1 ring-white/30` : "bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-200"}`
       },
       "\u2699\uFE0F"
-    ))), !prewarmDismissed && !prewarmStatus?.done && Number(prewarmStatus?.percent || 0) < 100 && String(prewarmStatus?.status || "").toLowerCase() === "warming" && (() => {
+    ))), activePage !== "live_monitor" && !showMonitor && renderUnifiedCfBanner("global"), !prewarmDismissed && !prewarmStatus?.done && Number(prewarmStatus?.percent || 0) < 100 && String(prewarmStatus?.status || "").toLowerCase() === "warming" && (() => {
       const pwSteps = prewarmStatus?.steps || {};
       const pwPct = Math.min(100, Math.max(0, Number(prewarmStatus?.percent || 0)));
       const stepItems = [
@@ -30331,9 +31305,12 @@ ${notif.Message || ""}`.trim();
         ref: mainScrollRef,
         className: `tabulas-main flex-1 flex flex-col min-w-0 min-h-0 ${activePage === "inventory_editor" && invEditorMode === "deep_dive" || activePage === "batch_deep_dive" || activePage === "grading_inspector" && inspectorMode === "deep_dive" || activePage === "scan_ingestion" || activePage === "inventory" ? "tabulas-main-fixed overflow-hidden p-2.5 gap-2" : "overflow-y-auto p-4 gap-4"}`
       },
-      /* @__PURE__ */ React.createElement(TabulasErrorBoundary, { resetKey: `${activePage}-${activeBatchName}-${deepDiveIdx}`, onReset: () => setActivePage("dashboard") }, activePage === "dashboard" && (() => {
+      /* @__PURE__ */ React.createElement(TabulasErrorBoundary, { resetKey: `${activePage}-${settingsCategory}-${activeBatchName}-${deepDiveIdx}`, onReset: () => {
+        setSettingsCategory("general");
+        setActivePage("dashboard");
+      } }, activePage === "dashboard" && (() => {
         const inStockCards = inventory.filter((c) => String(c.Status || "").trim().toLowerCase() !== "sold");
-        const cardOptVal = (c) => Math.max(safeNum(c.Raw_Price, 0), safeNum(c.EV_PSA, 0), safeNum(c.EV_BGS, 0));
+        const cardOptVal = (c) => Math.max(safeNum2(c.Raw_Price, 0), safeNum2(c.EV_PSA, 0), safeNum2(c.EV_BGS, 0));
         const pcCount = inStockCards.filter((c) => {
           const ht = String(c.Hold_Tag || "").toLowerCase();
           const st = String(c.Status || "").toLowerCase();
@@ -30343,7 +31320,7 @@ ${notif.Message || ""}`.trim();
         const avgCardVal = inStockCards.length > 0 ? financialSummary.totalOptimalEv / inStockCards.length : 0;
         const hasDashSummary = Boolean(dashboardSummary && dashboardSummary.generatedAt);
         const dashGradingCount = hasDashSummary ? Number(dashboardSummary.gradingCandidatesCount || 0) : allGradingCandidates.length;
-        const dashGradingUpside = hasDashSummary ? safeNum(dashboardSummary.gradingUpsideTotal, 0) : allGradingCandidates.reduce((a, c) => a + Math.max(0, safeNum(c.Max_Net_Gain, 0)), 0);
+        const dashGradingUpside = hasDashSummary ? safeNum2(dashboardSummary.gradingUpsideTotal, 0) : allGradingCandidates.reduce((a, c) => a + Math.max(0, safeNum2(c.Max_Net_Gain, 0)), 0);
         const dashUnprintedCount = hasDashSummary ? Number(dashboardSummary.unprintedLabelsCount || 0) : inventory.filter((c) => String(c.Label_Printed || "").trim().toLowerCase() !== "true").length;
         const dashMissingDraftsCount = hasDashSummary ? Number(dashboardSummary.sellableMissingDraftsCount || 0) : 0;
         const neverScrapedSets = Array.isArray(dashboardSummary?.neverScrapedSets) ? dashboardSummary.neverScrapedSets : [];
@@ -30379,7 +31356,7 @@ ${notif.Message || ""}`.trim();
         const histPts = (marketData.history || []).slice(-20);
         const latestHist = histPts.length > 0 ? histPts[histPts.length - 1] : null;
         const prevHist = histPts.length > 1 ? histPts[histPts.length - 2] : null;
-        const histDeltaEv = latestHist && prevHist ? safeNum(latestHist.Total_Optimal_EV, 0) - safeNum(prevHist.Total_Optimal_EV, 0) : null;
+        const histDeltaEv = latestHist && prevHist ? safeNum2(latestHist.Total_Optimal_EV, 0) - safeNum2(prevHist.Total_Optimal_EV, 0) : null;
         const { ordered: dashOrderedLanes } = getOrderedLanes();
         const runningDashLanes = dashOrderedLanes.filter(([lk]) => {
           const st = liveLanes[lk] || {};
@@ -30387,7 +31364,8 @@ ${notif.Message || ""}`.trim();
         });
         const incomingPdfTotal = incomingScans.reduce((a, b) => a + Number(b.cardCount !== void 0 ? b.cardCount : b.pdfCount || 0), 0);
         const incomingOrphanTotal = incomingScans.reduce((a, b) => a + Number(b.orphanCount || 0), 0);
-        const alertCount = (marketData.alerts || []).length;
+        const alertBreakdown = marketData.alertBreakdown && typeof marketData.alertBreakdown === "object" ? marketData.alertBreakdown : null;
+        const alertCount = alertBreakdown && Number.isFinite(Number(alertBreakdown.total)) ? Number(alertBreakdown.total) : (marketData.alerts || []).length;
         const autoTasks = [];
         if (Number(updaterInfo.pending_count || 0) > 0) {
           autoTasks.push({
@@ -30441,13 +31419,24 @@ ${notif.Message || ""}`.trim();
           });
         });
         if (alertCount > 0) {
+          const bdParts = [];
+          if (alertBreakdown) {
+            const gOpp = Number(alertBreakdown.grading_opportunities ?? alertBreakdown.gradingOpportunities ?? 0);
+            const nRev = Number(alertBreakdown.needs_revalue ?? alertBreakdown.needsRevalue ?? 0);
+            const pAnom = Number(alertBreakdown.pricing_anomalies ?? alertBreakdown.pricingAnomalies ?? 0);
+            const pSpikes = Number(alertBreakdown.price_spikes ?? alertBreakdown.priceSpikes ?? 0);
+            if (gOpp > 0) bdParts.push(`${gOpp.toLocaleString()} grading opp`);
+            if (nRev > 0) bdParts.push(`${nRev.toLocaleString()} needs revalue`);
+            if (pAnom > 0) bdParts.push(`${pAnom.toLocaleString()} pricing anomaly`);
+            if (pSpikes > 0) bdParts.push(`${pSpikes.toLocaleString()} price spike`);
+          }
           autoTasks.push({
             id: "market_alerts",
             priority: "urgent",
             priorityOrder: 4,
             icon: "\u{1F514}",
             title: `Market Price & Grading Alerts (${alertCount.toLocaleString()})`,
-            detail: "Price spikes or new profitable grading opportunities detected in your portfolio.",
+            detail: bdParts.length > 0 ? bdParts.join(" \u2022 ") : "Price spikes or new profitable grading opportunities detected in your portfolio.",
             primaryLabel: "View Alerts",
             onPrimary: () => setActivePage("grading_engine")
           });
@@ -30730,17 +31719,17 @@ ${notif.Message || ""}`.trim();
           },
           "View Trends \u2192"
         )), histPts.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-400 py-6 text-center bg-slate-950/60 rounded-xl border border-slate-800/80" }, "No valuation snapshots yet \u2014 run a Market Refresh to start plotting portfolio trends.") : (() => {
-          const rawMax = Math.max(10, ...histPts.map((h) => Math.max(safeNum(h.Total_Raw_Value), safeNum(h.Total_Optimal_EV))));
+          const rawMax = Math.max(10, ...histPts.map((h) => Math.max(safeNum2(h.Total_Raw_Value), safeNum2(h.Total_Optimal_EV))));
           const maxV = Math.ceil(rawMax * 1.12);
           const W = 420, H = 112, padL = 8, padR = 8, padT = 10, padB = 18;
           const plotW = W - padL - padR;
           const plotH = H - padT - padB;
           const toX = (i) => histPts.length === 1 ? padL + plotW * 0.5 : padL + i / (histPts.length - 1) * plotW;
           const toY = (v) => padT + plotH - Math.max(0, v) / maxV * plotH;
-          const evLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum(h.Total_Optimal_EV))}`).join(" ");
-          const rawLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum(h.Total_Raw_Value))}`).join(" ");
+          const evLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum2(h.Total_Optimal_EV))}`).join(" ");
+          const rawLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum2(h.Total_Raw_Value))}`).join(" ");
           const areaPoly = histPts.length >= 2 ? `${toX(0)},${padT + plotH} ${evLine} ${toX(histPts.length - 1)},${padT + plotH}` : "";
-          return /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-28 bg-slate-950/90 rounded-xl border border-slate-800" }, /* @__PURE__ */ React.createElement("defs", null, /* @__PURE__ */ React.createElement("linearGradient", { id: "dashEvGrad", x1: "0", y1: "0", x2: "0", y2: "1" }, /* @__PURE__ */ React.createElement("stop", { offset: "0%", stopColor: "#10b981", stopOpacity: "0.32" }), /* @__PURE__ */ React.createElement("stop", { offset: "100%", stopColor: "#10b981", stopOpacity: "0.02" }))), areaPoly && /* @__PURE__ */ React.createElement("polygon", { fill: "url(#dashEvGrad)", points: areaPoly }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#38bdf8", strokeWidth: "1.8", strokeDasharray: "3 2", points: rawLine }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#10b981", strokeWidth: "2.4", points: evLine }), histPts.map((h, i) => /* @__PURE__ */ React.createElement("circle", { key: i, cx: toX(i), cy: toY(safeNum(h.Total_Optimal_EV)), r: "2.8", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Optimal EV: ${fmtCurrency(h.Total_Optimal_EV)} | Raw: ${fmtCurrency(h.Total_Raw_Value)}`))), /* @__PURE__ */ React.createElement("text", { x: padL + 2, y: H - 4, fill: "#64748b", fontSize: "9.5", fontFamily: "monospace" }, String(histPts[0]?.Date || "").slice(0, 10)), /* @__PURE__ */ React.createElement("text", { x: W - padR - 2, y: H - 4, textAnchor: "end", fill: "#64748b", fontSize: "9.5", fontFamily: "monospace" }, String(histPts[histPts.length - 1]?.Date || "").slice(0, 10))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between text-[10.5px] text-slate-400" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-emerald-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2 h-2 rounded-full bg-emerald-400" }), "Optimal EV"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-sky-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2 h-2 rounded-full bg-sky-400" }), "Raw Value")), /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, histPts.length, " snapshot", histPts.length === 1 ? "" : "s")));
+          return /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-28 bg-slate-950/90 rounded-xl border border-slate-800" }, /* @__PURE__ */ React.createElement("defs", null, /* @__PURE__ */ React.createElement("linearGradient", { id: "dashEvGrad", x1: "0", y1: "0", x2: "0", y2: "1" }, /* @__PURE__ */ React.createElement("stop", { offset: "0%", stopColor: "#10b981", stopOpacity: "0.32" }), /* @__PURE__ */ React.createElement("stop", { offset: "100%", stopColor: "#10b981", stopOpacity: "0.02" }))), areaPoly && /* @__PURE__ */ React.createElement("polygon", { fill: "url(#dashEvGrad)", points: areaPoly }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#38bdf8", strokeWidth: "1.8", strokeDasharray: "3 2", points: rawLine }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#10b981", strokeWidth: "2.4", points: evLine }), histPts.map((h, i) => /* @__PURE__ */ React.createElement("circle", { key: i, cx: toX(i), cy: toY(safeNum2(h.Total_Optimal_EV)), r: "2.8", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Optimal EV: ${fmtCurrency(h.Total_Optimal_EV)} | Raw: ${fmtCurrency(h.Total_Raw_Value)}`))), /* @__PURE__ */ React.createElement("text", { x: padL + 2, y: H - 4, fill: "#64748b", fontSize: "9.5", fontFamily: "monospace" }, String(histPts[0]?.Date || "").slice(0, 10)), /* @__PURE__ */ React.createElement("text", { x: W - padR - 2, y: H - 4, textAnchor: "end", fill: "#64748b", fontSize: "9.5", fontFamily: "monospace" }, String(histPts[histPts.length - 1]?.Date || "").slice(0, 10))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between text-[10.5px] text-slate-400" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-emerald-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2 h-2 rounded-full bg-emerald-400" }), "Optimal EV"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-sky-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2 h-2 rounded-full bg-sky-400" }), "Raw Value")), /* @__PURE__ */ React.createElement("span", { className: "font-mono" }, histPts.length, " snapshot", histPts.length === 1 ? "" : "s")));
         })()), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-xs font-extrabold uppercase tracking-wider text-white" }, "\u{1F3C6} Top 5 Most Valuable Cards"), /* @__PURE__ */ React.createElement(
           "button",
           {
@@ -30751,8 +31740,8 @@ ${notif.Message || ""}`.trim();
           "Top 10 \u2192"
         )), top5ValuableCards.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-500 py-4 text-center" }, "No in-stock cards in Inventory yet.") : /* @__PURE__ */ React.createElement("div", { className: "space-y-1.5" }, top5ValuableCards.map((c, idx) => {
           const optV = cardOptVal(c);
-          const estPsa = safeNum(c.Est_PSA, 0);
-          const estBgs = safeNum(c.Est_BGS, 0);
+          const estPsa = safeNum2(c.Est_PSA, 0);
+          const estBgs = safeNum2(c.Est_BGS, 0);
           return /* @__PURE__ */ React.createElement(
             "button",
             {
@@ -30807,7 +31796,7 @@ ${notif.Message || ""}`.trim();
         const t1Count = mergedBatchCards.filter((c) => parseCardIdTier(c).code === "T1_LOCK").length;
         const t2Count = mergedBatchCards.filter((c) => parseCardIdTier(c).code === "T2_VISUAL").length;
         const flaggedBatchSkus = mergedBatchCards.filter((c) => String(c.Needs_Review).toLowerCase() === "true").map((c) => c.SKU);
-        const below190Skus = mergedBatchCards.filter((c) => safeNum(c.OCR_Confidence, 0) < 185).map((c) => c.SKU);
+        const below190Skus = mergedBatchCards.filter((c) => safeNum2(c.OCR_Confidence, 0) < 185).map((c) => c.SKU);
         const unknownBatchCards = mergedBatchCards.filter(isUnknownBatchCard);
         const unknownBatchSkus = unknownBatchCards.map((c) => c.SKU);
         const nonBaseBatchSkus = mergedBatchCards.filter((c) => {
@@ -31224,7 +32213,7 @@ ${notif.Message || ""}`.trim();
               parallel_heavy_mode: ingestParallelHeavy,
               auto_split_flatbed: ingestAutoSplitFlatbed,
               enable_cardsight_fallback: ingestCardSightFb,
-              default_raw_price: safeNum(defaultRawPrice, 1),
+              default_raw_price: safeNum2(defaultRawPrice, 1),
               ...extraScopePayload
             })
           }
@@ -31660,7 +32649,7 @@ Click to manually pair Front & Back orphan scans`,
               const isSel = batchSelectedSkuSet.has(c.SKU);
               const isDirty = !!batchDraftEdits[c.SKU];
               const tier = parseCardIdTier(c);
-              const visTipStr = tier.visPct !== null ? `${tier.visPct}% (${safeNum(tier.vis, 0).toFixed(3)})` : "No Reference Image";
+              const visTipStr = tier.visPct !== null ? `${tier.visPct}% (${safeNum2(tier.vis, 0).toFixed(3)})` : "No Reference Image";
               const signalTip = `Batch: ${rowBatch}
 OCR Score: ${tier.ocr}
 Visual Confidence: ${visTipStr}
@@ -31881,7 +32870,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
             return su !== "" && su !== "BASE" && su !== "BASE SET";
           });
         } else if (guidedScopeMode === "below_190") {
-          ddScoped = ddPool.filter((c) => safeNum(c.OCR_Confidence, 0) < 185);
+          ddScoped = ddPool.filter((c) => safeNum2(c.OCR_Confidence, 0) < 185);
         } else if (guidedScopeMode === "all_batch") {
           ddScoped = ddPool;
         }
@@ -32126,7 +33115,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
             return su !== "" && su !== "BASE" && su !== "BASE SET";
           });
         } else if (guidedScopeMode === "below_190") {
-          scopedCards = gPool.filter((c) => safeNum(c.OCR_Confidence, 0) < 185);
+          scopedCards = gPool.filter((c) => safeNum2(c.OCR_Confidence, 0) < 185);
         } else if (guidedScopeMode === "all_batch") {
           scopedCards = gPool;
         }
@@ -32489,7 +33478,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         )), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-6 gap-2" }, /* @__PURE__ */ React.createElement("select", { value: guidedScopeMode, onChange: (e) => {
           setGuidedScopeMode(e.target.value);
           setGuidedPage(1);
-        }, className: "md:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" }, /* @__PURE__ */ React.createElement("option", { value: "selected_or_flagged" }, "Selected / Flagged Cards (", gDefaultScope.length, ")"), /* @__PURE__ */ React.createElement("option", { value: "unknowns_only" }, "\u2753 Unknown Set / Card Only (", unknownGuidedCount, ")"), /* @__PURE__ */ React.createElement("option", { value: "non_base_only" }, "\u2728 Non-Base / Parallels Only (", nonBaseCountAll, ")"), /* @__PURE__ */ React.createElement("option", { value: "below_190" }, "All Cards Below OCR 185 (", gPool.filter((c) => safeNum(c.OCR_Confidence, 0) < 185).length, ")"), /* @__PURE__ */ React.createElement("option", { value: "all_batch" }, "All Cards in View (", gPool.length, ")")), /* @__PURE__ */ React.createElement(
+        }, className: "md:col-span-2 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs" }, /* @__PURE__ */ React.createElement("option", { value: "selected_or_flagged" }, "Selected / Flagged Cards (", gDefaultScope.length, ")"), /* @__PURE__ */ React.createElement("option", { value: "unknowns_only" }, "\u2753 Unknown Set / Card Only (", unknownGuidedCount, ")"), /* @__PURE__ */ React.createElement("option", { value: "non_base_only" }, "\u2728 Non-Base / Parallels Only (", nonBaseCountAll, ")"), /* @__PURE__ */ React.createElement("option", { value: "below_190" }, "All Cards Below OCR 185 (", gPool.filter((c) => safeNum2(c.OCR_Confidence, 0) < 185).length, ")"), /* @__PURE__ */ React.createElement("option", { value: "all_batch" }, "All Cards in View (", gPool.length, ")")), /* @__PURE__ */ React.createElement(
           "input",
           {
             value: guidedSearchQ,
@@ -34587,7 +35576,23 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
           "\u{1F9F9} Review Subset Cleanup (",
           subsetCleanupData.total_diffs ?? 0,
           ")"
-        ))), renderReleaseDateSyncAndVintagePanels(targetScraperQueueMap), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `Build Checklists Only (${scopeLbl})`, "tcdb_checklist_scrape", { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs" }, "\u{1F3DB}\uFE0F Checklists Only (", scopeLbl, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `Download Images Only (${scopeLbl})`, "tcdb_download_all_images", { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) }), className: `py-2.5 px-3 rounded-xl font-bold text-xs ${skin.accentBtn}` }, "\u{1F4E5} Images Only (", scopeLbl, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `Build Checklists + Images Card-by-Card (${scopeLbl})`, "tcdb_checklist_and_images", { target_queue: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-white font-bold text-xs shadow-lg" }, "\u26A1 Checklists + Images (", scopeLbl, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `High-Res R-Tier Upgrade (${scopeLbl})`, "tcdb_upgrade", { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-amber-600/90 hover:bg-amber-500 text-white font-bold text-xs shadow" }, "\u{1F504} High-Res Upgrade (", scopeLbl, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `Missing Backs Audit (${scopeLbl})`, "tcdb_missing_back", { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold" }, "\u{1F50E} Missing Backs (", scopeLbl, ")")), (planPreview || planPreviewLoading) && /* @__PURE__ */ React.createElement("div", { className: "relative p-3 rounded-xl bg-slate-950/90 border border-sky-500/40 space-y-2.5 text-xs overflow-hidden" }, planPreviewLoading && /* @__PURE__ */ React.createElement("div", { className: "absolute inset-0 z-10 bg-slate-950/80 backdrop-blur-[1px] flex items-center justify-center gap-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "inline-block w-4 h-4 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" }), /* @__PURE__ */ React.createElement("span", { className: "text-sky-200 font-bold text-xs" }, "Computing execution plan across tracked sets...")), planPreview && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-sky-300" }, "\u{1F4CB} Execution Preview (", planPreview.total_sets, " set", planPreview.total_sets === 1 ? "" : "s", "):"), [
+        ))), renderReleaseDateSyncAndVintagePanels(targetScraperQueueMap), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2" }, /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            disabled: Boolean(pendingActionKeys.tcdb_checklist_scrape),
+            onClick: () => triggerJob("set_scraper", `Build Checklists Only (${scopeLbl})`, "tcdb_checklist_scrape", { selected_tcdb_sets: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) }),
+            className: "py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs"
+          },
+          pendingActionKeys.tcdb_checklist_scrape ? "\u23F3 Starting Checklists..." : `\u{1F3DB}\uFE0F Checklists Only (${scopeLbl})`
+        ), /* @__PURE__ */ React.createElement(
+          "button",
+          {
+            disabled: Boolean(pendingActionKeys.tcdb_download_all_images),
+            onClick: () => triggerJob("set_scraper", `Download Images Only (${scopeLbl})`, "tcdb_download_all_images", { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) }),
+            className: `py-2.5 px-3 rounded-xl font-bold text-xs disabled:opacity-50 ${skin.accentBtn}`
+          },
+          pendingActionKeys.tcdb_download_all_images ? "\u23F3 Starting Images..." : `\u{1F4E5} Images Only (${scopeLbl})`
+        ), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `Build Checklists + Images Card-by-Card (${scopeLbl})`, "tcdb_checklist_and_images", { target_queue: targetScraperQueueMap, clean_slate_reset: cleanSlateChecklists, incremental: !forceFullReverify, force_refresh: forceFullReverify, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-white font-bold text-xs shadow-lg" }, "\u26A1 Checklists + Images (", scopeLbl, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `High-Res R-Tier Upgrade (${scopeLbl})`, "tcdb_upgrade", { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-amber-600/90 hover:bg-amber-500 text-white font-bold text-xs shadow" }, "\u{1F504} High-Res Upgrade (", scopeLbl, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => triggerJob("set_scraper", `Missing Backs Audit (${scopeLbl})`, "tcdb_missing_back", { target_queue: targetScraperQueueMap, estimated_total: Math.max(1, targetCount) }), className: "py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold" }, "\u{1F50E} Missing Backs (", scopeLbl, ")")), (planPreview || planPreviewLoading) && /* @__PURE__ */ React.createElement("div", { className: "relative p-3 rounded-xl bg-slate-950/90 border border-sky-500/40 space-y-2.5 text-xs overflow-hidden" }, planPreviewLoading && /* @__PURE__ */ React.createElement("div", { className: "absolute inset-0 z-10 bg-slate-950/80 backdrop-blur-[1px] flex items-center justify-center gap-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "inline-block w-4 h-4 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" }), /* @__PURE__ */ React.createElement("span", { className: "text-sky-200 font-bold text-xs" }, "Computing execution plan across tracked sets...")), planPreview && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: "font-extrabold text-sky-300" }, "\u{1F4CB} Execution Preview (", planPreview.total_sets, " set", planPreview.total_sets === 1 ? "" : "s", "):"), [
           ["checklist_only", "Checklists Only"],
           ["checklist_and_images", "Checklists + Images"],
           ["images_only", "Images Only"],
@@ -35080,13 +36085,13 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
           setMarketData2((m) => ({ ...m, tiers: res.tiers }));
           pushNotification("Grading Tiers Updated", "Refreshed live PSA & BGS availability.", "Market", "success", { toastOnly: true });
         }
-      }), className: "px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold" }, "\u{1F504} Refresh Tiers"), /* @__PURE__ */ React.createElement("button", { disabled: Boolean(pendingActionKeys["refresh_market_valuations"]), onClick: () => triggerJob("market_analytics", "Refresh Market Comps & Grading Availability", "refresh_market_valuations"), className: "px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs" }, pendingActionKeys["refresh_market_valuations"] ? "\u23F3 Starting..." : "\u{1F680} Refresh Comps & ROI"))), showCompsExplorer && /* @__PURE__ */ React.createElement("div", { className: "p-3 bg-slate-950/90 border border-sky-700/40 rounded-xl space-y-2 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs font-bold text-sky-300" }, "\u{1F4CA} SportsCardsPro Market Comps Cache (", marketData.comps?.length || 0, " Designs)"), /* @__PURE__ */ React.createElement("input", { value: compsSearch, onChange: (e) => setCompsSearch(e.target.value), placeholder: "Search cached comps...", className: "bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs" })), /* @__PURE__ */ React.createElement("div", { className: "max-h-48 overflow-auto border border-slate-800 rounded-lg" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px] whitespace-nowrap" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Set"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Card #"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Player"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Subset"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Raw"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "PSA 9"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "BGS 9.5"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "PSA 10"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Links"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800" }, (marketData.comps || []).filter((cm) => !compsSearch.trim() || `${cm.Set} ${cm["Card Number"]} ${cm.Player} ${cm.Subset}`.toLowerCase().includes(compsSearch.toLowerCase())).slice(0, 150).map((cm, ci) => /* @__PURE__ */ React.createElement("tr", { key: ci, className: "hover:bg-slate-800/40" }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5" }, cm.Set), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, "#", cm["Card Number"]), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-bold text-white" }, cm.Player), /* @__PURE__ */ React.createElement("td", { className: "p-1.5" }, cm.Subset), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, safeNum(cm.Ungraded, 0) > 0 ? fmtCurrency(cm.Ungraded) : /* @__PURE__ */ React.createElement("span", { className: "text-slate-500" }, "Uncomped")), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-[10px] text-slate-300" }, cm.Valuation_Source || "Legacy"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, safeNum(cm.Grade_9, 0) > 0 ? fmtCurrency(cm.Grade_9) : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, safeNum(cm.BGS_9_5, 0) > 0 ? fmtCurrency(cm.BGS_9_5) : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-emerald-400 font-bold" }, safeNum(cm.PSA_10, 0) > 0 ? fmtCurrency(cm.PSA_10) : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 flex gap-2" }, (cm.Card_URL || cm.Source_URL) && /* @__PURE__ */ React.createElement("a", { href: cm.Card_URL || cm.Source_URL, target: "_blank", rel: "noreferrer", className: "text-sky-400 hover:underline" }, "Card \u2197"), cm.Comp_URL && /* @__PURE__ */ React.createElement("a", { href: cm.Comp_URL, target: "_blank", rel: "noreferrer", className: "text-amber-300 hover:underline" }, "Comp \u2197")))))))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 shrink-0 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-3 text-xs" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-white" }, "\u{1F3DB}\uFE0F Grading Availability:"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-rose-950/70 border border-rose-700/60 text-rose-200 font-mono" }, "\u{1F7E5} PSA Best Open: ", economicalTiers.PSA ? `${economicalTiers.PSA.tier} (${fmtCurrency(economicalTiers.PSA.price)} \u2022 Max ${safeNum(economicalTiers.PSA.max_value) >= 9e5 ? "Unlim." : fmtCurrency(economicalTiers.PSA.max_value)} \u2022 ${economicalTiers.PSA.turnaround})` : "N/A"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-blue-950/70 border border-blue-700/60 text-blue-200 font-mono" }, "\u{1F7E6} BGS Best Open: ", economicalTiers.BGS ? `${economicalTiers.BGS.tier} (${fmtCurrency(economicalTiers.BGS.price)} \u2022 ${economicalTiers.BGS.turnaround})` : "N/A")), /* @__PURE__ */ React.createElement("button", { onClick: () => setAvailabilityExpanded(!availabilityExpanded), className: "px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold border border-slate-700" }, availabilityExpanded ? "\u25B2 Collapse Full Tables" : "\u25BC Show All Tiers")), availabilityExpanded && /* @__PURE__ */ React.createElement("div", { className: "space-y-3 pt-1" }, ["PSA", "BGS"].map((grader) => {
+      }), className: "px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold" }, "\u{1F504} Refresh Tiers"), /* @__PURE__ */ React.createElement("button", { disabled: Boolean(pendingActionKeys["refresh_market_valuations"]), onClick: () => triggerJob("market_analytics", "Refresh Market Comps & Grading Availability", "refresh_market_valuations"), className: "px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs" }, pendingActionKeys["refresh_market_valuations"] ? "\u23F3 Starting..." : "\u{1F680} Refresh Comps & ROI"))), showCompsExplorer && /* @__PURE__ */ React.createElement("div", { className: "p-3 bg-slate-950/90 border border-sky-700/40 rounded-xl space-y-2 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs font-bold text-sky-300" }, "\u{1F4CA} SportsCardsPro Market Comps Cache (", marketData.comps?.length || 0, " Designs)"), /* @__PURE__ */ React.createElement("input", { value: compsSearch, onChange: (e) => setCompsSearch(e.target.value), placeholder: "Search cached comps...", className: "bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs" })), /* @__PURE__ */ React.createElement("div", { className: "max-h-48 overflow-auto border border-slate-800 rounded-lg" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-[11px] whitespace-nowrap" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Set"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Card #"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Player"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Subset"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Raw"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Source"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "PSA 9"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "BGS 9.5"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "PSA 10"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Links"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800" }, (marketData.comps || []).filter((cm) => !compsSearch.trim() || `${cm.Set} ${cm["Card Number"]} ${cm.Player} ${cm.Subset}`.toLowerCase().includes(compsSearch.toLowerCase())).slice(0, 150).map((cm, ci) => /* @__PURE__ */ React.createElement("tr", { key: ci, className: "hover:bg-slate-800/40" }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5" }, cm.Set), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, "#", cm["Card Number"]), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-bold text-white" }, cm.Player), /* @__PURE__ */ React.createElement("td", { className: "p-1.5" }, cm.Subset), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, safeNum2(cm.Ungraded, 0) > 0 ? fmtCurrency(cm.Ungraded) : /* @__PURE__ */ React.createElement("span", { className: "text-slate-500" }, "Uncomped")), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 text-[10px] text-slate-300" }, cm.Valuation_Source || "Legacy"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, safeNum2(cm.Grade_9, 0) > 0 ? fmtCurrency(cm.Grade_9) : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, safeNum2(cm.BGS_9_5, 0) > 0 ? fmtCurrency(cm.BGS_9_5) : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-emerald-400 font-bold" }, safeNum2(cm.PSA_10, 0) > 0 ? fmtCurrency(cm.PSA_10) : "\u2014"), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 flex gap-2" }, (cm.Card_URL || cm.Source_URL) && /* @__PURE__ */ React.createElement("a", { href: cm.Card_URL || cm.Source_URL, target: "_blank", rel: "noreferrer", className: "text-sky-400 hover:underline" }, "Card \u2197"), cm.Comp_URL && /* @__PURE__ */ React.createElement("a", { href: cm.Comp_URL, target: "_blank", rel: "noreferrer", className: "text-amber-300 hover:underline" }, "Comp \u2197")))))))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 shrink-0 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-3 text-xs" }, /* @__PURE__ */ React.createElement("span", { className: "font-bold text-white" }, "\u{1F3DB}\uFE0F Grading Availability:"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-rose-950/70 border border-rose-700/60 text-rose-200 font-mono" }, "\u{1F7E5} PSA Best Open: ", economicalTiers.PSA ? `${economicalTiers.PSA.tier} (${fmtCurrency(economicalTiers.PSA.price)} \u2022 Max ${safeNum2(economicalTiers.PSA.max_value) >= 9e5 ? "Unlim." : fmtCurrency(economicalTiers.PSA.max_value)} \u2022 ${economicalTiers.PSA.turnaround})` : "N/A"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-1 rounded-lg bg-blue-950/70 border border-blue-700/60 text-blue-200 font-mono" }, "\u{1F7E6} BGS Best Open: ", economicalTiers.BGS ? `${economicalTiers.BGS.tier} (${fmtCurrency(economicalTiers.BGS.price)} \u2022 ${economicalTiers.BGS.turnaround})` : "N/A")), /* @__PURE__ */ React.createElement("button", { onClick: () => setAvailabilityExpanded(!availabilityExpanded), className: "px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-xs font-bold border border-slate-700" }, availabilityExpanded ? "\u25B2 Collapse Full Tables" : "\u25BC Show All Tiers")), availabilityExpanded && /* @__PURE__ */ React.createElement("div", { className: "space-y-3 pt-1" }, ["PSA", "BGS"].map((grader) => {
         const list = marketData.tiers?.[grader] || [];
         const colWidthStyle = { width: `calc((100% - 116px) / ${Math.max(1, list.length)})` };
         return /* @__PURE__ */ React.createElement("div", { key: grader, className: "overflow-x-auto border border-slate-800 rounded-xl bg-slate-950/90" }, /* @__PURE__ */ React.createElement("table", { className: "w-full table-fixed text-center text-[11px]" }, /* @__PURE__ */ React.createElement("thead", { className: "border-b border-slate-800" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2 text-left text-slate-400 font-bold", style: { width: "116px" } }, grader === "PSA" ? "\u{1F7E5} PSA Tier" : "\u{1F7E6} BGS Tier"), list.map((t, i) => {
           const mParen = grader === "BGS" ? String(t.tier || "").match(/^(.+?)\s*(\(.+\))$/) : null;
           const mainTier = mParen ? mParen[1].trim() : t.tier;
-          const subTier = grader === "PSA" ? safeNum(t.max_value) >= 9e5 ? "Unlim. Max" : `(${fmtCurrency(t.max_value).replace(".00", "")} Max)` : mParen ? mParen[2].trim() : "";
+          const subTier = grader === "PSA" ? safeNum2(t.max_value) >= 9e5 ? "Unlim. Max" : `(${fmtCurrency(t.max_value).replace(".00", "")} Max)` : mParen ? mParen[2].trim() : "";
           return /* @__PURE__ */ React.createElement("th", { key: i, className: "p-2 align-bottom", style: colWidthStyle }, /* @__PURE__ */ React.createElement("div", { className: "font-bold text-white leading-tight" }, mainTier), subTier && /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400 font-normal leading-tight mt-0.5" }, subTier));
         }))), /* @__PURE__ */ React.createElement("tbody", null, /* @__PURE__ */ React.createElement("tr", { className: "border-b border-slate-800/70" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 text-left font-semibold text-slate-400", style: { width: "116px" } }, "Status / Fee"), list.map((t, i) => /* @__PURE__ */ React.createElement("td", { key: i, className: "p-2 font-mono font-bold text-white whitespace-nowrap", style: colWidthStyle }, String(t.status).toLowerCase() === "open" ? "\u{1F7E2}" : "\u{1F534}", " ", fmtCurrency(t.price)))), /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { className: "p-2 text-left font-semibold text-slate-400", style: { width: "116px" } }, "Turnaround"), list.map((t, i) => /* @__PURE__ */ React.createElement("td", { key: i, className: "p-2 text-slate-300 whitespace-nowrap", style: colWidthStyle }, t.turnaround))))));
       }))), /* @__PURE__ */ React.createElement("div", { className: `flex-1 min-h-0 flex flex-col gap-2.5 ${skin.cardBg} border ${skin.border} rounded-2xl p-4` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-xs font-bold text-white uppercase" }, "Recommended Candidates (< 7.0 Grade Guard Active)"), /* @__PURE__ */ React.createElement("span", { className: "px-2.5 py-0.5 rounded-full bg-sky-950/80 border border-sky-700/60 text-sky-200 text-[11px] font-mono font-bold" }, "Showing ", gradingCandidates.length.toLocaleString(), " of ", gradeRecFilterOptions.poolTotal.toLocaleString(), " recommendations")), /* @__PURE__ */ React.createElement(
@@ -35655,7 +36660,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         ["target_min_net_profit_per_card", "Target Min Net Profit ($)"],
         ["marketplace_fee_pct", "Marketplace Fee (%)"],
         ["fixed_transaction_fee", "Fixed Order Fee ($)"]
-      ].map(([k, lbl]) => /* @__PURE__ */ React.createElement("div", { key: k }, /* @__PURE__ */ React.createElement("label", { className: "block text-[11px] text-slate-400 mb-1" }, lbl), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", value: pricingStrategy[k] ?? 0, onChange: (e) => setPricingStrategy({ ...pricingStrategy, [k]: parseFloat(e.target.value) || 0 }), className: "w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono" })))), /* @__PURE__ */ React.createElement("button", { onClick: () => saveExpensesAndPricing(true), className: `px-4 py-2 rounded-xl font-bold text-xs ${skin.accentBtn}` }, "\u{1F4BE} Save Strategy & Recalculate All Inventory Prices"))), activePage === "sold_cards" && /* @__PURE__ */ React.createElement("div", { className: "flex-1 flex flex-col gap-3 min-h-0" }, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-6 gap-2.5 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Cards Sold"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-white" }, soldCards.length.toLocaleString())), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Gross Revenue"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-sky-400" }, fmtCurrency(financialSummary.totalRevenue))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Marketplace Fees"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-rose-400" }, fmtCurrency(financialSummary.totalFees))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Seller-Paid Shipping"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-amber-400" }, fmtCurrency(financialSummary.sellerPaidShipTotal))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Avg Sale Price"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-slate-200" }, fmtCurrency(financialSummary.avgSalePrice))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Net Profit (Sales)"), /* @__PURE__ */ React.createElement("div", { className: `text-lg font-bold ${soldCards.reduce((a, r) => a + safeNum(r.Net_Profit), 0) >= 0 ? "text-emerald-400" : "text-rose-400"}` }, fmtCurrency(soldCards.reduce((a, r) => a + safeNum(r.Net_Profit), 0), true)))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 shrink-0 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between" }, /* @__PURE__ */ React.createElement("h2", { className: "text-sm font-bold text-white" }, "\u{1F4B5} Sold Cards Ledger (Inventory\\Sold_Cards.csv)"), /* @__PURE__ */ React.createElement("button", { onClick: () => setShowRecordSaleForm(!showRecordSaleForm), className: `px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}` }, showRecordSaleForm ? "\u25B2 Hide Record Sale Form" : "\u2795 Record New Sale")), showRecordSaleForm && /* @__PURE__ */ React.createElement("div", { className: "p-4 bg-slate-950/90 border border-slate-800 rounded-xl grid grid-cols-2 md:grid-cols-6 gap-2.5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Sale Date"), /* @__PURE__ */ React.createElement("input", { type: "date", value: newSale.Sale_Date, onChange: (e) => setNewSale({ ...newSale, Sale_Date: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "SKU (Auto-Fills)"), /* @__PURE__ */ React.createElement("input", { value: newSale.SKU, onChange: (e) => {
+      ].map(([k, lbl]) => /* @__PURE__ */ React.createElement("div", { key: k }, /* @__PURE__ */ React.createElement("label", { className: "block text-[11px] text-slate-400 mb-1" }, lbl), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", value: pricingStrategy[k] ?? 0, onChange: (e) => setPricingStrategy({ ...pricingStrategy, [k]: parseFloat(e.target.value) || 0 }), className: "w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono" })))), /* @__PURE__ */ React.createElement("button", { onClick: () => saveExpensesAndPricing(true), className: `px-4 py-2 rounded-xl font-bold text-xs ${skin.accentBtn}` }, "\u{1F4BE} Save Strategy & Recalculate All Inventory Prices"))), activePage === "sold_cards" && /* @__PURE__ */ React.createElement("div", { className: "flex-1 flex flex-col gap-3 min-h-0" }, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-6 gap-2.5 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Cards Sold"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-white" }, soldCards.length.toLocaleString())), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Gross Revenue"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-sky-400" }, fmtCurrency(financialSummary.totalRevenue))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Marketplace Fees"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-rose-400" }, fmtCurrency(financialSummary.totalFees))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Seller-Paid Shipping"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-amber-400" }, fmtCurrency(financialSummary.sellerPaidShipTotal))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Avg Sale Price"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-slate-200" }, fmtCurrency(financialSummary.avgSalePrice))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Net Profit (Sales)"), /* @__PURE__ */ React.createElement("div", { className: `text-lg font-bold ${soldCards.reduce((a, r) => a + safeNum2(r.Net_Profit), 0) >= 0 ? "text-emerald-400" : "text-rose-400"}` }, fmtCurrency(soldCards.reduce((a, r) => a + safeNum2(r.Net_Profit), 0), true)))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 shrink-0 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between" }, /* @__PURE__ */ React.createElement("h2", { className: "text-sm font-bold text-white" }, "\u{1F4B5} Sold Cards Ledger (Inventory\\Sold_Cards.csv)"), /* @__PURE__ */ React.createElement("button", { onClick: () => setShowRecordSaleForm(!showRecordSaleForm), className: `px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}` }, showRecordSaleForm ? "\u25B2 Hide Record Sale Form" : "\u2795 Record New Sale")), showRecordSaleForm && /* @__PURE__ */ React.createElement("div", { className: "p-4 bg-slate-950/90 border border-slate-800 rounded-xl grid grid-cols-2 md:grid-cols-6 gap-2.5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Sale Date"), /* @__PURE__ */ React.createElement("input", { type: "date", value: newSale.Sale_Date, onChange: (e) => setNewSale({ ...newSale, Sale_Date: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "SKU (Auto-Fills)"), /* @__PURE__ */ React.createElement("input", { value: newSale.SKU, onChange: (e) => {
         const sVal = e.target.value;
         const match = inventory.find((c) => String(c.SKU ?? "").trim() === sVal.trim());
         setNewSale(match ? { ...newSale, SKU: sVal, Set: match.Set, Subset: match.Subset, Card_Number: match["Card Number"], Player: match.Player } : { ...newSale, SKU: sVal });
@@ -35692,7 +36697,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
           className: "w-full py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs"
         },
         "\u{1F4BE} Save Sale"
-      )))), /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs whitespace-nowrap" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 sticky top-0 z-10" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Sale ID"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Date"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "SKU"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Card"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Platform"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Sale Price"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Ship Coll."), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Fees"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Ship Cost"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Seller Paid?"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Net Profit"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Undo"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800" }, soldCards.map((s) => /* @__PURE__ */ React.createElement("tr", { key: s.Sale_ID, className: "hover:bg-slate-800/40" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-sky-400" }, s.Sale_ID), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, s.Sale_Date), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, s.SKU || "Manual"), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-bold text-white max-w-[260px] truncate", title: `${s.Set || ""} #${s.Card_Number || ""} ${s.Player || ""} [${s.Subset || ""}]` }, s.Set, " #", s.Card_Number, " ", s.Player, " [", s.Subset, "]"), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, s.Platform), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, fmtCurrency(s.Sale_Price)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, fmtCurrency(s.Shipping_Collected)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-rose-400" }, fmtCurrency(s.Marketplace_Fees)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-amber-300" }, fmtCurrency(s.Shipping_Cost)), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, String(s.Seller_Paid_Shipping).toLowerCase() === "true" ? "\u2705 Seller" : "Buyer"), /* @__PURE__ */ React.createElement("td", { className: `p-2 font-mono font-bold ${safeNum(s.Net_Profit) >= 0 ? "text-emerald-400" : "text-rose-400"}` }, fmtCurrency(s.Net_Profit, true)), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, /* @__PURE__ */ React.createElement(
+      )))), /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-h-0 overflow-auto border border-slate-800 rounded-2xl bg-slate-900/60" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs whitespace-nowrap" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 sticky top-0 z-10" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Sale ID"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Date"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "SKU"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Card"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Platform"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Sale Price"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Ship Coll."), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Fees"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Ship Cost"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Seller Paid?"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Net Profit"), /* @__PURE__ */ React.createElement("th", { className: "p-2" }, "Undo"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800" }, soldCards.map((s) => /* @__PURE__ */ React.createElement("tr", { key: s.Sale_ID, className: "hover:bg-slate-800/40" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-sky-400" }, s.Sale_ID), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, s.Sale_Date), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, s.SKU || "Manual"), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-bold text-white max-w-[260px] truncate", title: `${s.Set || ""} #${s.Card_Number || ""} ${s.Player || ""} [${s.Subset || ""}]` }, s.Set, " #", s.Card_Number, " ", s.Player, " [", s.Subset, "]"), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, s.Platform), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, fmtCurrency(s.Sale_Price)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono" }, fmtCurrency(s.Shipping_Collected)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-rose-400" }, fmtCurrency(s.Marketplace_Fees)), /* @__PURE__ */ React.createElement("td", { className: "p-2 font-mono text-amber-300" }, fmtCurrency(s.Shipping_Cost)), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, String(s.Seller_Paid_Shipping).toLowerCase() === "true" ? "\u2705 Seller" : "Buyer"), /* @__PURE__ */ React.createElement("td", { className: `p-2 font-mono font-bold ${safeNum2(s.Net_Profit) >= 0 ? "text-emerald-400" : "text-rose-400"}` }, fmtCurrency(s.Net_Profit, true)), /* @__PURE__ */ React.createElement("td", { className: "p-2" }, /* @__PURE__ */ React.createElement(
         "button",
         {
           onClick: () => fetch(`${NODE_API_BASE}/sold-cards/delete`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ Sale_ID: s.Sale_ID, revertInventoryStatus: true }) }).then((r) => r.json()).then((res) => {
@@ -35708,7 +36713,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         "\u{1F5D1}\uFE0F"
       )))))))), activePage === "collection_value" && (() => {
         const inStockCards = inventory.filter((c) => String(c.Status || "").toLowerCase() !== "sold");
-        const cardOptVal = (c) => Math.max(safeNum(c.Raw_Price, 0), safeNum(c.EV_PSA, 0), safeNum(c.EV_BGS, 0));
+        const cardOptVal = (c) => Math.max(safeNum2(c.Raw_Price, 0), safeNum2(c.EV_PSA, 0), safeNum2(c.EV_BGS, 0));
         const setMap = {};
         const sportMap = {};
         const playerMap = {};
@@ -35716,8 +36721,8 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         inStockCards.forEach((c) => {
           const sName = c.Set || "Unknown Set";
           const spName = inferSportFromSet(sName);
-          const rawV = safeNum(c.Raw_Price, 0);
-          const recV = safeNum(c.Rec_Sale_Price, rawV);
+          const rawV = safeNum2(c.Raw_Price, 0);
+          const recV = safeNum2(c.Rec_Sale_Price, rawV);
           const optV = cardOptVal(c);
           if (!setMap[sName]) setMap[sName] = { label: sName, count: 0, totalVal: 0, rawVal: 0 };
           setMap[sName].count += 1;
@@ -35763,20 +36768,20 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         const histPts = (marketData.history || []).slice(-30);
         const avgCardVal = inStockCards.length > 0 ? financialSummary.totalOptimalEv / inStockCards.length : 0;
         return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-5 gap-3" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "In-Stock Cards"), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-white" }, financialSummary.inStockCount.toLocaleString())), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Total Raw Value"), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-sky-400" }, fmtCurrency(financialSummary.totalRawVal))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Total Rec. Sale Value"), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-emerald-400" }, fmtCurrency(financialSummary.totalRecVal))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Optimal EV (Raw/Graded)"), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-amber-400" }, fmtCurrency(financialSummary.totalOptimalEv))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Avg. Value / Card"), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-cyan-300" }, fmtCurrency(avgCardVal)))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4C8} Collection Value Trend (", histPts.length, " Snapshot", histPts.length === 1 ? "" : "s", ")"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 text-[11px] font-semibold" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 text-emerald-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-emerald-400" }), "Optimal EV"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 text-amber-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-amber-400" }), "Rec. Sale"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 text-sky-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-sky-400" }), "Raw Value"))), histPts.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-400 py-8 text-center" }, "No daily valuation snapshots recorded yet. Run a Market Valuation Refresh to start plotting your portfolio trend.") : (() => {
-          const rawMax = Math.max(10, ...histPts.map((h) => Math.max(safeNum(h.Total_Raw_Value), safeNum(h.Total_Rec_Sale_Value), safeNum(h.Total_Optimal_EV))));
+          const rawMax = Math.max(10, ...histPts.map((h) => Math.max(safeNum2(h.Total_Raw_Value), safeNum2(h.Total_Rec_Sale_Value), safeNum2(h.Total_Optimal_EV))));
           const maxV = Math.ceil(rawMax * 1.12);
           const W = 780, H = 215, padL = 66, padR = 20, padT = 16, padB = 30;
           const plotW = W - padL - padR;
           const plotH = H - padT - padB;
           const toX = (i) => histPts.length === 1 ? padL + plotW * 0.5 : padL + i / (histPts.length - 1) * plotW;
           const toY = (v) => padT + plotH - Math.max(0, v) / maxV * plotH;
-          const rawLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum(h.Total_Raw_Value))}`).join(" ");
-          const recLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum(h.Total_Rec_Sale_Value, safeNum(h.Total_Raw_Value)))}`).join(" ");
-          const evLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum(h.Total_Optimal_EV))}`).join(" ");
+          const rawLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum2(h.Total_Raw_Value))}`).join(" ");
+          const recLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum2(h.Total_Rec_Sale_Value, safeNum2(h.Total_Raw_Value)))}`).join(" ");
+          const evLine = histPts.map((h, i) => `${toX(i)},${toY(safeNum2(h.Total_Optimal_EV))}`).join(" ");
           const areaPoly = histPts.length >= 2 ? `${toX(0)},${padT + plotH} ${evLine} ${toX(histPts.length - 1)},${padT + plotH}` : "";
           const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ val: maxV * f, y: toY(maxV * f) }));
           const xTickIndices = Array.from(/* @__PURE__ */ new Set([0, Math.floor((histPts.length - 1) * 0.33), Math.floor((histPts.length - 1) * 0.66), histPts.length - 1]));
-          return /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-52 bg-slate-950/90 rounded-xl border border-slate-800" }, /* @__PURE__ */ React.createElement("defs", null, /* @__PURE__ */ React.createElement("linearGradient", { id: "evAreaGrad", x1: "0", y1: "0", x2: "0", y2: "1" }, /* @__PURE__ */ React.createElement("stop", { offset: "0%", stopColor: "#10b981", stopOpacity: "0.28" }), /* @__PURE__ */ React.createElement("stop", { offset: "100%", stopColor: "#10b981", stopOpacity: "0.01" }))), yTicks.map((t, ti) => /* @__PURE__ */ React.createElement("g", { key: ti }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: t.y, x2: W - padR, y2: t.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 8, y: t.y + 3.5, textAnchor: "end", fill: "#94a3b8", fontSize: "10", fontFamily: "monospace" }, "$", t.val >= 1e3 ? `${(t.val / 1e3).toFixed(1)}k` : Math.round(t.val)))), xTickIndices.map((xi) => /* @__PURE__ */ React.createElement("text", { key: xi, x: toX(xi), y: H - 9, textAnchor: "middle", fill: "#94a3b8", fontSize: "10", fontFamily: "monospace" }, String(histPts[xi]?.Date || "").slice(0, 10))), areaPoly && /* @__PURE__ */ React.createElement("polygon", { fill: "url(#evAreaGrad)", points: areaPoly }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#38bdf8", strokeWidth: "2.2", points: rawLine }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#f59e0b", strokeWidth: "2", strokeDasharray: "4 2", points: recLine }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#10b981", strokeWidth: "2.6", points: evLine }), histPts.map((h, i) => /* @__PURE__ */ React.createElement("g", { key: i }, /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum(h.Total_Optimal_EV)), r: "3.8", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Optimal EV: ${fmtCurrency(h.Total_Optimal_EV)} | Rec Sale: ${fmtCurrency(h.Total_Rec_Sale_Value)} | Raw: ${fmtCurrency(h.Total_Raw_Value)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum(h.Total_Rec_Sale_Value, safeNum(h.Total_Raw_Value))), r: "2.8", fill: "#f59e0b" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Rec Sale: ${fmtCurrency(h.Total_Rec_Sale_Value)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum(h.Total_Raw_Value)), r: "3", fill: "#38bdf8" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Raw Value: ${fmtCurrency(h.Total_Raw_Value)}`)))));
+          return /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-52 bg-slate-950/90 rounded-xl border border-slate-800" }, /* @__PURE__ */ React.createElement("defs", null, /* @__PURE__ */ React.createElement("linearGradient", { id: "evAreaGrad", x1: "0", y1: "0", x2: "0", y2: "1" }, /* @__PURE__ */ React.createElement("stop", { offset: "0%", stopColor: "#10b981", stopOpacity: "0.28" }), /* @__PURE__ */ React.createElement("stop", { offset: "100%", stopColor: "#10b981", stopOpacity: "0.01" }))), yTicks.map((t, ti) => /* @__PURE__ */ React.createElement("g", { key: ti }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: t.y, x2: W - padR, y2: t.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 8, y: t.y + 3.5, textAnchor: "end", fill: "#94a3b8", fontSize: "10", fontFamily: "monospace" }, "$", t.val >= 1e3 ? `${(t.val / 1e3).toFixed(1)}k` : Math.round(t.val)))), xTickIndices.map((xi) => /* @__PURE__ */ React.createElement("text", { key: xi, x: toX(xi), y: H - 9, textAnchor: "middle", fill: "#94a3b8", fontSize: "10", fontFamily: "monospace" }, String(histPts[xi]?.Date || "").slice(0, 10))), areaPoly && /* @__PURE__ */ React.createElement("polygon", { fill: "url(#evAreaGrad)", points: areaPoly }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#38bdf8", strokeWidth: "2.2", points: rawLine }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#f59e0b", strokeWidth: "2", strokeDasharray: "4 2", points: recLine }), histPts.length >= 2 && /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#10b981", strokeWidth: "2.6", points: evLine }), histPts.map((h, i) => /* @__PURE__ */ React.createElement("g", { key: i }, /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum2(h.Total_Optimal_EV)), r: "3.8", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Optimal EV: ${fmtCurrency(h.Total_Optimal_EV)} | Rec Sale: ${fmtCurrency(h.Total_Rec_Sale_Value)} | Raw: ${fmtCurrency(h.Total_Raw_Value)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum2(h.Total_Rec_Sale_Value, safeNum2(h.Total_Raw_Value))), r: "2.8", fill: "#f59e0b" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Rec Sale: ${fmtCurrency(h.Total_Rec_Sale_Value)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum2(h.Total_Raw_Value)), r: "3", fill: "#38bdf8" }, /* @__PURE__ */ React.createElement("title", null, `${h.Date} \u2014 Raw Value: ${fmtCurrency(h.Total_Raw_Value)}`)))));
         })()), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 xl:grid-cols-3 gap-4" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4CA} Value by Set & Avg. Value / Card"), /* @__PURE__ */ React.createElement("div", { className: "space-y-2 max-h-44 overflow-y-auto pr-1" }, setsByVal.slice(0, 10).map((s) => {
           const avgV = s.count > 0 ? s.totalVal / s.count : 0;
           return /* @__PURE__ */ React.createElement("div", { key: s.label, className: "space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2 text-[11px]" }, /* @__PURE__ */ React.createElement("span", { className: "text-slate-200 font-semibold truncate", title: s.label }, s.label), /* @__PURE__ */ React.createElement("span", { className: "font-mono shrink-0" }, /* @__PURE__ */ React.createElement("span", { className: "text-emerald-400 font-bold" }, fmtCurrency(s.totalVal)), /* @__PURE__ */ React.createElement("span", { className: "text-slate-400" }, " (", fmtCurrency(avgV), "/cd)"))), /* @__PURE__ */ React.createElement("div", { className: "w-full h-1.5 bg-slate-950 rounded-full overflow-hidden" }, /* @__PURE__ */ React.createElement("div", { className: "h-full bg-gradient-to-r from-cyan-500 to-emerald-400", style: { width: `${s.totalVal / maxSetVal * 100}%` } })));
@@ -35909,7 +36914,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
       ), activePage === "set_completion" && /* @__PURE__ */ React.createElement("div", { className: "flex-1 flex flex-col gap-3 min-h-0" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 shrink-0` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h2", { className: "text-sm font-bold text-white flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", null, "\u{1F3C6} 5-Mode Set Completion Dashboard"), completionLoading && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full bg-sky-950 border border-sky-600/70 text-sky-300 text-[10.5px] font-semibold animate-pulse" }, "\u23F3 Calculating completion...")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("select", { value: completionSet, onChange: (e) => {
         setCompletionSet(e.target.value);
         setCompSubsetF("All Subsets");
-      }, className: "bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs" }, dynamicSetsNewestFirst.map((s) => /* @__PURE__ */ React.createElement("option", { key: s }, s))), /* @__PURE__ */ React.createElement("label", { className: "flex items-center gap-1.5 text-xs text-slate-300 px-2" }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: completionExclSN, onChange: (e) => setCompletionExclSN(e.target.checked) }), " Exclude Serial #/N"), /* @__PURE__ */ React.createElement("button", { onClick: () => setShowCompBreakdown(!showCompBreakdown), className: `px-3 py-1.5 rounded-xl border text-xs font-bold ${showCompBreakdown ? skin.accentActive : "bg-slate-800 border-slate-700 text-slate-200"}` }, "\u{1F4CA} Subset / Player Breakdown ", showCompBreakdown ? "\u2304" : "\u203A"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-5 gap-2.5" }, (completionData.modes || []).map((m) => /* @__PURE__ */ React.createElement("button", { key: m.modeIdx, onClick: () => setCompletionModeIdx(m.modeIdx), className: `text-left p-3 rounded-xl border transition ${completionModeIdx === m.modeIdx ? skin.accentActive : "bg-slate-950 border-slate-800 hover:border-slate-700"}` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-300 truncate" }, String(m.label || "").split("(")[0]), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-white mt-0.5" }, safeNum(m.completion_pct, 0).toFixed(1), "%"), /* @__PURE__ */ React.createElement("div", { className: "w-full h-1.5 bg-slate-800 rounded-full overflow-hidden my-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "h-full bg-emerald-500", style: { width: `${Math.min(100, Math.max(0, safeNum(m.completion_pct, 0)))}%` } })), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-mono text-sky-400" }, safeNum(m.owned_count, 0).toLocaleString(), " / ", safeNum(m.total_count, 0).toLocaleString(), " cards")))), showCompBreakdown && /* @__PURE__ */ React.createElement("div", { className: "p-3 bg-slate-950/90 border border-slate-800 rounded-xl space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: () => setCompBreakdownTab("subset"), className: `px-3 py-1 rounded-lg text-xs font-bold ${compBreakdownTab === "subset" ? skin.accentBtn : "bg-slate-800 text-slate-300"}` }, "By Subset (", completionData.bySubset?.length || 0, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => setCompBreakdownTab("player"), className: `px-3 py-1 rounded-lg text-xs font-bold ${compBreakdownTab === "player" ? skin.accentBtn : "bg-slate-800 text-slate-300"}` }, "By Player (", completionData.byPlayer?.length || 0, ")")), /* @__PURE__ */ React.createElement("input", { value: compBreakdownSearch, onChange: (e) => setCompBreakdownSearch(e.target.value), placeholder: `Search ${compBreakdownTab}...`, className: "bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs" })), /* @__PURE__ */ React.createElement("div", { className: "max-h-48 overflow-auto" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, compBreakdownTab === "subset" ? "Subset" : "Player"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Owned"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Missing"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Total"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Completion"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800" }, (compBreakdownTab === "subset" ? completionData.bySubset || [] : completionData.byPlayer || []).filter((x) => !compBreakdownSearch.trim() || String(x.Subset || x.Player).toLowerCase().includes(compBreakdownSearch.toLowerCase())).slice(0, 100).map((x, idx) => /* @__PURE__ */ React.createElement("tr", { key: idx }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-semibold text-white" }, x.Subset || x.Player), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-emerald-400" }, x.Owned), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-rose-400" }, x.Missing), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, x.Total), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-sky-300" }, x.Pct, "%")))))))), /* @__PURE__ */ React.createElement("div", { className: `flex-1 min-h-0 flex flex-col gap-2.5 ${skin.cardBg} border ${skin.border} rounded-2xl p-4` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: () => setCompTableView("missing"), className: `px-3 py-1 rounded-xl text-xs font-bold ${compTableView === "missing" ? "bg-rose-600 text-white" : "bg-slate-800 text-slate-300"}` }, "\u274C Missing Cards (", completionData.missing?.length || 0, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => setCompTableView("owned"), className: `px-3 py-1 rounded-xl text-xs font-bold ${compTableView === "owned" ? "bg-emerald-600 text-white" : "bg-slate-800 text-slate-300"}` }, "\u2705 Owned Cards (", completionData.owned?.length || 0, ")")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, /* @__PURE__ */ React.createElement("select", { value: compSubsetF, onChange: (e) => setCompSubsetF(e.target.value), className: "bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs" }, /* @__PURE__ */ React.createElement("option", null, "All Subsets"), (completionData.bySubset || []).map((s) => /* @__PURE__ */ React.createElement("option", { key: s.Subset }, s.Subset))), /* @__PURE__ */ React.createElement("input", { value: compSearch, onChange: (e) => setCompSearch(e.target.value), placeholder: "Search Card #, Player, Team...", className: "bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs" }), /* @__PURE__ */ React.createElement("button", { onClick: () => {
+      }, className: "bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs" }, dynamicSetsNewestFirst.map((s) => /* @__PURE__ */ React.createElement("option", { key: s }, s))), /* @__PURE__ */ React.createElement("label", { className: "flex items-center gap-1.5 text-xs text-slate-300 px-2" }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: completionExclSN, onChange: (e) => setCompletionExclSN(e.target.checked) }), " Exclude Serial #/N"), /* @__PURE__ */ React.createElement("button", { onClick: () => setShowCompBreakdown(!showCompBreakdown), className: `px-3 py-1.5 rounded-xl border text-xs font-bold ${showCompBreakdown ? skin.accentActive : "bg-slate-800 border-slate-700 text-slate-200"}` }, "\u{1F4CA} Subset / Player Breakdown ", showCompBreakdown ? "\u2304" : "\u203A"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-5 gap-2.5" }, (completionData.modes || []).map((m) => /* @__PURE__ */ React.createElement("button", { key: m.modeIdx, onClick: () => setCompletionModeIdx(m.modeIdx), className: `text-left p-3 rounded-xl border transition ${completionModeIdx === m.modeIdx ? skin.accentActive : "bg-slate-950 border-slate-800 hover:border-slate-700"}` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-300 truncate" }, String(m.label || "").split("(")[0]), /* @__PURE__ */ React.createElement("div", { className: "text-xl font-bold text-white mt-0.5" }, safeNum2(m.completion_pct, 0).toFixed(1), "%"), /* @__PURE__ */ React.createElement("div", { className: "w-full h-1.5 bg-slate-800 rounded-full overflow-hidden my-1.5" }, /* @__PURE__ */ React.createElement("div", { className: "h-full bg-emerald-500", style: { width: `${Math.min(100, Math.max(0, safeNum2(m.completion_pct, 0)))}%` } })), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] font-mono text-sky-400" }, safeNum2(m.owned_count, 0).toLocaleString(), " / ", safeNum2(m.total_count, 0).toLocaleString(), " cards")))), showCompBreakdown && /* @__PURE__ */ React.createElement("div", { className: "p-3 bg-slate-950/90 border border-slate-800 rounded-xl space-y-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: () => setCompBreakdownTab("subset"), className: `px-3 py-1 rounded-lg text-xs font-bold ${compBreakdownTab === "subset" ? skin.accentBtn : "bg-slate-800 text-slate-300"}` }, "By Subset (", completionData.bySubset?.length || 0, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => setCompBreakdownTab("player"), className: `px-3 py-1 rounded-lg text-xs font-bold ${compBreakdownTab === "player" ? skin.accentBtn : "bg-slate-800 text-slate-300"}` }, "By Player (", completionData.byPlayer?.length || 0, ")")), /* @__PURE__ */ React.createElement("input", { value: compBreakdownSearch, onChange: (e) => setCompBreakdownSearch(e.target.value), placeholder: `Search ${compBreakdownTab}...`, className: "bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs" })), /* @__PURE__ */ React.createElement("div", { className: "max-h-48 overflow-auto" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-900 text-slate-400 sticky top-0" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, compBreakdownTab === "subset" ? "Subset" : "Player"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Owned"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Missing"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Total"), /* @__PURE__ */ React.createElement("th", { className: "p-1.5" }, "Completion"))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800" }, (compBreakdownTab === "subset" ? completionData.bySubset || [] : completionData.byPlayer || []).filter((x) => !compBreakdownSearch.trim() || String(x.Subset || x.Player).toLowerCase().includes(compBreakdownSearch.toLowerCase())).slice(0, 100).map((x, idx) => /* @__PURE__ */ React.createElement("tr", { key: idx }, /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-semibold text-white" }, x.Subset || x.Player), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-emerald-400" }, x.Owned), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-rose-400" }, x.Missing), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono" }, x.Total), /* @__PURE__ */ React.createElement("td", { className: "p-1.5 font-mono text-sky-300" }, x.Pct, "%")))))))), /* @__PURE__ */ React.createElement("div", { className: `flex-1 min-h-0 flex flex-col gap-2.5 ${skin.cardBg} border ${skin.border} rounded-2xl p-4` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: () => setCompTableView("missing"), className: `px-3 py-1 rounded-xl text-xs font-bold ${compTableView === "missing" ? "bg-rose-600 text-white" : "bg-slate-800 text-slate-300"}` }, "\u274C Missing Cards (", completionData.missing?.length || 0, ")"), /* @__PURE__ */ React.createElement("button", { onClick: () => setCompTableView("owned"), className: `px-3 py-1 rounded-xl text-xs font-bold ${compTableView === "owned" ? "bg-emerald-600 text-white" : "bg-slate-800 text-slate-300"}` }, "\u2705 Owned Cards (", completionData.owned?.length || 0, ")")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, /* @__PURE__ */ React.createElement("select", { value: compSubsetF, onChange: (e) => setCompSubsetF(e.target.value), className: "bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs" }, /* @__PURE__ */ React.createElement("option", null, "All Subsets"), (completionData.bySubset || []).map((s) => /* @__PURE__ */ React.createElement("option", { key: s.Subset }, s.Subset))), /* @__PURE__ */ React.createElement("input", { value: compSearch, onChange: (e) => setCompSearch(e.target.value), placeholder: "Search Card #, Player, Team...", className: "bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1 text-xs" }), /* @__PURE__ */ React.createElement("button", { onClick: () => {
         setCompSubsetF("All Subsets");
         setCompSearch("");
       }, className: "px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300" }, "\u{1F9F9} Clear Filters"))), (() => {
@@ -35969,7 +36974,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         };
         const saveActiveExpenseRow = () => {
           if (editingExpenseIdx === null || !expenseRowDraft) return;
-          const cleanCost = safeNum(expenseRowDraft.Cost, 0).toFixed(2);
+          const cleanCost = safeNum2(expenseRowDraft.Cost, 0).toFixed(2);
           const next = expensesLedger.map((item, i) => i === editingExpenseIdx ? { ...expenseRowDraft, Cost: cleanCost } : item);
           setExpensesLedger(next);
           setEditingExpenseIdx(null);
@@ -36049,9 +37054,9 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
           if (invAnalyticsSort.col === "set_name") {
             return String(a.set_name || "").localeCompare(String(b.set_name || "")) * dir;
           }
-          return (safeNum(a[invAnalyticsSort.col], 0) - safeNum(b[invAnalyticsSort.col], 0)) * dir;
+          return (safeNum2(a[invAnalyticsSort.col], 0) - safeNum2(b[invAnalyticsSort.col], 0)) * dir;
         });
-        const deltaSell = safeNum(summary.selling_vs_current_delta, 0);
+        const deltaSell = safeNum2(summary.selling_vs_current_delta, 0);
         return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-400" }, "Active portfolio valuation (", Number(summary.total_active_cards || 0).toLocaleString(), " active cards \u2022 ", Number(summary.valued_cards || 0).toLocaleString(), " valued \u2022 ", Number(summary.unvalued_cards || 0).toLocaleString(), " unvalued)"), /* @__PURE__ */ React.createElement(
           "button",
           {
@@ -36061,22 +37066,22 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
             className: "px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-bold text-sky-300 disabled:opacity-50"
           },
           invAnalyticsLoading ? "\u23F3 Refreshing..." : "\u21BB Refresh Analytics"
-        )), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Current Portfolio Worth"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-sky-400" }, fmtCurrency(summary.current_total_worth)), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Raw: ", /* @__PURE__ */ React.createElement("span", { className: "font-mono text-slate-200" }, fmtCurrency(summary.current_raw_worth)), " (", Number(summary.raw_card_count || 0).toLocaleString(), ") \u2022 Graded: ", /* @__PURE__ */ React.createElement("span", { className: "font-mono text-amber-300" }, fmtCurrency(summary.current_graded_worth)), " (", Number(summary.graded_card_count || 0).toLocaleString(), ")")), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Selling-Price Worth (Rec. Sale)"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-emerald-400" }, fmtCurrency(summary.selling_price_portfolio_worth)), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Spread vs. Current: ", /* @__PURE__ */ React.createElement("span", { className: `font-mono font-bold ${deltaSell >= 0 ? "text-emerald-300" : "text-rose-300"}` }, deltaSell >= 0 ? "+" : "", fmtCurrency(deltaSell)), " \u2022 ", Number(summary.cards_with_selling_price || 0).toLocaleString(), " priced")), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Optimal Graded Worth (EV)"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-amber-400" }, fmtCurrency(summary.optimal_graded_worth)), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Graded slabs + optimal net EV across raw inventory")), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Grading Margin Uplift"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-fuchsia-300" }, "+", fmtCurrency(summary.grading_margin_uplift_usd), /* @__PURE__ */ React.createElement("span", { className: "text-sm font-bold text-fuchsia-400 ml-1.5" }, "(+", safeNum(summary.grading_margin_uplift_pct, 0).toFixed(1), "%)")), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Net gain across ", /* @__PURE__ */ React.createElement("span", { className: "font-mono text-white font-bold" }, Number(summary.grading_uplift_candidates_count || 0).toLocaleString()), " eligible raw candidate", Number(summary.grading_uplift_candidates_count || 0) === 1 ? "" : "s"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 xl:grid-cols-2 gap-4" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4C8} Card Value Trend (", histSeries.length, " Point", histSeries.length === 1 ? "" : "s", ")"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 text-[10.5px] font-semibold" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-amber-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-amber-400" }), "Optimal Graded"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-emerald-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-emerald-400" }), "Selling Price"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-sky-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-sky-400" }), "Current Worth"))), histSeries.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-400 py-10 text-center" }, "No value history points yet.") : (() => {
-          const maxRaw = Math.max(10, ...histSeries.map((pt) => Math.max(safeNum(pt.current_worth), safeNum(pt.selling_price_worth), safeNum(pt.optimal_graded_worth))));
+        )), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Current Portfolio Worth"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-sky-400" }, fmtCurrency(summary.current_total_worth)), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Raw: ", /* @__PURE__ */ React.createElement("span", { className: "font-mono text-slate-200" }, fmtCurrency(summary.current_raw_worth)), " (", Number(summary.raw_card_count || 0).toLocaleString(), ") \u2022 Graded: ", /* @__PURE__ */ React.createElement("span", { className: "font-mono text-amber-300" }, fmtCurrency(summary.current_graded_worth)), " (", Number(summary.graded_card_count || 0).toLocaleString(), ")")), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Selling-Price Worth (Rec. Sale)"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-emerald-400" }, fmtCurrency(summary.selling_price_portfolio_worth)), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Spread vs. Current: ", /* @__PURE__ */ React.createElement("span", { className: `font-mono font-bold ${deltaSell >= 0 ? "text-emerald-300" : "text-rose-300"}` }, deltaSell >= 0 ? "+" : "", fmtCurrency(deltaSell)), " \u2022 ", Number(summary.cards_with_selling_price || 0).toLocaleString(), " priced")), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Optimal Graded Worth (EV)"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-amber-400" }, fmtCurrency(summary.optimal_graded_worth)), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Graded slabs + optimal net EV across raw inventory")), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-1` }, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold text-slate-400" }, "Grading Margin Uplift"), /* @__PURE__ */ React.createElement("div", { className: "text-2xl font-extrabold font-mono text-fuchsia-300" }, "+", fmtCurrency(summary.grading_margin_uplift_usd), /* @__PURE__ */ React.createElement("span", { className: "text-sm font-bold text-fuchsia-400 ml-1.5" }, "(+", safeNum2(summary.grading_margin_uplift_pct, 0).toFixed(1), "%)")), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] text-slate-400" }, "Net gain across ", /* @__PURE__ */ React.createElement("span", { className: "font-mono text-white font-bold" }, Number(summary.grading_uplift_candidates_count || 0).toLocaleString()), " eligible raw candidate", Number(summary.grading_uplift_candidates_count || 0) === 1 ? "" : "s"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 xl:grid-cols-2 gap-4" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4C8} Card Value Trend (", histSeries.length, " Point", histSeries.length === 1 ? "" : "s", ")"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 text-[10.5px] font-semibold" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-amber-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-amber-400" }), "Optimal Graded"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-emerald-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-emerald-400" }), "Selling Price"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-sky-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-full bg-sky-400" }), "Current Worth"))), histSeries.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-400 py-10 text-center" }, "No value history points yet.") : (() => {
+          const maxRaw = Math.max(10, ...histSeries.map((pt) => Math.max(safeNum2(pt.current_worth), safeNum2(pt.selling_price_worth), safeNum2(pt.optimal_graded_worth))));
           const maxV = Math.ceil(maxRaw * 1.12);
           const W = 560, H = 220, padL = 58, padR = 18, padT = 16, padB = 30;
           const plotW = W - padL - padR;
           const plotH = H - padT - padB;
           const toX = (i) => histSeries.length === 1 ? padL + plotW * 0.5 : padL + i / (histSeries.length - 1) * plotW;
           const toY = (v) => padT + plotH - Math.max(0, v) / maxV * plotH;
-          const curPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum(pt.current_worth))}`).join(" ");
-          const sellPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum(pt.selling_price_worth))}`).join(" ");
-          const optPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum(pt.optimal_graded_worth))}`).join(" ");
+          const curPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum2(pt.current_worth))}`).join(" ");
+          const sellPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum2(pt.selling_price_worth))}`).join(" ");
+          const optPts = histSeries.map((pt, i) => `${toX(i)},${toY(safeNum2(pt.optimal_graded_worth))}`).join(" ");
           const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ val: maxV * f, y: toY(maxV * f) }));
           const xTickIdx = Array.from(/* @__PURE__ */ new Set([0, Math.floor((histSeries.length - 1) * 0.5), histSeries.length - 1]));
-          return /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-56 bg-slate-950/90 rounded-xl border border-slate-800" }, yTicks.map((t, ti) => /* @__PURE__ */ React.createElement("g", { key: ti }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: t.y, x2: W - padR, y2: t.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 7, y: t.y + 3.5, textAnchor: "end", fill: "#94a3b8", fontSize: "9.5", fontFamily: "monospace" }, "$", t.val >= 1e3 ? `${(t.val / 1e3).toFixed(1)}k` : Math.round(t.val)))), xTickIdx.map((xi) => /* @__PURE__ */ React.createElement("text", { key: xi, x: toX(xi), y: H - 9, textAnchor: "middle", fill: "#94a3b8", fontSize: "9.5", fontFamily: "monospace" }, histSeries[xi]?.label || String(histSeries[xi]?.date || "").slice(0, 10))), histSeries.length >= 2 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#f59e0b", strokeWidth: "2.2", points: optPts }), /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#10b981", strokeWidth: "2", points: sellPts }), /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#38bdf8", strokeWidth: "2", points: curPts })), histSeries.map((pt, i) => /* @__PURE__ */ React.createElement("g", { key: i }, /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum(pt.optimal_graded_worth)), r: "3", fill: "#f59e0b" }, /* @__PURE__ */ React.createElement("title", null, `${pt.label || pt.date}: Optimal Graded ${fmtCurrency(pt.optimal_graded_worth)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum(pt.selling_price_worth)), r: "2.8", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${pt.label || pt.date}: Selling Price ${fmtCurrency(pt.selling_price_worth)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum(pt.current_worth)), r: "2.8", fill: "#38bdf8" }, /* @__PURE__ */ React.createElement("title", null, `${pt.label || pt.date}: Current Worth ${fmtCurrency(pt.current_worth)}`)))));
+          return /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-56 bg-slate-950/90 rounded-xl border border-slate-800" }, yTicks.map((t, ti) => /* @__PURE__ */ React.createElement("g", { key: ti }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: t.y, x2: W - padR, y2: t.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 7, y: t.y + 3.5, textAnchor: "end", fill: "#94a3b8", fontSize: "9.5", fontFamily: "monospace" }, "$", t.val >= 1e3 ? `${(t.val / 1e3).toFixed(1)}k` : Math.round(t.val)))), xTickIdx.map((xi) => /* @__PURE__ */ React.createElement("text", { key: xi, x: toX(xi), y: H - 9, textAnchor: "middle", fill: "#94a3b8", fontSize: "9.5", fontFamily: "monospace" }, histSeries[xi]?.label || String(histSeries[xi]?.date || "").slice(0, 10))), histSeries.length >= 2 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#f59e0b", strokeWidth: "2.2", points: optPts }), /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#10b981", strokeWidth: "2", points: sellPts }), /* @__PURE__ */ React.createElement("polyline", { fill: "none", stroke: "#38bdf8", strokeWidth: "2", points: curPts })), histSeries.map((pt, i) => /* @__PURE__ */ React.createElement("g", { key: i }, /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum2(pt.optimal_graded_worth)), r: "3", fill: "#f59e0b" }, /* @__PURE__ */ React.createElement("title", null, `${pt.label || pt.date}: Optimal Graded ${fmtCurrency(pt.optimal_graded_worth)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum2(pt.selling_price_worth)), r: "2.8", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${pt.label || pt.date}: Selling Price ${fmtCurrency(pt.selling_price_worth)}`)), /* @__PURE__ */ React.createElement("circle", { cx: toX(i), cy: toY(safeNum2(pt.current_worth)), r: "2.8", fill: "#38bdf8" }, /* @__PURE__ */ React.createElement("title", null, `${pt.label || pt.date}: Current Worth ${fmtCurrency(pt.current_worth)}`)))));
         })()), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4CA} Top Sets: Current vs. Selling vs. Grading Uplift"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 text-[10.5px] font-semibold" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-sky-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-sm bg-sky-400" }), "Current"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-emerald-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-sm bg-emerald-400" }), "Selling"), /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1 text-fuchsia-300" }, /* @__PURE__ */ React.createElement("span", { className: "w-2.5 h-2.5 rounded-sm bg-fuchsia-400" }), "+Uplift"))), topSetsChart.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-400 py-10 text-center" }, "No active set valuations available yet.") : (() => {
-          const maxSetVal = Math.max(10, ...topSetsChart.map((s) => Math.max(safeNum(s.current_worth), safeNum(s.selling_price_worth), safeNum(s.optimal_graded_worth))));
+          const maxSetVal = Math.max(10, ...topSetsChart.map((s) => Math.max(safeNum2(s.current_worth), safeNum2(s.selling_price_worth), safeNum2(s.optimal_graded_worth))));
           const W = 560, H = 220, padL = 56, padR = 14, padT = 14, padB = 46;
           const plotW = W - padL - padR;
           const plotH = H - padT - padB;
@@ -36086,9 +37091,9 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
           const yTicks = [0, 0.5, 1].map((f) => ({ val: maxSetVal * 1.1 * f, y: padT + plotH - f * plotH }));
           return /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full h-56 bg-slate-950/90 rounded-xl border border-slate-800" }, yTicks.map((t, ti) => /* @__PURE__ */ React.createElement("g", { key: ti }, /* @__PURE__ */ React.createElement("line", { x1: padL, y1: t.y, x2: W - padR, y2: t.y, stroke: "#1e293b", strokeDasharray: "3 3", strokeWidth: "1" }), /* @__PURE__ */ React.createElement("text", { x: padL - 7, y: t.y + 3.5, textAnchor: "end", fill: "#94a3b8", fontSize: "9.5", fontFamily: "monospace" }, "$", t.val >= 1e3 ? `${(t.val / 1e3).toFixed(1)}k` : Math.round(t.val)))), topSetsChart.map((s, idx) => {
             const cx = padL + idx * grpW + grpW * 0.5;
-            const curH = toH(safeNum(s.current_worth));
-            const sellH = toH(safeNum(s.selling_price_worth));
-            const upH = toH(safeNum(s.grading_margin_uplift));
+            const curH = toH(safeNum2(s.current_worth));
+            const sellH = toH(safeNum2(s.selling_price_worth));
+            const upH = toH(safeNum2(s.grading_margin_uplift));
             const shortLbl = String(s.set_name || "").length > 13 ? `${String(s.set_name).slice(0, 12)}\u2026` : String(s.set_name || "");
             return /* @__PURE__ */ React.createElement("g", { key: s.set_name || idx }, /* @__PURE__ */ React.createElement("rect", { x: cx - barW * 1.6, y: padT + plotH - curH, width: barW, height: curH, rx: "2", fill: "#38bdf8" }, /* @__PURE__ */ React.createElement("title", null, `${s.set_name}
 Current Worth: ${fmtCurrency(s.current_worth)}`)), /* @__PURE__ */ React.createElement("rect", { x: cx - barW * 0.5, y: padT + plotH - sellH, width: barW, height: sellH, rx: "2", fill: "#10b981" }, /* @__PURE__ */ React.createElement("title", null, `${s.set_name}
@@ -36096,8 +37101,8 @@ Selling Price Worth: ${fmtCurrency(s.selling_price_worth)}`)), /* @__PURE__ */ R
 Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_candidates} candidates)`)), /* @__PURE__ */ React.createElement("text", { x: cx, y: H - 22, textAnchor: "middle", fill: "#cbd5e1", fontSize: "8.5", fontFamily: "sans-serif" }, shortLbl), /* @__PURE__ */ React.createElement("text", { x: cx, y: H - 9, textAnchor: "middle", fill: "#64748b", fontSize: "8", fontFamily: "monospace" }, s.card_count, "c"));
           }));
         })())), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 lg:grid-cols-2 gap-4" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F3AF} Value & Uplift by Grade Bucket"), gradeDist.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-xs text-slate-500" }, "No grade distribution data yet.") : (() => {
-          const maxB = Math.max(1, ...gradeDist.map((b) => Math.max(safeNum(b.current_worth), safeNum(b.optimal_graded_worth))));
-          return gradeDist.map((b) => /* @__PURE__ */ React.createElement("div", { key: b.bucket, className: "space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex justify-between text-xs gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold text-slate-200" }, b.bucket, " ", /* @__PURE__ */ React.createElement("span", { className: "text-slate-400 font-mono" }, "(", Number(b.count || 0).toLocaleString(), ")")), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-sky-300" }, fmtCurrency(b.current_worth), safeNum(b.grading_margin_uplift, 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "text-fuchsia-300 ml-1.5" }, "(+", fmtCurrency(b.grading_margin_uplift), ")"))), /* @__PURE__ */ React.createElement("div", { className: "w-full h-2 bg-slate-950 rounded-full overflow-hidden" }, /* @__PURE__ */ React.createElement("div", { className: "h-full bg-gradient-to-r from-sky-500 to-fuchsia-400", style: { width: `${Math.min(100, safeNum(b.optimal_graded_worth, safeNum(b.current_worth)) / maxB * 100)}%` } }))));
+          const maxB = Math.max(1, ...gradeDist.map((b) => Math.max(safeNum2(b.current_worth), safeNum2(b.optimal_graded_worth))));
+          return gradeDist.map((b) => /* @__PURE__ */ React.createElement("div", { key: b.bucket, className: "space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex justify-between text-xs gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold text-slate-200" }, b.bucket, " ", /* @__PURE__ */ React.createElement("span", { className: "text-slate-400 font-mono" }, "(", Number(b.count || 0).toLocaleString(), ")")), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-sky-300" }, fmtCurrency(b.current_worth), safeNum2(b.grading_margin_uplift, 0) > 0 && /* @__PURE__ */ React.createElement("span", { className: "text-fuchsia-300 ml-1.5" }, "(+", fmtCurrency(b.grading_margin_uplift), ")"))), /* @__PURE__ */ React.createElement("div", { className: "w-full h-2 bg-slate-950 rounded-full overflow-hidden" }, /* @__PURE__ */ React.createElement("div", { className: "h-full bg-gradient-to-r from-sky-500 to-fuchsia-400", style: { width: `${Math.min(100, safeNum2(b.optimal_graded_worth, safeNum2(b.current_worth)) / maxB * 100)}%` } }))));
         })()), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F3F7}\uFE0F Inventory Distribution by Hold Tag"), (() => {
           const byHold = {};
           inventory.filter((c) => c.Status !== "Sold").forEach((c) => {
@@ -36106,12 +37111,12 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
           });
           const tot = Math.max(1, financialSummary.inStockCount);
           return Object.entries(byHold).map(([tag, cnt]) => /* @__PURE__ */ React.createElement("div", { key: tag, className: "space-y-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex justify-between text-xs" }, /* @__PURE__ */ React.createElement("span", null, tag), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-sky-300" }, cnt.toLocaleString(), " (", (cnt / tot * 100).toFixed(1), "%)")), /* @__PURE__ */ React.createElement("div", { className: "w-full h-2 bg-slate-950 rounded-full overflow-hidden" }, /* @__PURE__ */ React.createElement("div", { className: "h-full bg-emerald-500", style: { width: `${cnt / tot * 100}%` } }))));
-        })())), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4CB} Per-Set Valuation & Grading Margin Breakdown (", sortedSetRows.length, " Sets)"), /* @__PURE__ */ React.createElement("span", { className: "text-[11px] text-slate-400" }, "Click any column header to sort")), /* @__PURE__ */ React.createElement("div", { className: "max-h-96 overflow-auto border border-slate-800 rounded-xl bg-slate-950/60" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs whitespace-nowrap" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 sticky top-0 z-10 select-none" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("set_name"), className: "p-2 cursor-pointer hover:text-white" }, "Set", sortArrow("set_name")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("card_count"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Cards (R/G)", sortArrow("card_count")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("current_worth"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Current Worth", sortArrow("current_worth")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("selling_price_worth"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Selling Price Worth", sortArrow("selling_price_worth")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("optimal_graded_worth"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Optimal Graded Worth", sortArrow("optimal_graded_worth")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("grading_margin_uplift"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Additional Grading Margin", sortArrow("grading_margin_uplift")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("uplift_candidates"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Candidates", sortArrow("uplift_candidates")))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/70" }, sortedSetRows.length === 0 ? /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 7, className: "p-6 text-center text-slate-500" }, "No active inventory sets found.")) : sortedSetRows.map((row) => /* @__PURE__ */ React.createElement("tr", { key: row.set_name, className: "hover:bg-slate-800/40" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 font-semibold text-white" }, row.set_name), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-slate-300" }, Number(row.card_count || 0).toLocaleString(), " ", /* @__PURE__ */ React.createElement("span", { className: "text-slate-500" }, "(", row.raw_count || 0, "/", row.graded_count || 0, ")")), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-sky-300" }, fmtCurrency(row.current_worth)), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-emerald-400" }, fmtCurrency(row.selling_price_worth)), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-amber-300" }, fmtCurrency(row.optimal_graded_worth)), /* @__PURE__ */ React.createElement("td", { className: `p-2 text-right font-mono font-bold ${safeNum(row.grading_margin_uplift, 0) > 0 ? "text-fuchsia-300" : "text-slate-500"}` }, safeNum(row.grading_margin_uplift, 0) > 0 ? `+${fmtCurrency(row.grading_margin_uplift)}` : fmtCurrency(0)), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-slate-300" }, Number(row.uplift_candidates || 0).toLocaleString()))))))));
+        })())), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-2.5` }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4CB} Per-Set Valuation & Grading Margin Breakdown (", sortedSetRows.length, " Sets)"), /* @__PURE__ */ React.createElement("span", { className: "text-[11px] text-slate-400" }, "Click any column header to sort")), /* @__PURE__ */ React.createElement("div", { className: "max-h-96 overflow-auto border border-slate-800 rounded-xl bg-slate-950/60" }, /* @__PURE__ */ React.createElement("table", { className: "w-full text-left text-xs whitespace-nowrap" }, /* @__PURE__ */ React.createElement("thead", { className: "bg-slate-950 text-slate-400 sticky top-0 z-10 select-none" }, /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("set_name"), className: "p-2 cursor-pointer hover:text-white" }, "Set", sortArrow("set_name")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("card_count"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Cards (R/G)", sortArrow("card_count")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("current_worth"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Current Worth", sortArrow("current_worth")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("selling_price_worth"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Selling Price Worth", sortArrow("selling_price_worth")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("optimal_graded_worth"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Optimal Graded Worth", sortArrow("optimal_graded_worth")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("grading_margin_uplift"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Additional Grading Margin", sortArrow("grading_margin_uplift")), /* @__PURE__ */ React.createElement("th", { onClick: () => toggleInvAnaSort("uplift_candidates"), className: "p-2 text-right cursor-pointer hover:text-white" }, "Candidates", sortArrow("uplift_candidates")))), /* @__PURE__ */ React.createElement("tbody", { className: "divide-y divide-slate-800/70" }, sortedSetRows.length === 0 ? /* @__PURE__ */ React.createElement("tr", null, /* @__PURE__ */ React.createElement("td", { colSpan: 7, className: "p-6 text-center text-slate-500" }, "No active inventory sets found.")) : sortedSetRows.map((row) => /* @__PURE__ */ React.createElement("tr", { key: row.set_name, className: "hover:bg-slate-800/40" }, /* @__PURE__ */ React.createElement("td", { className: "p-2 font-semibold text-white" }, row.set_name), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-slate-300" }, Number(row.card_count || 0).toLocaleString(), " ", /* @__PURE__ */ React.createElement("span", { className: "text-slate-500" }, "(", row.raw_count || 0, "/", row.graded_count || 0, ")")), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-sky-300" }, fmtCurrency(row.current_worth)), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-emerald-400" }, fmtCurrency(row.selling_price_worth)), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-amber-300" }, fmtCurrency(row.optimal_graded_worth)), /* @__PURE__ */ React.createElement("td", { className: `p-2 text-right font-mono font-bold ${safeNum2(row.grading_margin_uplift, 0) > 0 ? "text-fuchsia-300" : "text-slate-500"}` }, safeNum2(row.grading_margin_uplift, 0) > 0 ? `+${fmtCurrency(row.grading_margin_uplift)}` : fmtCurrency(0)), /* @__PURE__ */ React.createElement("td", { className: "p-2 text-right font-mono text-slate-300" }, Number(row.uplift_candidates || 0).toLocaleString()))))))));
       })() : /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-1 lg:grid-cols-2 gap-4" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3` }, /* @__PURE__ */ React.createElement("h3", { className: "text-sm font-bold text-white" }, "\u{1F4B5} Sales Revenue by Platform"), (() => {
         const byPlat = {};
         soldCards.forEach((s) => {
           const p = s.Platform || "Other";
-          byPlat[p] = (byPlat[p] || 0) + safeNum(s.Sale_Price, 0);
+          byPlat[p] = (byPlat[p] || 0) + safeNum2(s.Sale_Price, 0);
         });
         const entries = Object.entries(byPlat).sort((a, b) => b[1] - a[1]);
         const maxV = Math.max(1, ...entries.map((e) => e[1]));
@@ -36120,7 +37125,7 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
         const byCat = {};
         expensesLedger.forEach((r) => {
           const k = r.Category || "Other";
-          byCat[k] = (byCat[k] || 0) + safeNum(r.Cost, 0);
+          byCat[k] = (byCat[k] || 0) + safeNum2(r.Cost, 0);
         });
         const entries = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
         const maxV = Math.max(1, ...entries.map((e) => e[1]));
@@ -36129,21 +37134,21 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
         const stmt = inventoryAssetsStatement;
         const rawCount = stmt ? Number(stmt.raw_card_count || 0) : financialSummary.inStockCount;
         const rawValued = stmt ? Number(stmt.raw_valued_count || 0) : 0;
-        const rawMarketVal = stmt ? safeNum(stmt.raw_market_value, 0) : financialSummary.totalRawVal;
+        const rawMarketVal = stmt ? safeNum2(stmt.raw_market_value, 0) : financialSummary.totalRawVal;
         const gradedCount = stmt ? Number(stmt.graded_card_count || 0) : 0;
         const gradedValued = stmt ? Number(stmt.graded_valued_count || 0) : 0;
-        const gradedMarketVal = stmt ? safeNum(stmt.graded_market_value, 0) : 0;
+        const gradedMarketVal = stmt ? safeNum2(stmt.graded_market_value, 0) : 0;
         const totalActiveCards = stmt ? Number(stmt.total_active_cards || 0) : financialSummary.inStockCount;
         const unvaluedCount = stmt ? Number(stmt.unvalued_card_count || 0) : 0;
         const excludedInactiveCount = stmt ? Number(stmt.excluded_inactive_count || 0) : soldCards.length;
-        const totalInventoryMarketVal = stmt ? safeNum(stmt.total_inventory_market_value, 0) : rawMarketVal + gradedMarketVal;
-        const invCostBasis = stmt ? safeNum(stmt.inventory_cost_basis, 0) : financialSummary.cogsBoxes;
+        const totalInventoryMarketVal = stmt ? safeNum2(stmt.total_inventory_market_value, 0) : rawMarketVal + gradedMarketVal;
+        const invCostBasis = stmt ? safeNum2(stmt.inventory_cost_basis, 0) : financialSummary.cogsBoxes;
         const costBasisSource = stmt?.cost_basis_source || (invCostBasis > 0 ? "expense_cogs" : "untracked");
-        const unrealizedGainLoss = stmt ? stmt.unrealized_gain_loss === null || stmt.unrealized_gain_loss === void 0 ? null : safeNum(stmt.unrealized_gain_loss, 0) : invCostBasis > 0 ? totalInventoryMarketVal - invCostBasis : null;
+        const unrealizedGainLoss = stmt ? stmt.unrealized_gain_loss === null || stmt.unrealized_gain_loss === void 0 ? null : safeNum2(stmt.unrealized_gain_loss, 0) : invCostBasis > 0 ? totalInventoryMarketVal - invCostBasis : null;
         const bs = stmt?.balance_sheet_summary || null;
-        const realizedNetCash = bs ? safeNum(bs.realized_net_cash, financialSummary.netProfit) : financialSummary.netProfit;
-        const netBusinessMarketBasis = bs ? safeNum(bs.total_net_business_value, realizedNetCash + totalInventoryMarketVal) : realizedNetCash + totalInventoryMarketVal;
-        const netBusinessCostBasis = bs ? safeNum(bs.total_net_business_value_cost_basis, realizedNetCash + invCostBasis) : realizedNetCash + invCostBasis;
+        const realizedNetCash = bs ? safeNum2(bs.realized_net_cash, financialSummary.netProfit) : financialSummary.netProfit;
+        const netBusinessMarketBasis = bs ? safeNum2(bs.total_net_business_value, realizedNetCash + totalInventoryMarketVal) : realizedNetCash + totalInventoryMarketVal;
+        const netBusinessCostBasis = bs ? safeNum2(bs.total_net_business_value_cost_basis, realizedNetCash + invCostBasis) : realizedNetCash + invCostBasis;
         const setBreakdown = Array.isArray(stmt?.set_breakdown) ? stmt.set_breakdown : [];
         const costBasisLabel = costBasisSource === "card_fields" ? "Card Acquisition Fields" : costBasisSource === "expense_cogs" ? "Tracked Box/Card COGS" : "Untracked";
         return /* @__PURE__ */ React.createElement("div", { className: "space-y-4 max-w-6xl" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center justify-between gap-2" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h2", { className: "text-sm font-extrabold text-white" }, "\u{1F4D2} Financial Statements \u2014 P&L & Balance Sheet"), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] text-slate-400" }, "Integrates realized cash P&L with current-state on-hand card inventory assets (respecting Raw vs. Graded slabs and manual/custom comp overrides; sold & archived cards excluded).")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2" }, /* @__PURE__ */ React.createElement(
@@ -36309,7 +37314,7 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
             className: `px-2.5 py-1.5 rounded-xl border text-xs font-bold transition text-center ${uiDensity === opt.id ? `${skin.accentActive} border-2 shadow` : "bg-slate-950/90 border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white"}`
           },
           opt.label
-        ))), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Auto-defaults to Compact on viewports \u22641440px wide or \u2264900px tall."))))), settingsCategory === "pricing_rules" && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(StorefrontPricingPolicyStudioCard, { skin, pushNotification }), /* @__PURE__ */ React.createElement(CompSourcesSettingsPanel, { skin, pushNotification }), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200` }, /* @__PURE__ */ React.createElement(
+        ))), /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Auto-defaults to Compact on viewports \u22641440px wide or \u2264900px tall."))))), settingsCategory === "pricing_rules" && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(StorefrontPricingPolicyStudioCard2, { skin, pushNotification }), /* @__PURE__ */ React.createElement(CompSourcesSettingsPanel, { skin, pushNotification }), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-4 space-y-3 transition-all duration-200` }, /* @__PURE__ */ React.createElement(
           ModHeader,
           {
             modKey: "alerts",
@@ -38751,7 +39756,7 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
               apply_uniform_crop: ingestAutoCrop,
               auto_split_flatbed: ingestAutoSplitFlatbed,
               enable_cardsight_fallback: ingestCardSightFb,
-              default_raw_price: safeNum(defaultRawPrice, 1),
+              default_raw_price: safeNum2(defaultRawPrice, 1),
               estimated_total: Math.max(1, orphanLastSavedCount || Number(orphanModalData?.paired_count || 1))
             });
           },
@@ -38932,7 +39937,7 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
           },
           "\u2716"
         )),
-        /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-h-0 overflow-y-auto p-4 space-y-3" }, potentialMatchesLoading ? /* @__PURE__ */ React.createElement("div", { className: "py-12 text-center text-xs text-slate-400" }, "Loading top candidate matches...") : /* @__PURE__ */ React.createElement(React.Fragment, null, potentialMatchesData?.active && /* @__PURE__ */ React.createElement("div", { className: "p-3 rounded-xl bg-slate-950/90 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-emerald-950 border border-emerald-600/70 text-emerald-300 text-[10px] font-bold mr-2" }, "#1 Active Match"), /* @__PURE__ */ React.createElement("span", { className: "font-bold text-white" }, potentialMatchesData.active.set_name, " \u2022 ", potentialMatchesData.active.subset_parallel || "Base", " #", potentialMatchesData.active.card_number, " \u2014 ", potentialMatchesData.active.player)), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-emerald-300 font-bold" }, (safeNum(potentialMatchesData.active.confidence_score, 0) * 100).toFixed(1), "%")), Array.isArray(potentialMatchesData?.candidates) && potentialMatchesData.candidates.length > 0 ? /* @__PURE__ */ React.createElement(
+        /* @__PURE__ */ React.createElement("div", { className: "flex-1 min-h-0 overflow-y-auto p-4 space-y-3" }, potentialMatchesLoading ? /* @__PURE__ */ React.createElement("div", { className: "py-12 text-center text-xs text-slate-400" }, "Loading top candidate matches...") : /* @__PURE__ */ React.createElement(React.Fragment, null, potentialMatchesData?.active && /* @__PURE__ */ React.createElement("div", { className: "p-3 rounded-xl bg-slate-950/90 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2 text-xs" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded bg-emerald-950 border border-emerald-600/70 text-emerald-300 text-[10px] font-bold mr-2" }, "#1 Active Match"), /* @__PURE__ */ React.createElement("span", { className: "font-bold text-white" }, potentialMatchesData.active.set_name, " \u2022 ", potentialMatchesData.active.subset_parallel || "Base", " #", potentialMatchesData.active.card_number, " \u2014 ", potentialMatchesData.active.player)), /* @__PURE__ */ React.createElement("span", { className: "font-mono text-emerald-300 font-bold" }, (safeNum2(potentialMatchesData.active.confidence_score, 0) * 100).toFixed(1), "%")), Array.isArray(potentialMatchesData?.candidates) && potentialMatchesData.candidates.length > 0 ? /* @__PURE__ */ React.createElement(
           "div",
           {
             "data-testid": "potential-matches-grid",
@@ -38942,7 +39947,7 @@ Grading Margin Uplift: +${fmtCurrency(s.grading_margin_uplift)} (${s.uplift_cand
             const rankNum = Number(cand.rank);
             const isSelected = Number(potentialMatchesSelectedRank) === rankNum;
             const thumbUrl = cand.front_image_url ? toAbsoluteHubUrl(cand.front_image_url) : "";
-            const confPct = (safeNum(cand.confidence_score, 0) * 100).toFixed(1);
+            const confPct = (safeNum2(cand.confidence_score, 0) * 100).toFixed(1);
             return /* @__PURE__ */ React.createElement(
               "label",
               {

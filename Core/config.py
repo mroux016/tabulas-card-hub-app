@@ -176,6 +176,7 @@ NOTIFICATIONS_CSV_COLUMNS = [
     "Message",
     "Severity",
     "Cleared",
+    "Unread_Badge",
 ]
 
 SOLD_CARDS_CSV_COLUMNS = [
@@ -2152,7 +2153,24 @@ def relocate_root_downloaded_files():
         shutil.rmtree(root_dl, ignore_errors=True)
 
 
-def ensure_directories():
+_ENSURE_DIRS_LOCK = threading.Lock()
+_ENSURED_DIRS_SIGS: set[tuple[str, str, str, bool]] = set()
+
+
+def ensure_directories(force: bool = False):
+    global _ENSURED_DIRS_SIGS
+    set_lib_key = str(globals().get("SET_LIBRARY_ROOT") or globals().get("SET_LIBRARY_DIR") or "")
+    cfg_sig = (
+        str(globals().get("HUB_DIR") or BASE_DIR),
+        set_lib_key,
+        str(ARCHIVE_DIR),
+        bool(is_sandbox_write_redirect_active()),
+    )
+    if not force:
+        with _ENSURE_DIRS_LOCK:
+            if cfg_sig in _ENSURED_DIRS_SIGS:
+                return
+
     dirs_to_create = [
         CORE_DIR,
         BACKUP_SUBDIR,
@@ -2220,6 +2238,8 @@ def ensure_directories():
             pass
     if not is_sandbox_write_redirect_active():
         relocate_root_downloaded_files()
+    with _ENSURE_DIRS_LOCK:
+        _ENSURED_DIRS_SIGS.add(cfg_sig)
 
 
 # ==============================================================================

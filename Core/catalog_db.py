@@ -27,6 +27,8 @@ _LOGGER = logging.getLogger(__name__)
 _CATALOG_WRITE_LOCK = threading.RLock()
 _CATALOG_CONN_LOCK = threading.Lock()
 _CATALOG_SYNC_META_LOCK = threading.Lock()
+_CATALOG_BG_INGEST_LOCK = threading.Lock()
+_CATALOG_BG_INGEST_INFLIGHT: set[str] = set()
 
 _CATALOG_ALL_CONNS: list[sqlite3.Connection] = []
 _CATALOG_TLS = threading.local()
@@ -641,6 +643,76 @@ def _persist_ingested_set(conn: sqlite3.Connection, payload: dict[str, Any], now
             )
 
 
+def get_catalog_set_summary_map(db_path: Optional[Path | str] = None) -> dict[str, dict[str, Any]]:
+    """
+    Fast single-query summary of all indexed sets (`GROUP BY set_id`) returning
+    `{set_key: {set_id, set_name, set_key, csv_path, csv_mtime, csv_size, subset_count, card_count, populated_cid_count}}`.
+    Read-only (`?mode=ro`); never blocks writers.
+    """
+    conn = _open_ro_conn(db_path)
+    if conn is None:
+        return {}
+    sql = """
+        SELECT
+            s.set_id,
+            s.set_name,
+            s.set_key,
+            s.csv_path,
+            s.csv_mtime,
+            s.csv_size,
+            COUNT(DISTINCT cc.subset_id) AS subset_count,
+            COUNT(cc.card_id) AS card_count,
+            SUM(CASE WHEN cc.tcdb_cid IS NOT NULL AND TRIM(cc.tcdb_cid) != '' AND TRIM(cc.tcdb_cid) != '0' THEN 1 ELSE 0 END) AS populated_cid_count
+        FROM sets s
+        LEFT JOIN catalog_cards cc ON cc.set_id = s.set_id
+        GROUP BY s.set_id
+    """
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        for r in conn.execute(sql).fetchall():
+            sk = str(r["set_key"] or "").strip()
+            entry = {
+                "set_id": int(r["set_id"]),
+                "set_name": str(r["set_name"] or ""),
+                "set_key": sk,
+                "csv_path": str(r["csv_path"] or ""),
+                "csv_mtime": int(r["csv_mtime"] or -1),
+                "csv_size": int(r["csv_size"] or -1),
+                "subset_count": int(r["subset_count"] or 0),
+                "card_count": int(r["card_count"] or 0),
+                "populated_cid_count": int(r["populated_cid_count"] or 0),
+            }
+            if sk:
+                out[sk] = entry
+    except Exception:
+        return {}
+    return out
+
+
+def _spawn_bg_catalog_ingest(set_name: str, chk_dir: Path, db_p: Path) -> None:
+    key = f"{_norm_key(db_p)}|{str(set_name or '*').casefold()}"
+    with _CATALOG_BG_INGEST_LOCK:
+        if key in _CATALOG_BG_INGEST_INFLIGHT:
+            return
+        _CATALOG_BG_INGEST_INFLIGHT.add(key)
+
+    def _bg() -> None:
+        try:
+            sync_set_checklists_to_catalog(
+                set_name=set_name or None,
+                set_checklists_dir=chk_dir,
+                db_path=db_p,
+                blocking=True,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Background catalog ingest error for %s: %s", set_name or "*", exc)
+        finally:
+            with _CATALOG_BG_INGEST_LOCK:
+                _CATALOG_BG_INGEST_INFLIGHT.discard(key)
+
+    threading.Thread(target=_bg, name=f"catalog-ingest-{str(set_name or 'all')[:24]}", daemon=True).start()
+
+
 def sync_set_checklists_to_catalog(
     set_name: Optional[str] = None,
     *,
@@ -652,8 +724,9 @@ def sync_set_checklists_to_catalog(
     Incrementally syncs `Set_Checklists/*.csv` (or a single set CSV when `set_name` is given)
     into `Data/catalog.sqlite3`, skipping unchanged `(csv_path, csv_mtime, csv_size)`.
 
-    When `blocking=False` (HTTP read paths): if `_CATALOG_WRITE_LOCK` is held by another
-    thread OR the DB already has `set_name` indexed, returns immediately without blocking!
+    CSV files are parsed BEFORE acquiring `_CATALOG_WRITE_LOCK` so readers/writers never
+    stall on disk CSV parsing. When `blocking=False` (HTTP read paths), returns immediately
+    and schedules a deduplicated background ingest daemon thread if a set isn't indexed yet.
     """
     db_p = get_catalog_db_path(db_path)
     chk_dir = _resolve_set_checklists_dir(set_checklists_dir)
@@ -681,66 +754,72 @@ def sync_set_checklists_to_catalog(
 
             if _has_indexed_set_ro(db_p, canonical_set_key(normalize_set_name(set_name))):
                 return {"ok": True, "synced_files": 0, "skipped_files": len(file_sigs), "deleted_files": 0, "nonblocking_hit": True}
-        acquired = _CATALOG_WRITE_LOCK.acquire(blocking=False)
-        if not acquired:
-            return {"ok": True, "synced_files": 0, "skipped_files": len(file_sigs), "deleted_files": 0, "lock_busy": True}
-    else:
-        _CATALOG_WRITE_LOCK.acquire()
+        if target_files:
+            _spawn_bg_catalog_ingest(str(set_name or ""), chk_dir, db_p)
+        return {"ok": True, "synced_files": 0, "skipped_files": len(file_sigs), "deleted_files": 0, "bg_scheduled": bool(target_files)}
+
+    # Step 1: Compare file mtimes/sizes using a lock-free RO connection
+    meta_rows: dict[str, tuple[int, int, int]] = {}
+    ro_conn = _open_ro_conn(db_p)
+    if ro_conn is not None:
+        try:
+            meta_rows = {
+                os.path.normcase(str(r[0] or "")): (int(r[1] or -1), int(r[2] or -1), int(r[3]))
+                for r in ro_conn.execute("SELECT csv_path, csv_mtime, csv_size, set_id FROM sets WHERE csv_path IS NOT NULL").fetchall()
+            }
+        except Exception:
+            meta_rows = {}
+
+    to_ingest: list[Path] = []
+    skipped_files = 0
+    sig_by_nc = {os.path.normcase(fp): (mt, sz) for fp, mt, sz in file_sigs}
+    for p in target_files:
+        p_nc = os.path.normcase(str(p.resolve()))
+        sig = sig_by_nc.get(p_nc)
+        if sig is None:
+            continue
+        prev = meta_rows.get(p_nc)
+        if prev is not None and (prev[0], prev[1]) == sig:
+            skipped_files += 1
+        else:
+            to_ingest.append(p)
+
+    to_delete_ids: list[int] = []
+    if set_name is None:
+        present_nc = set(sig_by_nc.keys())
+        to_delete_ids = [vals[2] for p_nc, vals in meta_rows.items() if p_nc not in present_nc]
+
+    # Step 2: Parse CSV files BEFORE acquiring `_CATALOG_WRITE_LOCK`
+    ingested_payloads: list[dict[str, Any]] = []
+    if to_ingest:
+        for p in to_ingest:
+            try:
+                ingested_payloads.append(_ingest_single_checklist_csv(p, hint_set_name=str(set_name or "")))
+            except Exception as exc:
+                _LOGGER.warning("Catalog SQLite ingest skipped %s: %s", p.name, exc)
 
     synced_files = 0
-    skipped_files = 0
     deleted_files = 0
     now_iso = _utc_now_iso()
 
-    try:
-        db_p = ensure_catalog_schema(db_p)
-        conn = _open_write_conn(db_p, operation="catalog_sync_checklists")
-        meta_rows = {
-            os.path.normcase(str(r[0] or "")): (int(r[1] or -1), int(r[2] or -1), int(r[3]))
-            for r in conn.execute("SELECT csv_path, csv_mtime, csv_size, set_id FROM sets WHERE csv_path IS NOT NULL").fetchall()
-        }
-
-        to_ingest: list[Path] = []
-        sig_by_nc = {os.path.normcase(fp): (mt, sz) for fp, mt, sz in file_sigs}
-        for p in target_files:
-            p_nc = os.path.normcase(str(p.resolve()))
-            sig = sig_by_nc.get(p_nc)
-            if sig is None:
-                continue
-            prev = meta_rows.get(p_nc)
-            if prev is not None and (prev[0], prev[1]) == sig:
-                skipped_files += 1
-            else:
-                to_ingest.append(p)
-
-        to_delete_ids: list[int] = []
-        if set_name is None:
-            present_nc = set(sig_by_nc.keys())
-            to_delete_ids = [vals[2] for p_nc, vals in meta_rows.items() if p_nc not in present_nc]
-
-        if to_ingest or to_delete_ids:
-            ingested_payloads: list[dict[str, Any]] = []
-            for p in to_ingest:
+    if ingested_payloads or to_delete_ids or not db_p.is_file():
+        with _CATALOG_WRITE_LOCK:
+            db_p = ensure_catalog_schema(db_p)
+            conn = _open_write_conn(db_p, operation="catalog_sync_checklists")
+            if ingested_payloads or to_delete_ids:
+                conn.execute("BEGIN IMMEDIATE")
                 try:
-                    ingested_payloads.append(_ingest_single_checklist_csv(p, hint_set_name=str(set_name or "")))
-                except Exception as exc:
-                    _LOGGER.warning("Catalog SQLite ingest skipped %s: %s", p.name, exc)
-
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for del_id in to_delete_ids:
-                    conn.execute("DELETE FROM sets WHERE set_id = ?", (del_id,))
-                    deleted_files += 1
-                for pl in ingested_payloads:
-                    _persist_ingested_set(conn, pl, now_iso)
-                    synced_files += 1
-                _set_meta(conn, "last_sync_at", now_iso)
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-    finally:
-        _CATALOG_WRITE_LOCK.release()
+                    for del_id in to_delete_ids:
+                        conn.execute("DELETE FROM sets WHERE set_id = ?", (del_id,))
+                        deleted_files += 1
+                    for pl in ingested_payloads:
+                        _persist_ingested_set(conn, pl, now_iso)
+                        synced_files += 1
+                    _set_meta(conn, "last_sync_at", now_iso)
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
 
     with _CATALOG_SYNC_META_LOCK:
         _CATALOG_SIG_CACHE[cache_key] = (now_mono, len(file_sigs), sig_tuple)

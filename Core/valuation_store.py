@@ -2433,3 +2433,182 @@ def record_v2_valuation_history_snapshot(
         )
     except Exception:
         return None
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("true", "1", "yes", "y")
+
+
+def compute_live_urgent_alerts(
+    inventory_records: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    alert_settings: Optional[Mapping[str, Any]] = None,
+    v2_db_path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """
+    Computes live Home Dashboard urgent alerts directly from current in-stock inventory
+    records (NO hardcoded 250 cap freeze):
+      - `GRADING_OPPORTUNITY`: ungraded in-stock card with net grading EV >= `min_grade_net_gain`
+        (default 15.0) and ROI >= `min_grade_roi_pct` (default 35.0) (or explicit Grade action
+        when EV meets threshold).
+      - `NEEDS_REVALUE`: in-stock card flagged `Needs_Revalue == True`.
+      - `PRICING_ANOMALY`: in-stock card with `sold_stale_warning` / `Pricing_Anomaly`,
+        dramatic `Rec_Sale_Price` vs `Raw_Price` mismatch (>= 3x or <= 0.35x when Raw >= $5),
+        or graded slab (`Is_Graded=True`) missing `Raw_Price` (`<= 0`).
+    """
+    cfg = alert_settings if isinstance(alert_settings, Mapping) else {}
+    min_gain = _to_float_or_none(cfg.get("min_grade_net_gain"))
+    if min_gain is None:
+        min_gain = 15.0
+    min_roi = _to_float_or_none(cfg.get("min_grade_roi_pct"))
+    if min_roi is None:
+        min_roi = 35.0
+
+    rows = list(inventory_records or ())
+    if not rows:
+        return {
+            "alerts": [],
+            "summary": {
+                "total": 0,
+                "grading_opportunities": 0,
+                "stale_or_needs_revalue": 0,
+                "pricing_anomalies": 0,
+            },
+        }
+
+    v2_map: dict[str, dict[str, Any]] = {}
+    if v2_db_path is not None:
+        try:
+            skus = [_clean_str(r.get("SKU") or r.get("sku")) for r in rows if _clean_str(r.get("SKU") or r.get("sku"))]
+            if skus:
+                v2_map = get_v2_audit_summaries_by_skus(skus, db_path=v2_db_path)
+        except Exception:
+            v2_map = {}
+
+    alerts: list[dict[str, Any]] = []
+    cnt_grade = 0
+    cnt_reval = 0
+    cnt_anom = 0
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    for rec in rows:
+        if not isinstance(rec, Mapping):
+            continue
+        status_low = _clean_str(rec.get("Status") or rec.get("status")).lower()
+        if status_low == "sold":
+            continue
+
+        sku = _clean_str(rec.get("SKU") or rec.get("sku"))
+        set_name = _clean_str(rec.get("Set") or rec.get("set_name"))
+        subset = _clean_str(rec.get("Subset") or rec.get("subset") or "Base")
+        card_num = _clean_str(rec.get("Card Number") or rec.get("Card_Number") or rec.get("card_number"))
+        player = _clean_str(rec.get("Player") or rec.get("player"))
+        card_desc = f"{set_name} #{card_num} {player} [{subset}]".strip()
+        v2_s = v2_map.get(sku) or {}
+
+        is_graded = _is_truthy_flag(rec.get("Is_Graded")) or bool(
+            _clean_str(rec.get("Grading_Company")) and _clean_str(rec.get("Graded_Grade"))
+        )
+        raw_price = _to_float_or_none(rec.get("Raw_Price") or rec.get("raw_price")) or 0.0
+        rec_sale = _to_float_or_none(rec.get("Rec_Sale_Price") or rec.get("rec_sale_price")) or 0.0
+        rec_action = _clean_str(rec.get("Recommended_Action") or rec.get("recommended_action"))
+        rec_action_up = rec_action.upper()
+        priced_at = _clean_str(rec.get("Last_Priced_At") or v2_s.get("updated_at") or now_ts)
+
+        net_gain = _to_float_or_none(
+            rec.get("Optimal_Net_Gain")
+            if rec.get("Optimal_Net_Gain") not in (None, "")
+            else (
+                rec.get("Max_Net_Gain")
+                if rec.get("Max_Net_Gain") not in (None, "")
+                else (
+                    rec.get("Grading_Net_EV")
+                    if rec.get("Grading_Net_EV") not in (None, "")
+                    else rec.get("Best_Grade_EV")
+                )
+            )
+        )
+        roi_pct = _to_float_or_none(rec.get("Grading_ROI_Pct") or rec.get("grading_roi_pct"))
+        if roi_pct is None and net_gain is not None and raw_price > 0.0:
+            roi_pct = (net_gain / raw_price) * 100.0
+
+        # 1. GRADING_OPPORTUNITY
+        if (not is_graded) and net_gain is not None and net_gain >= min_gain:
+            eff_roi = roi_pct if roi_pct is not None else 0.0
+            if eff_roi >= min_roi or "GRADE" in rec_action_up:
+                cnt_grade += 1
+                alerts.append({
+                    "timestamp": priced_at,
+                    "alert_type": "GRADING_OPPORTUNITY",
+                    "severity": "high",
+                    "sku": sku,
+                    "card_desc": card_desc,
+                    "old_action": "RAW",
+                    "new_action": rec_action or f"GRADE (+${net_gain:.2f} EV)",
+                    "old_price": f"{raw_price:.2f}",
+                    "new_price": f"{(raw_price + net_gain):.2f}",
+                    "pct_change": f"{eff_roi:+.1f}%",
+                    "net_gain": round(net_gain, 2),
+                    "roi_pct": round(eff_roi, 1),
+                    "reason": f"Net grading EV +${net_gain:.2f} ({eff_roi:.0f}% ROI)",
+                })
+
+        # 2. NEEDS_REVALUE
+        if _is_truthy_flag(rec.get("Needs_Revalue")):
+            cnt_reval += 1
+            rev_reason = _clean_str(rec.get("Needs_Revalue_Reason")) or "Flagged for fresh market valuation"
+            alerts.append({
+                "timestamp": priced_at,
+                "alert_type": "NEEDS_REVALUE",
+                "severity": "warning",
+                "sku": sku,
+                "card_desc": card_desc,
+                "old_action": rec_action or "N/A",
+                "new_action": "REVALUE",
+                "old_price": f"{raw_price:.2f}",
+                "new_price": f"{rec_sale:.2f}" if rec_sale > 0 else f"{raw_price:.2f}",
+                "pct_change": "0.0%",
+                "reason": rev_reason,
+            })
+
+        # 3. PRICING_ANOMALY
+        anom_reason = ""
+        if _is_truthy_flag(rec.get("sold_stale_warning")) or _is_truthy_flag(v2_s.get("sold_stale_warning")):
+            anom_reason = "Sold comps stale warning"
+        elif _is_truthy_flag(rec.get("Pricing_Anomaly")):
+            anom_reason = _clean_str(rec.get("Pricing_Anomaly_Reason")) or "Pricing anomaly flagged"
+        elif is_graded and raw_price <= 0.0:
+            anom_reason = "Graded slab missing baseline price"
+        elif raw_price >= 5.0 and rec_sale > 0.0:
+            ratio = rec_sale / raw_price
+            if ratio >= 3.0 or ratio <= 0.35:
+                anom_reason = f"Rec Sale (${rec_sale:.2f}) vs Raw (${raw_price:.2f}) mismatch ({ratio:.2f}x)"
+
+        if anom_reason:
+            cnt_anom += 1
+            pct_diff = ((rec_sale - raw_price) / raw_price * 100.0) if (raw_price > 0 and rec_sale > 0) else 0.0
+            alerts.append({
+                "timestamp": priced_at,
+                "alert_type": "PRICING_ANOMALY",
+                "severity": "warning",
+                "sku": sku,
+                "card_desc": card_desc,
+                "old_action": rec_action or "N/A",
+                "new_action": "REVIEW PRICE",
+                "old_price": f"{raw_price:.2f}",
+                "new_price": f"{rec_sale:.2f}" if rec_sale > 0 else f"{raw_price:.2f}",
+                "pct_change": f"{pct_diff:+.1f}%",
+                "reason": anom_reason,
+            })
+
+    return {
+        "alerts": alerts,
+        "summary": {
+            "total": len(alerts),
+            "grading_opportunities": cnt_grade,
+            "stale_or_needs_revalue": cnt_reval,
+            "pricing_anomalies": cnt_anom,
+        },
+    }

@@ -1417,6 +1417,8 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
         "/api/system/prewarm-status",
         "/api/market/active-supply?sku=1000001",
         "/api/notifications",
+        "/api/cf/status",
+        "/api/idle-governor/status",
         "/api/sold-cards",
         "/api/inventory/card-level",
         "/api/sales/set-blurb?set=2026%20Topps%20Baseball",
@@ -1690,6 +1692,9 @@ def test_programmatic_100_percent_route_coverage_and_zero_500s(isolated_bughunt_
     hit("POST", "/api/jobs/queue/remove", {"lane": "slot_1", "index": 0})
     hit("POST", "/api/jobs/queue/clear", {"lane": "slot_1"})
     hit("POST", "/api/lanes/clear", {"lane": "slot_1"})
+    hit("POST", "/api/cf/skip", {"domain": "130point.com", "cooldown_seconds": 60})
+    hit("POST", "/api/activity/ping", {"source": "ui", "route": "/"})
+    hit("POST", "/api/idle-governor/run-now", {"task_id": ""})
 
     hit("POST", "/api/scraper/plan-preview", {"mode": "checklist_only"})
     hit("POST", "/api/scraper/settings", {"scraper_proxy_pool": []})

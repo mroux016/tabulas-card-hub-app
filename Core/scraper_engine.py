@@ -2240,6 +2240,29 @@ def safe_get(
                                 capability="images" if is_img_url else "both",
                             )
                             learner.record_cf_challenge(ep_key)
+                            try:
+                                from Core.cf_clearance_manager import is_domain_skipped as _tcdb_cf_skip, request_cf_clearance as _tcdb_cf_req
+
+                                if _tcdb_cf_skip("tcdb.com"):
+                                    log_msg("  ⏭️ [CF Skip] tcdb.com Cloudflare clearance skipped for this session.")
+                                    return None
+                                cf_r = _tcdb_cf_req(
+                                    "tcdb.com",
+                                    lane="tcdb",
+                                    reason="TCDB Cloudflare challenge — complete verification to continue",
+                                    target_url=clean_url,
+                                    stop_check=is_stop_requested,
+                                )
+                                if cf_r.get("skipped"):
+                                    log_msg("  ⏭️ [CF Skip] tcdb.com Cloudflare clearance skipped for this session.")
+                                    return None
+                                if cf_r.get("cleared") and isinstance(cf_r.get("cookies"), dict):
+                                    req_session.cookies.update(cf_r["cookies"])
+                                    if cf_r.get("user_agent"):
+                                        req_session.headers.update({"User-Agent": str(cf_r["user_agent"])})
+                                    continue
+                            except Exception:
+                                pass
                             if circuit_breaker is not None:
                                 action = circuit_breaker.handle_block(403, clean_url, req_session)
                                 if action == "retry":
@@ -2275,6 +2298,30 @@ def safe_get(
             elif res.status_code == 403:
                 _record_status(403, "403")
                 learner.record_cf_challenge(ep_key)
+                try:
+                    from Core.cf_clearance_manager import is_domain_skipped as _tcdb_cf_skip, request_cf_clearance as _tcdb_cf_req
+
+                    if _tcdb_cf_skip("tcdb.com"):
+                        log_msg("  ⏭️ [CF Skip] tcdb.com Cloudflare clearance skipped for this session.")
+                        return None
+                    if circuit_breaker is None:
+                        cf_r = _tcdb_cf_req(
+                            "tcdb.com",
+                            lane="tcdb",
+                            reason="TCDB HTTP 403 Cloudflare challenge — complete verification to continue",
+                            target_url=clean_url,
+                            stop_check=is_stop_requested,
+                        )
+                        if cf_r.get("skipped"):
+                            log_msg("  ⏭️ [CF Skip] tcdb.com Cloudflare clearance skipped for this session.")
+                            return None
+                        if cf_r.get("cleared") and isinstance(cf_r.get("cookies"), dict):
+                            req_session.cookies.update(cf_r["cookies"])
+                            if cf_r.get("user_agent"):
+                                req_session.headers.update({"User-Agent": str(cf_r["user_agent"])})
+                            continue
+                except Exception:
+                    pass
                 if circuit_breaker is not None:
                     action = circuit_breaker.handle_block(403, clean_url, req_session)
                     if action == "retry":
@@ -9073,11 +9120,11 @@ def run_tcdb_checklist_pipeline(
                 time.sleep(1.5)
         clear_resume_state()
     finally:
-        if dirty_sets_cb:
+        if dirty_sets:
             try:
                 notify_post_download_cache_and_visual_sync(
-                    dirty_sets_cb,
-                    reason="tcdb_checklist_and_images",
+                    dirty_sets,
+                    reason="tcdb_checklist_pipeline",
                     log_cb=log_msg,
                 )
             except Exception:
@@ -9464,6 +9511,43 @@ def _count_pending_catalog_downloads(
     return pending_f, pending_b
 
 
+_LAST_DL_SUMMARY_LOCK = threading.Lock()
+_LAST_DL_SUMMARY: dict[str, Any] = {"sets": [], "newly_downloaded": 0, "reason": ""}
+
+
+def _record_last_image_download_summary(sets: Sequence[str], newly_downloaded: int, reason: str = "") -> None:
+    clean_sets: list[str] = []
+    seen_s: set[str] = set()
+    for s in (sets or ()):
+        sv = str(s or "").strip()
+        if sv and sv.lower() not in seen_s:
+            seen_s.add(sv.lower())
+            clean_sets.append(sv)
+    with _LAST_DL_SUMMARY_LOCK:
+        _LAST_DL_SUMMARY["sets"] = clean_sets
+        _LAST_DL_SUMMARY["newly_downloaded"] = max(0, int(newly_downloaded or 0))
+        _LAST_DL_SUMMARY["reason"] = str(reason or "")
+    if clean_sets and int(newly_downloaded or 0) > 0:
+        try:
+            from Core.idle_governor import enqueue_micro_task
+
+            enqueue_micro_task(
+                "visual_index_sync",
+                {"sets": clean_sets, "newly_downloaded": int(newly_downloaded)},
+            )
+        except Exception:
+            pass
+
+
+def get_last_image_download_summary() -> dict[str, Any]:
+    with _LAST_DL_SUMMARY_LOCK:
+        return {
+            "sets": list(_LAST_DL_SUMMARY.get("sets") or []),
+            "newly_downloaded": int(_LAST_DL_SUMMARY.get("newly_downloaded") or 0),
+            "reason": str(_LAST_DL_SUMMARY.get("reason") or ""),
+        }
+
+
 def mode_download_all_catalog_images(
     target_queue: Optional[dict[str, str]] = None,
     max_cards_per_run: Optional[int] = DEFAULT_MAX_CARDS_PER_RUN,
@@ -9491,8 +9575,9 @@ def mode_download_all_catalog_images(
     dead_fronts_pre = load_dead_fronts_cache()
     pend_f, pend_b = _count_pending_catalog_downloads(queue_items, dead_backs_pre, dead_fronts_pre)
     if pend_f == 0 and pend_b == 0:
+        _record_last_image_download_summary([], 0, reason="tcdb_download_all_images")
         log_msg(f"✅ [FAST-SKIP] All {len(queue_items)} queued set(s) have 0 pending catalog image downloads on disk.")
-        return
+        return {"newly_downloaded": 0, "sets_with_new_downloads": []}
 
     cap_note = f", cap={max_cards_per_run:,}/run" if (max_cards_per_run is not None and max_cards_per_run > 0) else ""
     log_msg(f"📥 Launching PURE Front & Back Image Download (Catalog-Only, {pend_f:,} fronts / {pend_b:,} backs pending{cap_note}) for {len(queue)} set(s)...")
@@ -9502,6 +9587,7 @@ def mode_download_all_catalog_images(
     cb = circuit_breaker or CloudflareImageCircuitBreaker(stop_check=is_stop_requested)
     sets_with_new_downloads: list[str] = []
     seen_dl_sets: set[str] = set()
+    newly_downloaded_total = 0
 
     def _mark_set_dl(s_title: str) -> None:
         if s_title and s_title.lower() not in seen_dl_sets:
@@ -9838,6 +9924,7 @@ def mode_download_all_catalog_images(
             if dead_fronts_dirty:
                 save_dead_fronts_cache(dead_fronts)
             if (dl_f + dl_b) > 0:
+                newly_downloaded_total += int(dl_f + dl_b)
                 _mark_set_dl(chk_title)
                 sync_set_library_download_status(target_set_name=chk_title, rebuild_master_checklist=True)
             learner.record_set_run_timing(
@@ -9858,16 +9945,19 @@ def mode_download_all_catalog_images(
                 f"NoBack/Cached Skipped: {skip_noback:,} | 404 Misses: {miss_f:,}F/{miss_b:,}B"
             )
     finally:
-        if sets_with_new_downloads:
+        _record_last_image_download_summary(sets_with_new_downloads, newly_downloaded_total, reason="tcdb_download_all_images")
+        if sets_with_new_downloads and newly_downloaded_total > 0:
             try:
                 notify_post_download_cache_and_visual_sync(
                     sets_with_new_downloads,
                     reason="tcdb_download_all_images",
+                    dispatch_visual_sync=False,
                     log_cb=log_msg,
                 )
             except Exception:
                 pass
         cleanup_orphaned_drivers()
+    return {"newly_downloaded": newly_downloaded_total, "sets_with_new_downloads": list(sets_with_new_downloads)}
 
 
 def mode_checklist_and_images_card_by_card(
@@ -9911,6 +10001,8 @@ def mode_checklist_and_images_card_by_card(
             "mode_key": "checklist_and_images",
         }
         dirty_sets_cb: list[str] = []
+        cb_newly_downloaded_total = 0
+        cb_sets_with_new_dl: list[str] = []
         for idx, (set_url, folder_name) in enumerate(queue_items, 1):
             set_m = (pre["per_set_metrics"] or {}).get(set_url, {})
             p_ctx["set_index"] = idx
@@ -9955,6 +10047,10 @@ def mode_checklist_and_images_card_by_card(
                 defer_cache_refresh=True,
             )
             if set_meta.get("dirty"):
+                dl_this_set = int(set_meta.get("images_downloaded") or 0)
+                if dl_this_set > 0:
+                    cb_newly_downloaded_total += dl_this_set
+                    cb_sets_with_new_dl.append(chk_title)
                 if not df_set.empty:
                     _merge_set_checklist_into_master(df_set, chk_title, replace_set_cleanly=True)
                 sync_set_library_download_status(
@@ -9980,11 +10076,13 @@ def mode_checklist_and_images_card_by_card(
                 time.sleep(max(2, int(cooldown_seconds)))
         clear_resume_state()
     finally:
+        _record_last_image_download_summary(cb_sets_with_new_dl, cb_newly_downloaded_total, reason="tcdb_checklist_and_images")
         if dirty_sets_cb:
             try:
                 notify_post_download_cache_and_visual_sync(
                     dirty_sets_cb,
                     reason="tcdb_checklist_and_images",
+                    dispatch_visual_sync=False,
                     log_cb=log_msg,
                 )
             except Exception:
@@ -9995,6 +10093,7 @@ def mode_checklist_and_images_card_by_card(
         from Core.database import load_master_checklist
         load_master_checklist(CHECKLIST_PATH, force_reload=True)
     log_msg(f"🎉 Completed Combined Card-by-Card Checklist + Images for {total_sets} set(s)!")
+    return {"newly_downloaded": cb_newly_downloaded_total, "sets_with_new_downloads": list(cb_sets_with_new_dl)}
 
 
 def mode_image_update_pipeline(target_queue: Optional[dict[str, str]] = None):
@@ -10619,6 +10718,34 @@ def get_tracked_set_queue_metrics(
     }
 
 
+def _plan_preview_cache_path() -> Path:
+    import Core.config as _cfg_pc
+
+    return Path(_cfg_pc.CACHE_SYSTEM_DIR) / "plan_preview_cache.json"
+
+
+def _load_plan_preview_cache_disk() -> dict:
+    p = _plan_preview_cache_path()
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_plan_preview_cache_disk(data: dict) -> None:
+    try:
+        import Core.config as _cfg_pc
+
+        p = _cfg_pc.resolve_sandbox_write_path(_plan_preview_cache_path())
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _cfg_pc.atomic_write_text(p, json.dumps(data, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def build_scraper_execution_plan(
     target_queue: Optional[dict[str, str]] = None,
     mode_key: str = "checklist_only",
@@ -10627,23 +10754,162 @@ def build_scraper_execution_plan(
 ) -> dict:
     """
     Purely local single-pass dry-run execution planner (0 TCDB HTTP requests):
-    Inspects `Set_Checklists/*.csv` (via `csv.reader`), `<set>_checkpoint.json`,
-    `<set>_catalog.json`, `Reference_Library` images (via `os.scandir()`),
-    `dead_backs_cache`, `dead_fronts_cache`, and `AdaptiveRateLearner` pacing once per set
-    using an mtime/size-keyed in-memory cache.
-    When `all_modes=True`, returns `{"plan": selected_plan, "plans_by_mode": {...}}`
-    for instant zero-API mode-tab switching in the UI.
+    Uses `catalog_db.get_catalog_set_summary_map()` fast path for `checklist_only`,
+    plus persistent mtime/size-keyed `Cache/System/plan_preview_cache.json` so repeat
+    calls return in `<50ms` and only inspect sets in `target_queue`.
     """
     ensure_directories()
-    meta_map = load_tracked_sets_meta(prioritize=True)
-    queue = target_queue or {u: m["folder_name"] for u, m in meta_map.items()}
-    dead_backs = load_dead_backs_cache()
-    dead_fronts = load_dead_fronts_cache()
+    if target_queue:
+        queue = dict(target_queue)
+    else:
+        meta_map = load_tracked_sets_meta(prioritize=True)
+        queue = {u: m["folder_name"] for u, m in meta_map.items()}
+    norm_mode_req = "upgrade" if mode_key == "image_update" else (mode_key if mode_key in _PLAN_MODES_CANON else "checklist_only")
+
     db_mt, _ = _stat_mtime_size(DEAD_BACKS_CACHE_FILE if DEAD_BACKS_CACHE_FILE.exists() else None)
     df_mt, _ = _stat_mtime_size(DEAD_FRONTS_CACHE_FILE if DEAD_FRONTS_CACHE_FILE.exists() else None)
+
+    sig_parts: list[Any] = [norm_mode_req, bool(force_refresh), bool(all_modes), db_mt, df_mt]
+    for set_url, folder_name in sorted(queue.items()):
+        chk_title = canonicalize_checklist_set_title(folder_name.replace("_", " ").strip())
+        csv_p, cp_p, cat_p, set_dir = _resolve_plan_file_paths(chk_title, folder_name)
+        sig_parts.append((
+            set_url,
+            folder_name,
+            _stat_mtime_size(csv_p),
+            _stat_mtime_size(cp_p),
+            _stat_mtime_size(cat_p) if (all_modes or norm_mode_req != "checklist_only") else (0.0, 0),
+            _stat_mtime_size(set_dir if set_dir.exists() else None) if (all_modes or norm_mode_req != "checklist_only") else (0.0, 0),
+        ))
+    cache_sig = hashlib.sha256(json.dumps(sig_parts, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()[:24]
+    with _PLAN_CACHE_LOCK:
+        mem_disk = _PLAN_SET_STATS_CACHE.get(("__plan_preview__", cache_sig))
+        if mem_disk is not None:
+            return mem_disk
+    disk_cache = _load_plan_preview_cache_disk()
+    if disk_cache.get("sig") == cache_sig and isinstance(disk_cache.get("payload"), dict):
+        with _PLAN_CACHE_LOCK:
+            _PLAN_SET_STATS_CACHE[("__plan_preview__", cache_sig)] = disk_cache["payload"]
+        return disk_cache["payload"]
+
     learner = get_rate_learner()
     tcdb_ep = (learner._state.get("endpoints") or {}).get("tcdb_domain") or {}
     safe_rpm = max(8.0, float(tcdb_ep.get("safe_rpm", 23.5) or 23.5))
+
+    # Fast SQL summary path for checklist_only (avoids full catalog JSON & SHA256 parsing)
+    if norm_mode_req == "checklist_only" and not all_modes:
+        try:
+            from Core.catalog_db import get_catalog_set_summary_map
+
+            cat_summary_map = get_catalog_set_summary_map()
+        except Exception:
+            cat_summary_map = {}
+
+        agg_chk = {
+            "subsets_unchanged_skipped": 0,
+            "subsets_to_update": 0,
+            "estimated_http_requests": 0,
+            "per_set": [],
+        }
+        for set_url, folder_name in queue.items():
+            chk_title = canonicalize_checklist_set_title(folder_name.replace("_", " ").strip())
+            try:
+                from Core.database import canonical_set_key
+                sk_lookup = canonical_set_key(chk_title)
+            except Exception:
+                sk_lookup = chk_title.lower()
+            c_sum = cat_summary_map.get(sk_lookup)
+            if c_sum and not force_refresh:
+                sub_cnt = max(0, int(c_sum.get("subset_count") or 0))
+                card_cnt = max(0, int(c_sum.get("card_count") or 0))
+                pop_cids = max(0, int(c_sum.get("populated_cid_count") or 0))
+                if card_cnt > 0 and pop_cids >= int(card_cnt * 0.95):
+                    skip_s, upd_s, reqs = sub_cnt, 0, 1
+                else:
+                    skip_s, upd_s, reqs = 0, max(1, sub_cnt), 1 + max(1, sub_cnt) * 2
+            elif c_sum and force_refresh:
+                sub_cnt = max(1, int(c_sum.get("subset_count") or 1))
+                skip_s, upd_s, reqs = 0, sub_cnt, 2 + sub_cnt * 2
+            else:
+                csv_p, _, _, _ = _resolve_plan_file_paths(chk_title, folder_name)
+                if csv_p is None:
+                    skip_s, upd_s, reqs = 0, 1, 3
+                else:
+                    row_cnt = 0
+                    pop_cids = 0
+                    seen_subs: set[str] = set()
+                    try:
+                        with open(csv_p, "r", encoding="utf-8-sig", newline="") as fh:
+                            rdr = csv.reader(fh)
+                            hdr = next(rdr, [])
+                            col_i = {str(h).strip(): idx for idx, h in enumerate(hdr)}
+                            i_sub = col_i.get("Subset")
+                            i_cid = col_i.get("TCDB_CID")
+                            for row in rdr:
+                                if not row:
+                                    continue
+                                row_cnt += 1
+                                if i_sub is not None and i_sub < len(row):
+                                    seen_subs.add(str(row[i_sub] or "Base").strip().lower())
+                                if i_cid is not None and i_cid < len(row):
+                                    cv = str(row[i_cid] or "").strip()
+                                    if cv and cv not in ("0", "nan", "None"):
+                                        pop_cids += 1
+                    except Exception:
+                        pass
+                    sub_cnt = len(seen_subs) or 1
+                    if not force_refresh and row_cnt > 0 and pop_cids >= int(row_cnt * 0.95):
+                        skip_s, upd_s, reqs = sub_cnt, 0, 1
+                    else:
+                        skip_s, upd_s, reqs = 0, sub_cnt, 1 + (sub_cnt * 2) + (1 if force_refresh else 0)
+
+            set_eta_s = (reqs / safe_rpm) * 60.0 if reqs > 0 else 0.0
+            inc_eta_s = learner.estimate_incremental_subsets_eta("checklist_only", skip_s, upd_s)
+            set_eta_s = inc_eta_s if upd_s == 0 else max(set_eta_s, inc_eta_s)
+            agg_chk["subsets_unchanged_skipped"] += skip_s
+            agg_chk["subsets_to_update"] += upd_s
+            agg_chk["estimated_http_requests"] += reqs
+            agg_chk["per_set"].append({
+                "set_url": set_url,
+                "folder_name": folder_name,
+                "set_name": chk_title,
+                "subsets_skipped": skip_s,
+                "subsets_to_update": upd_s,
+                "missing_fronts": 0,
+                "missing_backs": 0,
+                "already_on_disk": 0,
+                "dead_cached_skipped": 0,
+                "estimated_requests": reqs,
+                "estimated_eta_seconds": int(round(set_eta_s)),
+                "estimated_eta_display": _format_eta_compact(set_eta_s),
+                "status": "Up to date" if upd_s == 0 else "Pending work",
+            })
+
+        total_eta_s = sum(float(ps.get("estimated_eta_seconds", 0) or 0) for ps in agg_chk["per_set"])
+        fast_plan = {
+            "mode": "checklist_only",
+            "force_refresh": bool(force_refresh),
+            "total_sets": len(queue),
+            "subsets_unchanged_skipped": agg_chk["subsets_unchanged_skipped"],
+            "subsets_to_update": agg_chk["subsets_to_update"],
+            "missing_front_images_queued": 0,
+            "missing_back_images_queued": 0,
+            "missing_images_queued": 0,
+            "already_on_disk_images": 0,
+            "skipped_dead_cached": 0,
+            "estimated_http_requests": agg_chk["estimated_http_requests"],
+            "safe_rpm": round(safe_rpm, 1),
+            "estimated_eta_seconds": int(round(total_eta_s)),
+            "estimated_eta_display": _format_eta_compact(total_eta_s),
+            "per_set": agg_chk["per_set"],
+        }
+        with _PLAN_CACHE_LOCK:
+            _PLAN_SET_STATS_CACHE[("__plan_preview__", cache_sig)] = fast_plan
+        _save_plan_preview_cache_disk({"sig": cache_sig, "payload": fast_plan})
+        return fast_plan
+
+    dead_backs = load_dead_backs_cache()
+    dead_fronts = load_dead_fronts_cache()
 
     agg = {
         mk: {
@@ -10724,9 +10990,11 @@ def build_scraper_execution_plan(
 
     norm_mode = "upgrade" if mode_key == "image_update" else (mode_key if mode_key in plans_by_mode else "checklist_only")
     selected_plan = plans_by_mode[norm_mode]
-    if all_modes:
-        return {"plan": selected_plan, "plans_by_mode": plans_by_mode}
-    return selected_plan
+    out_obj = {"plan": selected_plan, "plans_by_mode": plans_by_mode} if all_modes else selected_plan
+    with _PLAN_CACHE_LOCK:
+        _PLAN_SET_STATS_CACHE[("__plan_preview__", cache_sig)] = out_obj
+    _save_plan_preview_cache_disk({"sig": cache_sig, "payload": out_obj})
+    return out_obj
 
 
 # ==============================================================================

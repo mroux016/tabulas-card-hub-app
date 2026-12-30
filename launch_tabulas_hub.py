@@ -2886,7 +2886,7 @@ def _load_market_comps_index_safe() -> dict[str, dict]:
 
 def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) -> dict:
     """
-    Hydrates a card-level Values & Comps detail payload with:
+    Hydrates a card-level Values & Comps detail payload calling `build_values_comps_detail` ONCE:
       - `comp_provenance.json` (`comps_used`, `direct_url`, `matched_title`, `match_kind`, `source_quotes`)
       - `Market_Comps.csv` `Card_URL` / `Source_URL` fallback
       - Enriched `source_links` + backward-compatible `comp_sources`
@@ -2896,54 +2896,49 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
     from Core.comp_sources import load_comp_sources
     from Core.config import sanitize_filename_part
     from Core.market_engine import build_comp_key
-    from Core.valuation_store import build_values_comps_detail
+    from Core.valuation_store import build_values_card_key, build_values_comps_detail
 
-    base_detail = build_values_comps_detail(lookup_key, records)
-    summary_d = base_detail.get("card_summary") or {}
-    if not summary_d:
-        base_detail.setdefault("comp_sources", [])
-        return base_detail
-
-    resolved_card_key = str(base_detail.get("card_key") or "").strip()
-    copies_list = base_detail.get("copies") or []
-    top_sku = str(copies_list[0].get("sku") or "").strip().upper() if copies_list else ""
-    rep_rec = next(
-        (r for r in (records or []) if str(r.get("SKU") or "").strip().upper() == top_sku),
-        None,
-    ) if top_sku else None
-    print_run_val = str((rep_rec or {}).get("Print Run") or (rep_rec or {}).get("Print_Run") or "").strip()
-
-    comp_key = build_comp_key(
-        summary_d.get("set_name") or "",
-        summary_d.get("subset") or "Base",
-        summary_d.get("card_number") or "",
-        summary_d.get("player") or "",
-        print_run=print_run_val,
-    )
+    lookup_clean = str(lookup_key or "").strip()
+    lookup_up = lookup_clean.upper()
+    rep_rec = None
+    resolved_card_key = ""
+    if lookup_clean and records:
+        for r in records:
+            if str(r.get("SKU") or "").strip().upper() == lookup_up:
+                rep_rec = r
+                resolved_card_key = build_values_card_key(r)
+                break
+        if rep_rec is None:
+            for r in records:
+                ck_r = build_values_card_key(r)
+                if ck_r == lookup_clean:
+                    rep_rec = r
+                    resolved_card_key = ck_r
+                    break
 
     prov = None
-    try:
-        prov_store = load_comp_provenance()
-        prov = get_card_provenance(comp_key=comp_key, card_key=resolved_card_key, data=prov_store)
-    except Exception:
-        prov = None
-
     fallback_card_url = ""
-    comps_by_key = _load_market_comps_index_safe()
-    comp_row = comps_by_key.get(comp_key)
-    if not comp_row and print_run_val:
-        comp_key_nopr = build_comp_key(
-            summary_d.get("set_name") or "",
-            summary_d.get("subset") or "Base",
-            summary_d.get("card_number") or "",
-            summary_d.get("player") or "",
-            print_run="",
-        )
-        comp_row = comps_by_key.get(comp_key_nopr)
-    if isinstance(comp_row, dict):
-        fallback_card_url = str(comp_row.get("Card_URL") or comp_row.get("Source_URL") or "").strip()
-
     sources = load_comp_sources()
+    if rep_rec is not None:
+        print_run_val = str(rep_rec.get("Print Run") or rep_rec.get("Print_Run") or "").strip()
+        set_v = rep_rec.get("Set") or rep_rec.get("set_name") or ""
+        sub_v = rep_rec.get("Subset") or rep_rec.get("subset") or "Base"
+        num_v = rep_rec.get("Card Number") or rep_rec.get("Card_Number") or rep_rec.get("card_number") or ""
+        plr_v = rep_rec.get("Player") or rep_rec.get("player") or ""
+        comp_key = build_comp_key(set_v, sub_v, num_v, plr_v, print_run=print_run_val)
+        try:
+            prov_store = load_comp_provenance()
+            prov = get_card_provenance(comp_key=comp_key, card_key=resolved_card_key, data=prov_store)
+        except Exception:
+            prov = None
+        comps_by_key = _load_market_comps_index_safe()
+        comp_row = comps_by_key.get(comp_key)
+        if not comp_row and print_run_val:
+            comp_key_nopr = build_comp_key(set_v, sub_v, num_v, plr_v, print_run="")
+            comp_row = comps_by_key.get(comp_key_nopr)
+        if isinstance(comp_row, dict):
+            fallback_card_url = str(comp_row.get("Card_URL") or comp_row.get("Source_URL") or "").strip()
+
     detail = build_values_comps_detail(
         lookup_key,
         records,
@@ -2952,6 +2947,11 @@ def _build_hydrated_values_comps_detail(lookup_key: str, records: list[dict]) ->
         sources=sources,
     )
     summary_d = detail.get("card_summary") or {}
+    if not summary_d:
+        detail.setdefault("comp_sources", [])
+        return detail
+    copies_list = detail.get("copies") or []
+    top_sku = str(copies_list[0].get("sku") or "").strip().upper() if copies_list else ""
     s_fold = sanitize_filename_part(summary_d.get("set_name") or "Unknown_Set")
     for cp in detail.get("copies") or []:
         f_name = str(cp.get("front_file") or "").strip()
@@ -3669,6 +3669,34 @@ def _expand_sku_tokens(raw_skus: list[str]) -> list[str]:
     return out
 
 
+_CANON_SET_LOOKUP_CACHE: dict[str, Any] = {"sig": None, "lookup": None}
+
+
+def _get_cached_canonical_set_name_lookup(set_checklists_dir: Path, directory_csv: Path) -> Any:
+    from Core.checklist_cleaner import build_canonical_set_name_lookup
+
+    try:
+        sc_mt = int(set_checklists_dir.stat().st_mtime_ns) if set_checklists_dir.exists() else 0
+    except OSError:
+        sc_mt = 0
+    try:
+        dir_mt = int(directory_csv.stat().st_mtime_ns) if directory_csv.is_file() else 0
+    except OSError:
+        dir_mt = 0
+    sig = (str(set_checklists_dir), sc_mt, str(directory_csv), dir_mt)
+    with _MEM_CACHE_LOCK:
+        if _CANON_SET_LOOKUP_CACHE.get("sig") == sig and _CANON_SET_LOOKUP_CACHE.get("lookup") is not None:
+            return _CANON_SET_LOOKUP_CACHE["lookup"]
+    built = build_canonical_set_name_lookup(
+        set_checklists_dir=set_checklists_dir,
+        directory_csv=directory_csv,
+    )
+    with _MEM_CACHE_LOCK:
+        _CANON_SET_LOOKUP_CACHE["sig"] = sig
+        _CANON_SET_LOOKUP_CACHE["lookup"] = built
+    return built
+
+
 def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optional[int]]:
     """Returns `(df, mtime_ns)` from the mtime-validated checklist cache."""
     import pandas as pd
@@ -3713,10 +3741,7 @@ def _get_cached_checklist_df_and_mtime(set_name: str = "") -> tuple[Any, Optiona
             ):
                 return _CHK_MASTER_CACHE["df"], mt_fast
 
-    canon_lkp = build_canonical_set_name_lookup(
-        set_checklists_dir=SET_CHECKLISTS_DIR,
-        directory_csv=MASTER_DIRECTORY_CSV_FILE,
-    )
+    canon_lkp = _get_cached_canonical_set_name_lookup(SET_CHECKLISTS_DIR, MASTER_DIRECTORY_CSV_FILE)
     set_name = normalize_set_name_casing(normalize_set_name(set_name), canonical_lookup=canon_lkp)
 
     def _ensure_cols(df_in):
@@ -6301,6 +6326,18 @@ def _build_dashboard_summary() -> dict:
         if (not is_pc) and sku_str and (sku_str not in drafted_skus):
             sellable_missing_drafts_count += 1
 
+    live_alerts_payload = {"alerts": [], "summary": {"total": 0, "grading_opportunities": 0, "stale_or_needs_revalue": 0, "pricing_anomalies": 0}}
+    try:
+        from Core.valuation_store import compute_live_urgent_alerts
+
+        live_alerts_payload = compute_live_urgent_alerts(
+            inv_rows,
+            alert_settings=_read_json_file(MARKET_SETTINGS_FILE, {}),
+            v2_db_path=_DEFAULT_VALUATION_DB_PATH,
+        )
+    except Exception:
+        pass
+
     return {
         "neverScrapedSets": never_scraped_sets,
         "setsNeedingImages": sets_needing_images,
@@ -6308,6 +6345,8 @@ def _build_dashboard_summary() -> dict:
         "gradingUpsideTotal": round(grading_upside_total, 2),
         "unprintedLabelsCount": unprinted_labels_count,
         "sellableMissingDraftsCount": sellable_missing_drafts_count,
+        "alerts": live_alerts_payload.get("alerts") or [],
+        "alertBreakdown": live_alerts_payload.get("summary") or {},
         "generatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -7573,11 +7612,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 load_valuation_overrides,
             )
 
-            inv_p = Path(INVENTORY_FILE)
-            try:
-                inv_mt_ns = int(inv_p.stat().st_mtime_ns) if inv_p.is_file() else 0
-            except OSError:
-                inv_mt_ns = 0
+            inv_sig = _get_inventory_cache_signature()
             try:
                 from Core.valuation_store import _resolve_overrides_path
                 ovr_p = _resolve_overrides_path(None)
@@ -7593,7 +7628,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 vdb_mt_ns = 0
                 vdb_wal_mt = 0
 
-            vc_cache_key = (inv_mt_ns, ovr_mt_ns, vdb_mt_ns, vdb_wal_mt)
+            vc_cache_key = (inv_sig, ovr_mt_ns, vdb_mt_ns, vdb_wal_mt)
             now_vc = time.monotonic()
             bundle = None
             with _VALUES_COMPS_LIST_LOCK:
@@ -7650,9 +7685,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                         subsets_opt = sorted({str(r.get("subset") or "").strip() for r in all_rows if r.get("subset")})
                         sources_opt = sorted({str(r.get("value_source") or "").strip() for r in all_rows if r.get("value_source")})
                         bundle = (all_rows, sets_opt, subsets_opt, sources_opt)
-                        _VALUES_COMPS_LIST_CACHE["key"] = vc_cache_key
-                        _VALUES_COMPS_LIST_CACHE["ts"] = time.monotonic()
-                        _VALUES_COMPS_LIST_CACHE["bundle"] = bundle
+                        if all_rows:
+                            _VALUES_COMPS_LIST_CACHE["key"] = vc_cache_key
+                            _VALUES_COMPS_LIST_CACHE["ts"] = time.monotonic()
+                            _VALUES_COMPS_LIST_CACHE["bundle"] = bundle
 
             all_rows, sets_opt, subsets_opt, sources_opt = bundle
 
@@ -7735,15 +7771,13 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/values-comps/detail":
-            from Core.database import load_inventory_df
             card_key_q = (query.get("card_key") or [""])[0].strip()
             sku_q = (query.get("sku") or [""])[0].strip()
             lookup_q = card_key_q or sku_q
             if not lookup_q:
                 self._send_json({"success": False, "error": "card_key or sku is required"}, status=400)
                 return
-            inv_df = load_inventory_df()
-            records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
+            records = _get_cached_inventory_records()
             detail = _build_hydrated_values_comps_detail(lookup_q, records)
             if not detail.get("card_summary"):
                 self._send_json({"success": False, "error": f"Card not found for {lookup_q}", "detail": detail}, status=404)
@@ -8011,11 +8045,31 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
+        if route == "/api/cf/status":
+            from Core.cf_clearance_manager import get_cf_status
+
+            self._send_json(get_cf_status(), no_cache=True)
+            return
+
+        if route == "/api/idle-governor/status":
+            from Core.idle_governor import get_status as get_idle_governor_status
+
+            self._send_json(get_idle_governor_status(), no_cache=True)
+            return
+
         if route == "/api/lanes":
             rev_l, lanes_data = get_cached_lanes_snapshot()
+            try:
+                from Core.cf_clearance_manager import get_cf_status
+
+                lanes_out = dict(lanes_data) if isinstance(lanes_data, dict) else lanes_data
+                if isinstance(lanes_out, dict):
+                    lanes_out["cf_status"] = get_cf_status()
+            except Exception:
+                lanes_out = lanes_data
             if self._check_etag_304(rev_l):
                 return
-            self._send_json_with_etag(lanes_data, no_cache=True, etag=rev_l)
+            self._send_json_with_etag(lanes_out, no_cache=True, etag=rev_l)
             return
 
         if route == "/api/inventory":
@@ -8694,12 +8748,22 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
         if route == "/api/market-data":
             from Core.market_engine import load_grading_tiers_cache
+            from Core.valuation_store import compute_live_urgent_alerts
+
+            alert_settings = _read_json_file(MARKET_SETTINGS_FILE, {})
+            inv_recs_m = _get_cached_inventory_records()
+            live_alerts_m = compute_live_urgent_alerts(
+                inv_recs_m,
+                alert_settings=alert_settings if isinstance(alert_settings, dict) else {},
+                v2_db_path=_DEFAULT_VALUATION_DB_PATH,
+            )
             self._send_json({
                 "tiers": load_grading_tiers_cache(),
                 "comps": _read_csv_records(MARKET_COMPS_CACHE_FILE, max_rows=15000),
                 "history": _read_csv_records(COLLECTION_HISTORY_FILE, max_rows=1000),
-                "alerts": _read_json_file(MARKET_ALERTS_FILE, []),
-                "alertSettings": _read_json_file(MARKET_SETTINGS_FILE, {}),
+                "alerts": live_alerts_m.get("alerts") or [],
+                "alertBreakdown": live_alerts_m.get("summary") or {},
+                "alertSettings": alert_settings,
             })
             return
 
@@ -8823,22 +8887,38 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             from Core.config import NOTIFICATIONS_CSV_COLUMNS
             notif_csv = _live_notifications_csv()
             notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
-            for _extra_c in ("Toast_Only", "Inbox"):
+            for _extra_c in ("Toast_Only", "Inbox", "Unread_Badge"):
                 if _extra_c not in notif_cols:
                     notif_cols.append(_extra_c)
             if not notif_csv.exists():
                 _write_csv_records(notif_csv, [], explicit_cols=notif_cols)
             all_notifs = _read_csv_records(notif_csv, max_rows=5000)
-            visible_history = [n for n in all_notifs if str(n.get("Cleared", "False")).lower() != "true"]
+
+            def _enrich_unread_badge(item: dict) -> dict:
+                out_n = dict(item)
+                raw_ub = out_n.get("Unread_Badge")
+                sev_l = str(out_n.get("Severity") or "info").strip().lower()
+                imp_l = str(out_n.get("Importance") or "").strip().lower()
+                if raw_ub in ("True", "False", True, False):
+                    ub_bool = str(raw_ub).strip().lower() == "true"
+                else:
+                    ub_bool = (sev_l in ("error", "warning", "high", "urgent")) or (imp_l in ("high", "urgent"))
+                out_n["Unread_Badge"] = "True" if ub_bool else "False"
+                out_n["unread_badge"] = ub_bool
+                return out_n
+
+            visible_history = [_enrich_unread_badge(n) for n in all_notifs if str(n.get("Cleared", "False")).lower() != "true"]
             visible_history.reverse()
             inbox_notifs = [
                 n for n in visible_history
                 if str(n.get("Toast_Only", "False")).lower() != "true"
                 and str(n.get("Inbox", "True")).lower() != "false"
             ]
+            unread_badge_count = sum(1 for n in inbox_notifs if bool(n.get("unread_badge")))
             self._send_json({
                 "notifications": inbox_notifs,
                 "history": visible_history,
+                "unreadBadgeCount": unread_badge_count,
                 "totalArchivedCount": len(all_notifs),
                 "csvPath": str(notif_csv),
             })
@@ -14000,18 +14080,60 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if route == "/api/cf/skip" and isinstance(payload, dict):
+            from Core.cf_clearance_manager import skip_cf_domain
+
+            dom_arg = str(payload.get("domain") or "").strip()
+            try:
+                cd_arg = int(payload.get("cooldown_seconds") if payload.get("cooldown_seconds") is not None else 3600)
+            except (TypeError, ValueError):
+                cd_arg = 3600
+            self._send_json(skip_cf_domain(domain=dom_arg, cooldown_seconds=cd_arg), no_cache=True)
+            return
+
+        if route == "/api/activity/ping" and isinstance(payload, dict):
+            from Core.idle_governor import record_activity as ig_record_activity
+            from Core.maintenance_scheduler import record_user_activity
+
+            src_p = str(payload.get("source") or "ui").strip()
+            rt_p = str(payload.get("route") or "").strip()
+            now_ep = time.time()
+            record_user_activity(rt_p or src_p, source=src_p, now_epoch=now_ep)
+            ig_record_activity(source=src_p, route=rt_p, now_epoch=now_ep)
+            self._send_json({
+                "ok": True,
+                "success": True,
+                "recorded": True,
+                "last_user_activity_at": round(now_ep, 3),
+            }, no_cache=True)
+            return
+
+        if route == "/api/idle-governor/run-now" and isinstance(payload, dict):
+            from Core.idle_governor import request_manual_run_now
+
+            tid_arg = str(payload.get("task_id") or "").strip()
+            self._send_json(request_manual_run_now(task_id=tid_arg), no_cache=True)
+            return
+
         if route == "/api/notifications" and isinstance(payload, dict):
             from datetime import datetime
             from Core.config import NOTIFICATIONS_CSV_COLUMNS
             notif_csv = _live_notifications_csv()
             notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
-            for _extra_c in ("Toast_Only", "Inbox"):
+            for _extra_c in ("Toast_Only", "Inbox", "Unread_Badge"):
                 if _extra_c not in notif_cols:
                     notif_cols.append(_extra_c)
             existing = _read_csv_records(notif_csv, max_rows=10000)
             new_id = str(payload.get("Notification_ID") or f"NTF-{int(time.time() * 1000)}")
             sev_val = str(payload.get("Severity") or "info").strip()
             sev_low = sev_val.lower()
+            imp_low = str(payload.get("importance") or payload.get("Importance") or "").strip().lower()
+            high_imp_flag = _parse_safe_bool(payload.get("high_importance") if "high_importance" in payload else payload.get("highImportance"), default=False)
+            unread_badge_bool = (
+                sev_low in ("error", "warning", "high", "urgent")
+                or imp_low in ("high", "urgent")
+                or high_imp_flag
+            )
             raw_toast_only = payload.get("toast_only")
             if raw_toast_only is None:
                 raw_toast_only = payload.get("toastOnly")
@@ -14032,7 +14154,7 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 else:
                     toast_only_flag = False
             # Errors and warnings always route to the inbox/bell regardless of toast_only
-            if sev_low in ("error", "warning"):
+            if sev_low in ("error", "warning", "high", "urgent"):
                 toast_only_flag = False
             inbox_flag = not toast_only_flag
             rec = {
@@ -14045,18 +14167,20 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 "Cleared": "False",
                 "Toast_Only": "True" if toast_only_flag else "False",
                 "Inbox": "True" if inbox_flag else "False",
+                "Unread_Badge": "True" if unread_badge_bool else "False",
             }
             existing.append(rec)
             _write_csv_records(notif_csv, existing, explicit_cols=notif_cols)
             _log_ui_action_to_file(rec["Category"], rec["Title"], rec["Message"])
-            self._send_json({"success": True, "notification": rec})
+            resp_rec = {**rec, "unread_badge": unread_badge_bool}
+            self._send_json({"success": True, "notification": resp_rec, "unread_badge": unread_badge_bool})
             return
 
         if route == "/api/notifications/clear" and isinstance(payload, dict):
             from Core.config import NOTIFICATIONS_CSV_COLUMNS
             notif_csv = _live_notifications_csv()
             notif_cols = list(NOTIFICATIONS_CSV_COLUMNS)
-            for _extra_c in ("Toast_Only", "Inbox"):
+            for _extra_c in ("Toast_Only", "Inbox", "Unread_Badge"):
                 if _extra_c not in notif_cols:
                     notif_cols.append(_extra_c)
             existing = _read_csv_records(notif_csv, max_rows=10000)
@@ -18299,6 +18423,12 @@ def launch_zero_node_python_react_server(
     _start_background_cache_prewarm()
     _start_background_vendor_js_prewarm()
     _start_background_proxy_bootstrap()
+    try:
+        from Core.market_engine import warmup_ebay_oauth_async
+
+        warmup_ebay_oauth_async()
+    except Exception:
+        pass
     try:
         from Core.compute_backend import trigger_background_hardware_probe
         trigger_background_hardware_probe(force=False)

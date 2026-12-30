@@ -2,6 +2,24 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.31.0-beta.3] — 2026-12-22 — Unified CF Clearance, Idle Resource Governor, Lock/Stall Fixes, Pricing Settings #310 & Live Alerts
+
+### Performance, Locks & Concurrency
+- **Eliminated 283s–534s Backend Stalls (`Core/config.py`, `Core/catalog_db.py`, `Core/scraper_engine.py`, `launch_tabulas_hub.py`)**: Memoized `ensure_directories()`, moved checklist CSV parsing outside `_CATALOG_WRITE_LOCK` with background ingest + `get_catalog_set_summary_map()`, added persistent `plan_preview_cache.json` fast-path to `build_scraper_execution_plan()`, switched `GET /api/values-comps/detail` to cached inventory with single-pass `build_values_comps_detail()`, keyed `GET /api/values-comps/list` by WAL-aware signature without caching empty prewarm payloads, and cached `build_canonical_set_name_lookup()`.
+- **Eliminated Stranded `/api/scan-staging/state` Pollers (`App.jsx`)**: Guarded monitor staging polling strictly to visible Live Monitor (5s interval) and added `AbortController` + `inFlight` guards on staging pollers plus immediate pending UI feedback on plan preview and job start.
+
+### Unified Cloudflare Clearance & Idle Resource Governor
+- **Unified App-Wide Cloudflare Clearance (`Core/cf_clearance_manager.py`, `Core/valuation_engine.py`, `Core/scraper_engine.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Serialized cross-process clearance across `tcdb.com` and `130point.com`, persisted domain-scoped `cf_cookies_<slug>.json`, reused fresh cookies across waiting workers, added `GET /api/cf/status` and `POST /api/cf/skip`, and added a unified CF banner with `Skip <domain> for this session`.
+- **True Idle-Only Resource Governor & OS Priority (`Core/idle_governor.py`, `Core/maintenance_scheduler.py`, `cli.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Enforced 15-minute startup AND 15-minute user-inactivity cooldowns, interruptible resumable micro-chunks, `BELOW_NORMAL_PRIORITY_CLASS` (foreground) vs `IDLE_PRIORITY_CLASS` (idle micro-tasks), `POST /api/activity/ping`, `GET /api/idle-governor/status`, `POST /api/idle-governor/run-now`, throttled UI activity pings, and Live Monitor governor status pill with `Run Now`.
+
+### Bug Fixes & UI Polish
+- **eBay OAuth Auto-Refresh & Clear User Token Status (`Core/market_engine.py`, `Core/health_checks.py`, `launch_tabulas_hub.py`)**: Added non-blocking startup warm-up, optional User refresh token support, and clear `Browse API ready` / `not linked (optional — only needed for eBay Selling)` diagnostics.
+- **Pricing Settings `#310` Crash & Error Boundary Hardening (`PricingSettingsPanel.jsx`, `register_modules.js`, `App.jsx`)**: Extracted `StorefrontPricingPolicyStudioCard` with all hooks hoisted unconditionally above `if (!policy)` and included `settingsCategory` in `TabulasErrorBoundary` `resetKey` / recovery reset.
+- **Live Urgent Alerts (Removed `250` Freeze) (`Core/inventory_db.py`, `Core/valuation_store.py`, `Core/market_engine.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Computed live `GRADING_OPPORTUNITY`, `NEEDS_REVALUE`, and `PRICING_ANOMALY` alerts from current inventory with no 250 cap and displayed breakdown subtext on Home Dashboard.
+- **Values & Comps First-Load Fix (`App.jsx`)**: Initialized `loadingList` to `true`, added `AbortController` + monotonic sequence refs, and added one-shot hydration/transient failure retries.
+- **Checklist & Image Worker Fixes (`Core/scraper_engine.py`, `cli.py`)**: Fixed `dirty_sets_cb` -> `dirty_sets`, downgraded missing Reference Library Prototype Hook logs to `INFO`, and removed inline post-download DINOv2/prototype rebuilds (enqueuing only newly downloaded sets to Idle Governor).
+- **Notification Bell Unread Dot Filtering (`Core/config.py`, `launch_tabulas_hub.py`, `App.jsx`)**: Restricted unread bell badge strictly to `error`, `warning`, `high`, `urgent`, or `high_importance` notifications.
+
 ## [v0.31.0-beta.2] — 2026-12-18 — Normalized 3-Database Relational SQLite Architecture, Progressive WebP Reference Thumbnails, Audit Queue & Unmatched Parallel Fix, Authoritative Valuation Pricing, and Multi-Hop Nav Fix
 
 ### Database & Concurrency

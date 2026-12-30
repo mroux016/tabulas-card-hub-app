@@ -2933,13 +2933,29 @@ def refresh_inventory_market_valuations(
                 "pct_change": f"{pct_move:+.1f}%",
             })
 
-    if new_alerts:
-        combined_alerts = (new_alerts + existing_alerts)[:250]
-        try:
-            atomic_write_text(resolve_sandbox_write_path(MARKET_ALERTS_FILE), json.dumps(combined_alerts, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-        if settings.get("email_enabled"):
+    if new_alerts or existing_alerts:
+        active_skus = {
+            str(r_s).strip().upper()
+            for r_s in out.loc[out["Status"].astype(str).str.strip().str.lower() != "sold", "SKU"].tolist()
+            if str(r_s).strip()
+        } if ("Status" in out.columns and "SKU" in out.columns) else set()
+        new_skus = {str(a.get("sku") or "").strip().upper() for a in new_alerts if str(a.get("sku") or "").strip()}
+        pruned_existing = [
+            a for a in existing_alerts
+            if isinstance(a, dict)
+            and (
+                not active_skus
+                or str(a.get("sku") or "").strip().upper() in active_skus
+            )
+            and str(a.get("sku") or "").strip().upper() not in new_skus
+        ]
+        combined_alerts = new_alerts + pruned_existing
+        if new_alerts or len(pruned_existing) != len(existing_alerts):
+            try:
+                atomic_write_text(resolve_sandbox_write_path(MARKET_ALERTS_FILE), json.dumps(combined_alerts, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        if new_alerts and settings.get("email_enabled"):
             send_market_alert_email(new_alerts, settings=settings)
 
     summary = record_collection_value_snapshot(out, persist_to_disk=True)
@@ -3459,6 +3475,14 @@ _EBAY_OAUTH_CACHE: dict[str, Any] = {
     "last_error": None,
     "oauth_url": "",
 }
+_EBAY_USER_OAUTH_CACHE: dict[str, Any] = {
+    "token": "",
+    "expires_at": 0.0,
+    "expires_in": None,
+    "fetched_at": None,
+    "last_error": None,
+    "oauth_url": "",
+}
 
 
 def _is_ebay_sandbox_client_id(cid: Any) -> bool:
@@ -3504,13 +3528,23 @@ def detect_ebay_keyset_mismatch() -> tuple[bool, Optional[str]]:
 
 
 def reset_ebay_app_token_cache() -> None:
-    """Clears the in-memory eBay OAuth token cache (used by tests)."""
+    """Clears the in-memory eBay OAuth App + User token caches (used by tests)."""
     with _EBAY_OAUTH_LOCK:
         _EBAY_OAUTH_CACHE.update(
             {
                 "token": "",
                 "expires_at": 0.0,
                 "refresh_at": 0.0,
+                "expires_in": None,
+                "fetched_at": None,
+                "last_error": None,
+                "oauth_url": "",
+            }
+        )
+        _EBAY_USER_OAUTH_CACHE.update(
+            {
+                "token": "",
+                "expires_at": 0.0,
                 "expires_in": None,
                 "fetched_at": None,
                 "last_error": None,
@@ -3529,14 +3563,22 @@ def _has_ebay_user_token_in_vault() -> bool:
     return False
 
 
+def _has_ebay_user_refresh_token_in_vault() -> bool:
+    try:
+        return bool(_vault.has_secret("EBAY_USER_REFRESH_TOKEN"))
+    except Exception:
+        return False
+
+
 def get_ebay_app_token_status() -> dict[str, Any]:
     """
-    Returns cached eBay Application OAuth token status and vault credential presence.
+    Returns cached eBay Application OAuth token status and optional User token presence.
     NEVER performs any network calls or exposes raw credentials/tokens.
     """
     cid = _vault.get_secret("EBAY_CLIENT_ID")
     csec = _vault.get_secret("EBAY_CLIENT_SECRET")
     configured = bool(cid and csec)
+    user_refresh_present = _has_ebay_user_refresh_token_in_vault()
     user_token_present = _has_ebay_user_token_in_vault()
     oauth_url, _, _, sbx_prod_mismatch = _resolve_ebay_endpoints(cid)
 
@@ -3546,6 +3588,9 @@ def get_ebay_app_token_status() -> dict[str, Any]:
             "token_cached": False,
             "expires_in_s": None,
             "user_token_present": user_token_present,
+            "user_token_linked": user_token_present,
+            "user_refresh_token_present": user_refresh_present,
+            "user_token_expires_in_s": None,
             "error": EBAY_SBX_PROD_MISMATCH_MSG,
         }
 
@@ -3562,11 +3607,23 @@ def get_ebay_app_token_status() -> dict[str, Any]:
             expires_in_s = None
         last_err = _EBAY_OAUTH_CACHE.get("last_error")
 
+        u_tok = str(_EBAY_USER_OAUTH_CACHE.get("token") or "")
+        u_exp_at = float(_EBAY_USER_OAUTH_CACHE.get("expires_at") or 0.0)
+        u_cached_url = str(_EBAY_USER_OAUTH_CACHE.get("oauth_url") or "")
+        if u_tok and u_exp_at > now_ts and (not u_cached_url or u_cached_url == oauth_url):
+            user_token_expires_in_s: Optional[int] = max(0, int(round(u_exp_at - now_ts)))
+        else:
+            user_token_expires_in_s = None
+        user_linked = bool(user_token_present or user_token_expires_in_s is not None)
+
     return {
         "configured": configured,
         "token_cached": token_cached,
         "expires_in_s": expires_in_s,
         "user_token_present": user_token_present,
+        "user_token_linked": user_linked,
+        "user_refresh_token_present": user_refresh_present,
+        "user_token_expires_in_s": user_token_expires_in_s,
         "error": _vault.scrub_secrets_from_text(str(last_err)) if last_err else None,
     }
 
@@ -3668,6 +3725,193 @@ def refresh_ebay_app_token() -> dict[str, Any]:
         _EBAY_OAUTH_CACHE["oauth_url"] = oauth_url
 
     return {"ok": True, "expires_in_s": expires_in, "error": None}
+
+
+def refresh_ebay_user_token() -> dict[str, Any]:
+    """
+    Refreshes the optional eBay User OAuth2 token when `EBAY_USER_REFRESH_TOKEN` and
+    client credentials exist in the vault. Caches in memory and scrubs all secrets.
+    """
+    cid = _vault.get_secret("EBAY_CLIENT_ID")
+    csec = _vault.get_secret("EBAY_CLIENT_SECRET")
+    rtok = _vault.get_secret("EBAY_USER_REFRESH_TOKEN")
+    user_tok_static = _vault.get_secret("EBAY_USER_TOKEN")
+    if not rtok:
+        return {
+            "ok": False,
+            "user_token_linked": bool(user_tok_static),
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": None,
+        }
+    if not cid or not csec:
+        return {
+            "ok": False,
+            "user_token_linked": True,
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": "eBay client credentials not configured in vault",
+        }
+    oauth_url, _, _, sbx_prod_mismatch = _resolve_ebay_endpoints(cid)
+    if sbx_prod_mismatch:
+        return {
+            "ok": False,
+            "user_token_linked": True,
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": EBAY_SBX_PROD_MISMATCH_MSG,
+        }
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip() and requests.post is _ORIG_REQUESTS_POST:
+        err = "Live eBay user OAuth disabled in isolated test mode without mocked requests"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_USER_OAUTH_CACHE["last_error"] = err
+        return {
+            "ok": False,
+            "user_token_linked": True,
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": err,
+        }
+
+    basic_raw = f"{cid.reveal()}:{csec.reveal()}".encode("utf-8")
+    basic_b64 = base64.b64encode(basic_raw).decode("ascii")
+    _vault.register_secret_for_redaction(basic_b64)
+    refresh_raw = rtok.reveal()
+    _vault.register_secret_for_redaction(refresh_raw)
+
+    try:
+        resp = requests.post(
+            oauth_url,
+            headers={
+                "Authorization": f"Basic {basic_b64}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_raw,
+            },
+            timeout=10.0,
+        )
+    except Exception as exc:
+        safe_err = _vault.scrub_secrets_from_text(f"{type(exc).__name__}: {exc}")[:200]
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_USER_OAUTH_CACHE["last_error"] = safe_err
+        return {
+            "ok": False,
+            "user_token_linked": True,
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": safe_err,
+        }
+
+    if getattr(resp, "status_code", 0) != 200:
+        safe_err = f"eBay User OAuth HTTP {getattr(resp, 'status_code', 0)}"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_USER_OAUTH_CACHE["token"] = ""
+            _EBAY_USER_OAUTH_CACHE["expires_at"] = 0.0
+            _EBAY_USER_OAUTH_CACHE["last_error"] = safe_err
+        return {
+            "ok": False,
+            "user_token_linked": True,
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": safe_err,
+        }
+
+    try:
+        tok_json = resp.json() if hasattr(resp, "json") else {}
+    except Exception:
+        tok_json = {}
+
+    access_token = str((tok_json or {}).get("access_token") or "").strip()
+    if not access_token:
+        err = "eBay User OAuth response missing access_token"
+        with _EBAY_OAUTH_LOCK:
+            _EBAY_USER_OAUTH_CACHE["last_error"] = err
+        return {
+            "ok": False,
+            "user_token_linked": True,
+            "user_token_refreshed": False,
+            "user_token_expires_in_s": None,
+            "error": err,
+        }
+
+    _vault.register_secret_for_redaction(access_token)
+    try:
+        expires_in = max(int((tok_json or {}).get("expires_in", 7200) or 7200), 1)
+    except (TypeError, ValueError):
+        expires_in = 7200
+
+    now_ts = time.time()
+    with _EBAY_OAUTH_LOCK:
+        _EBAY_USER_OAUTH_CACHE["token"] = access_token
+        _EBAY_USER_OAUTH_CACHE["expires_at"] = now_ts + expires_in
+        _EBAY_USER_OAUTH_CACHE["expires_in"] = expires_in
+        _EBAY_USER_OAUTH_CACHE["fetched_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _EBAY_USER_OAUTH_CACHE["last_error"] = None
+        _EBAY_USER_OAUTH_CACHE["oauth_url"] = oauth_url
+
+    return {
+        "ok": True,
+        "user_token_linked": True,
+        "user_token_refreshed": True,
+        "user_token_expires_in_s": expires_in,
+        "error": None,
+    }
+
+
+def refresh_ebay_oauth_tokens() -> dict[str, Any]:
+    """Refreshes the eBay App token and (if configured) the optional eBay User token."""
+    app_res = refresh_ebay_app_token()
+    user_refresh_present = _has_ebay_user_refresh_token_in_vault()
+    user_token_linked = _has_ebay_user_token_in_vault()
+    user_refreshed = False
+    user_err: Optional[str] = None
+    user_exp: Optional[int] = None
+
+    if user_refresh_present:
+        u_res = refresh_ebay_user_token()
+        user_refreshed = bool(u_res.get("user_token_refreshed"))
+        user_token_linked = bool(u_res.get("user_token_linked", user_token_linked))
+        user_exp = u_res.get("user_token_expires_in_s")
+        user_err = _vault.scrub_secrets_from_text(str(u_res.get("error")))[:200] if u_res.get("error") else None
+
+    return {
+        "ok": bool(app_res.get("ok")),
+        "expires_in_s": app_res.get("expires_in_s"),
+        "user_token_linked": user_token_linked,
+        "user_token_refreshed": user_refreshed,
+        "user_token_expires_in_s": user_exp,
+        "user_token_error": user_err,
+        "error": _vault.scrub_secrets_from_text(str(app_res.get("error")))[:200] if app_res.get("error") else None,
+    }
+
+
+def warmup_ebay_oauth_async() -> bool:
+    """
+    Launches a daemon thread to warm eBay App (+ optional User) OAuth tokens on hub boot.
+    Strictly skipped under `PYTEST_CURRENT_TEST`, `TABULAS_TEST_VAULT_DIR`, or missing client creds.
+    """
+    if str(os.environ.get("PYTEST_CURRENT_TEST") or "").strip():
+        return False
+    if str(os.environ.get("TABULAS_TEST_VAULT_DIR") or "").strip():
+        return False
+    try:
+        cid = _vault.get_secret("EBAY_CLIENT_ID")
+        csec = _vault.get_secret("EBAY_CLIENT_SECRET")
+        if not cid or not csec:
+            return False
+    except Exception:
+        return False
+
+    def _run_warmup() -> None:
+        try:
+            refresh_ebay_oauth_tokens()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run_warmup, name="tabulas-ebay-oauth-warmup", daemon=True).start()
+    return True
 
 
 def get_ebay_app_token(*, force_refresh: bool = False) -> tuple[Optional[str], Optional[str]]:

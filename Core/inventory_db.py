@@ -768,6 +768,74 @@ def load_all_inventory_rows_from_db(
     return rows_out, cols
 
 
+def query_live_urgent_alert_rows(
+    *,
+    db_path: Optional[Path | str] = None,
+) -> list[dict[str, Any]]:
+    """
+    Fast indexed read joining `inventory_cards`, `inventory_pricing`, and `inventory_grading`
+    for all in-stock (non-sold) cards, returning compact dicts for live Home Dashboard alerts.
+    """
+    conn = _open_ro_conn(db_path)
+    if conn is None:
+        return []
+    sql = """
+        SELECT
+            c.sku, c.set_name, c.subset, c.card_number, c.player, c.status, c.hold_tag,
+            c.needs_revalue, c.needs_revalue_reason, c.extra_json,
+            g.is_graded, g.grading_company, g.graded_grade, g.est_grade,
+            p.raw_price, p.market_value, p.rec_sale_price, p.recommended_action,
+            p.max_net_gain, p.grading_net_ev, p.grading_roi_pct, p.best_grader,
+            p.valuation_source, p.last_priced_at
+        FROM inventory_cards c
+        LEFT JOIN inventory_grading g ON g.sku = c.sku
+        LEFT JOIN inventory_pricing p ON p.sku = c.sku
+        WHERE LOWER(COALESCE(TRIM(c.status), '')) != 'sold'
+        ORDER BY c.row_order ASC, c.sku ASC
+    """
+    out: list[dict[str, Any]] = []
+    for r in conn.execute(sql).fetchall():
+        extra: dict[str, Any] = {}
+        try:
+            ej = r["extra_json"]
+            if ej:
+                parsed = json.loads(ej)
+                if isinstance(parsed, dict):
+                    extra = parsed
+        except Exception:
+            extra = {}
+        out.append({
+            "SKU": r["sku"] or "",
+            "Set": r["set_name"] or "",
+            "Subset": r["subset"] or "Base",
+            "Card Number": r["card_number"] or "",
+            "Player": r["player"] or "",
+            "Status": r["status"] or "",
+            "Hold_Tag": r["hold_tag"] or "",
+            "Needs_Revalue": r["needs_revalue"] or "",
+            "Needs_Revalue_Reason": r["needs_revalue_reason"] or "",
+            "Is_Graded": r["is_graded"] or "",
+            "Grading_Company": r["grading_company"] or "",
+            "Graded_Grade": r["graded_grade"] or "",
+            "Est_Grade": r["est_grade"] or "",
+            "Raw_Price": r["raw_price"] or "",
+            "Market_Value": r["market_value"] or "",
+            "Rec_Sale_Price": r["rec_sale_price"] or "",
+            "Recommended_Action": r["recommended_action"] or "",
+            "Max_Net_Gain": r["max_net_gain"] or "",
+            "Grading_Net_EV": r["grading_net_ev"] or "",
+            "Grading_ROI_Pct": r["grading_roi_pct"] or "",
+            "Best_Grader": r["best_grader"] or "",
+            "Valuation_Source": r["valuation_source"] or "",
+            "Last_Priced_At": r["last_priced_at"] or "",
+            "sold_stale_warning": extra.get("sold_stale_warning", ""),
+            "Pricing_Anomaly": extra.get("Pricing_Anomaly", ""),
+            "Best_Grade_EV": extra.get("Best_Grade_EV", ""),
+            "Optimal_Net_Gain": extra.get("Optimal_Net_Gain", ""),
+        })
+    return out
+
+
 def upsert_inventory_rows(
     rows_dicts: Sequence[Mapping[str, Any]],
     *,

@@ -162,13 +162,23 @@ def check_ebay_oauth() -> dict[str, Any]:
     if err and "-SBX-" in str(err):
         return _check(cid, cat, nm, "yellow", str(err)[:180], fixable=False)
     exp = st.get("expires_in_s")
-    user_tok = "present" if st.get("user_token_present") else "absent"
+    user_linked = bool(st.get("user_token_linked", st.get("user_token_present")))
+    user_msg = (
+        "User token: linked"
+        if user_linked
+        else "User token: not linked (optional — only needed for eBay Selling)"
+    )
     if st.get("token_cached") and (exp is None or int(exp) > 300):
-        msg = f"App token cached, expires in {int(exp)}s; user token: {user_tok}" if exp is not None else f"App token cached; user token: {user_tok}"
+        app_part = (
+            f"App token active (expires in {int(exp)}s — Browse API ready)"
+            if exp is not None
+            else "App token active (Browse API ready)"
+        )
+        msg = f"{app_part} • {user_msg}"
         return _check(cid, cat, nm, "green", msg, fixable=True, fix_label="Refresh OAuth token")
     if err:
         return _check(cid, cat, nm, "red", f"App token error: {str(err)[:160]}", fixable=True, fix_label="Refresh OAuth token")
-    return _check(cid, cat, nm, "yellow", f"App token not cached / expiring; user token: {user_tok}", fixable=True, fix_label="Refresh OAuth token")
+    return _check(cid, cat, nm, "yellow", f"App token not cached / expiring • {user_msg}", fixable=True, fix_label="Refresh OAuth token")
 
 
 def check_cardsight_api() -> dict[str, Any]:
@@ -633,16 +643,42 @@ def fix_ebay_oauth(_body: dict) -> dict[str, Any]:
     try:
         import Core.market_engine as _me
 
-        refresh_fn = getattr(_me, "refresh_ebay_app_token", None)
+        refresh_fn = getattr(_me, "refresh_ebay_oauth_tokens", None) or getattr(_me, "refresh_ebay_app_token", None)
     except Exception:
         refresh_fn = None
     if not callable(refresh_fn):
         return {"action": "refresh_ebay_token", "message": "eBay hook unavailable", "result": {}, "ok": False}
     res = refresh_fn() or {}
-    safe = {"ok": bool(res.get("ok")), "expires_in_s": res.get("expires_in_s"), "error": (str(res.get("error"))[:200] if res.get("error") else None)}
+    exp = res.get("expires_in_s")
+    user_linked = bool(res.get("user_token_linked", False))
+    user_err = str(res.get("user_token_error"))[:200] if res.get("user_token_error") else None
+    safe = {
+        "ok": bool(res.get("ok")),
+        "expires_in_s": exp,
+        "user_token_linked": user_linked,
+        "user_token_refreshed": bool(res.get("user_token_refreshed", False)),
+        "user_token_error": user_err,
+        "error": (str(res.get("error"))[:200] if res.get("error") else None),
+    }
     with _LOCK:
         _NET_CACHE.pop("ebay_oauth", None)
-    return {"action": "refresh_ebay_token", "message": "Token refreshed" if safe["ok"] else f"Refresh failed: {safe['error']}", "result": safe, "ok": safe["ok"]}
+    if safe["ok"]:
+        user_msg = (
+            "User token: linked"
+            if user_linked
+            else "User token: not linked (optional — only needed for eBay Selling)"
+        )
+        app_part = (
+            f"App token active (expires in {int(exp)}s — Browse API ready)"
+            if exp is not None
+            else "App token active (Browse API ready)"
+        )
+        msg = f"{app_part} • {user_msg}"
+        if user_err:
+            msg = f"{msg} • User refresh note: {user_err}"
+    else:
+        msg = f"Refresh failed: {safe['error']}"
+    return {"action": "refresh_ebay_token", "message": msg, "result": safe, "ok": safe["ok"]}
 
 
 # ------------------------------------------------------------------------------

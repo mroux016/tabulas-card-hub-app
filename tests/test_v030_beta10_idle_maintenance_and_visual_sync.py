@@ -197,6 +197,8 @@ def test_idle_detector_ignores_polling_dispatches_zero_ai_and_yields(tmp_path: P
     ms.update_idle_maintenance_config({"enabled": True, "idle_threshold_minutes": 10}, schedule_path=sched_path)
 
     t0 = 1_700_000_000.0
+    from Core import idle_governor as ig
+    ig.reset_idle_governor_for_tests(app_started_at=t0 - 1000.0, last_user_activity_at=t0)
     ms.set_last_user_activity_ts(t0, route="/api/inventory")
     # Polling routes MUST NOT reset last_user_activity_ts
     for poll_rt in ("/api/lanes", "/api/jobs/live", "/api/health", "/api/logs", "/api/maintenance/idle-status"):
@@ -347,6 +349,7 @@ def test_post_download_cache_bump_card_number_fallback_and_scoped_visual_sync(tm
     monkeypatch.setattr(nv, "build_or_update_neural_embedding_index", lambda **kw: neural_calls.append(kw) or {"newly_embedded": 2, "skipped_cached": 5})
     monkeypatch.setattr(pc, "rebuild_prototype_composites", lambda **kw: proto_calls.append(kw) or {"updated_sets": 1})
 
+    monkeypatch.setattr(cli, "REFERENCE_TEMPLATES_DIR", ref_dir)
     vs_res = cli.run_incremental_visual_db_sync(set_names=["2021 Bowman Draft Baseball"], reason="post_download")
     assert vs_res["ok"] is True
     assert neural_calls and neural_calls[0]["force_rebuild"] is False

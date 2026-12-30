@@ -1595,6 +1595,12 @@ def record_user_activity(
         global _LAST_USER_ACTIVITY_TS, _LAST_USER_ACTIVITY_ROUTE
         _LAST_USER_ACTIVITY_TS = ts
         _LAST_USER_ACTIVITY_ROUTE = str(route or source or "interactive")
+    try:
+        from Core.idle_governor import record_activity as _ig_record_activity
+
+        _ig_record_activity(source=source, route=route, now_epoch=ts)
+    except Exception:
+        pass
     return True
 
 
@@ -1657,6 +1663,14 @@ def is_app_idle(
     busy, busy_reason = is_worker_pool_busy(busy_checker=busy_checker)
     if busy:
         return False, f"worker_busy: {busy_reason}", idle_sec
+    try:
+        from Core.idle_governor import can_start_idle_task as _ig_can_start
+
+        gov_ok, gov_reason = _ig_can_start(now_epoch=now_epoch, foreground_busy=busy)
+        if not gov_ok:
+            return False, f"idle_governor: {gov_reason}", idle_sec
+    except Exception:
+        pass
     return True, "idle", idle_sec
 
 
@@ -2312,6 +2326,22 @@ def tick_idle_maintenance(
     )
     if not idle_ok:
         return {"ran": False, "reason": idle_reason, "idle_seconds": round(idle_sec, 1)}
+
+    # Also advance one queued idle governor micro-chunk if present
+    try:
+        from Core.idle_governor import get_pending_micro_tasks, run_next_micro_chunk
+
+        if get_pending_micro_tasks():
+            chunk_res = run_next_micro_chunk(now_epoch=now_epoch, foreground_busy=False)
+            if chunk_res.get("ran"):
+                return {
+                    "ran": True,
+                    "task_id": str(chunk_res.get("task_id") or "micro_task"),
+                    "idle_seconds": round(idle_sec, 1),
+                    "result": chunk_res,
+                }
+    except Exception:
+        pass
 
     idle_tasks = ((cfg.get("idle_maintenance") or {}).get("tasks")) or {}
     for tid in IDLE_TASK_DEFINITIONS:

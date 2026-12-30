@@ -1697,30 +1697,21 @@ def _is_tier1_in_cooldown(source_key: str) -> tuple[bool, str]:
 
 
 def get_130point_cf_cookie_path(cookie_path: Optional[Path | str] = None) -> Path:
-    if cookie_path is not None:
-        return Path(cookie_path)
-    return Path(_cfg.CACHE_SYSTEM_DIR) / "cf_cookies_130point.json"
+    from Core.cf_clearance_manager import get_cf_cookie_path
+
+    return get_cf_cookie_path("130point.com", cookie_path=cookie_path)
 
 
 def load_130point_cf_cookies(cookie_path: Optional[Path | str] = None) -> dict[str, Any]:
-    path = get_130point_cf_cookie_path(cookie_path)
-    if not path.is_file():
-        return {"cookies": {}, "user_agent": "", "has_cf_clearance": False}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, dict):
-            return {"cookies": {}, "user_agent": "", "has_cf_clearance": False}
-        cookies = raw.get("cookies") if isinstance(raw.get("cookies"), dict) else {}
-        clean_c = {str(k): str(v) for k, v in cookies.items() if str(k).strip() and v is not None}
-        ua = str(raw.get("user_agent") or "").strip()
-        return {
-            "cookies": clean_c,
-            "user_agent": ua,
-            "saved_at_utc": str(raw.get("saved_at_utc") or ""),
-            "has_cf_clearance": bool(clean_c.get("cf_clearance")),
-        }
-    except Exception:
-        return {"cookies": {}, "user_agent": "", "has_cf_clearance": False}
+    from Core.cf_clearance_manager import load_cf_cookies
+
+    res = load_cf_cookies("130point.com", cookie_path=cookie_path)
+    return {
+        "cookies": dict(res.get("cookies") or {}),
+        "user_agent": str(res.get("user_agent") or ""),
+        "saved_at_utc": str(res.get("saved_at_utc") or ""),
+        "has_cf_clearance": bool(res.get("has_cf_clearance")),
+    }
 
 
 def save_130point_cf_cookies(
@@ -1729,23 +1720,12 @@ def save_130point_cf_cookies(
     *,
     cookie_path: Optional[Path | str] = None,
 ) -> dict[str, Any]:
-    path = get_130point_cf_cookie_path(cookie_path)
-    clean_c = {str(k): str(v) for k, v in (cookies or {}).items() if str(k).strip() and v is not None}
-    payload = {
-        "cookies": clean_c,
-        "user_agent": str(user_agent or "").strip(),
-        "saved_at_utc": _now_iso(),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _cfg.atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    if clean_c.get("cf_clearance"):
+    from Core.cf_clearance_manager import save_cf_cookies
+
+    res = save_cf_cookies("130point.com", cookies, user_agent, cookie_path=cookie_path)
+    if res.get("has_cf_clearance"):
         _record_tier1_success("130point")
-    return {
-        "ok": True,
-        "has_cf_clearance": bool(clean_c.get("cf_clearance")),
-        "saved_at_utc": payload["saved_at_utc"],
-        "path": str(path),
-    }
+    return res
 
 
 def launch_130point_cf_clearance_browser(
@@ -2001,7 +1981,19 @@ def fetch_tier1_sold_listings(
     acc_130_cnt = 0
     vet_130_cnt = 0
     cd_130, cd_130_reason = _is_tier1_in_cooldown("130point")
-    if cd_130:
+    from Core.cf_clearance_manager import is_domain_skipped as _cf_is_skipped, request_cf_clearance as _cf_request
+    if _cf_is_skipped("130point.com"):
+        _record_prov(
+            "130point",
+            "skipped_session (Cloudflare skipped)",
+            [query_130],
+            0,
+            0,
+            0,
+            "https://130point.com/sales/",
+            {"skipped_session": True},
+        )
+    elif cd_130:
         _record_prov(
             "130point",
             f"{cd_130_reason} [10m cooldown]",
@@ -2018,6 +2010,7 @@ def fetch_tier1_sold_listings(
         transport_130 = "curl_cffi" if is_curl_130 else "requests"
         route_130 = "proxy" if primary_proxies else "direct"
         warmed_130 = False
+        cf_prompted_130 = False
         try:
             for stage_idx, q_try in enumerate([query_130, *relaxed_130]):
                 queries_130_used.append(q_try)
@@ -2050,6 +2043,33 @@ def fetch_tier1_sold_listings(
                                         pass
 
                     is_cf_blk = _is_cf_challenge_response(r, last_130_status)
+                    if is_cf_blk and not cf_prompted_130:
+                        cf_prompted_130 = True
+                        cf_res = _cf_request(
+                            "130point.com",
+                            lane="valuation",
+                            reason="130point Cloudflare challenge — complete verification to resume sold comps",
+                            target_url="https://130point.com/sales/",
+                            existing_saved_at_utc=str(cf_130_info.get("saved_at_utc") or ""),
+                        )
+                        if cf_res.get("cleared") and isinstance(cf_res.get("cookies"), dict):
+                            cf_130_cookies = dict(cf_res["cookies"])
+                            if cf_res.get("user_agent"):
+                                eff_ua = str(cf_res["user_agent"])
+                                base_headers["User-Agent"] = eff_ua
+                            try:
+                                sess_130.cookies.update(cf_130_cookies)
+                            except Exception:
+                                pass
+                            fallback_notes_130.append("cf_clearance_retry")
+                            r = _do_post_130(sess_130, is_curl_130, q_try, primary_proxies)
+                            last_130_status = getattr(r, "status_code", 0)
+                            is_cf_blk = _is_cf_challenge_response(r, last_130_status)
+                        elif cf_res.get("skipped"):
+                            status_disp_130 = "403 (Cloudflare skipped for session)"
+                            last_130_status = status_disp_130
+                            break
+
                     if is_cf_blk:
                         status_disp_130: Any = "403 (Cloudflare challenge — click Clear 130point CF)"
                         _record_tier1_block("130point", status_disp_130)
