@@ -3,6 +3,27 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.31.0-beta.4",
+      "date": "2026-12-31",
+      "title": "SKU Label Engine 74% Vertical Safe-Zone Compaction, Split Borders, Charcoal #/SN Pills & Offline POS QR v4",
+      "summary": "Overhauls the 100-up 1.5\" x 0.5\" Spartan Industrial R037L penny-sleeve label engine with vertically compacted 74% rounded frames (~4.7 pt white anti-skew safe zones top & bottom), a shared 6-stage progressive abbreviation engine preserving Rookie through Stage 4, Card-Number Lock on Line 1, accurate 4-tier classification with split dotted/solid L-path borders for insert parallels, single connected 2-line pill boxes (wrap-before-truncate), charcoal #1E293B #/SN pills with high-contrast dynamic text colors (and gold-on-black 1/1), uniform 33x33 Version 4 Alphanumeric offline POS QR codes (no grade, tight '+' on '&'), and backward-compatible QR scan parsing across Label Hub, Unified Inventory, Sales Hub, and backend routes.",
+      "sections": {
+        "Label Engine & Visual Layout": [
+          "74% Vertical Safe-Zone Compaction (`Core/label_engine.py`): Compacted the outer rounded frame to 74% of cell height (~26.64 pt centered inside 36 pt R037L cells), preserving ~4.68 pt (~1.65 mm) blank white anti-skew safe zones at both top and bottom without per-column rotational skew offsets. Tightened left-column vector QR v4 (20.13 pt square) with `SKU • LEAGUE` (4.6 pt bold) tucked 0.80 pt below, and tuned 4-line (5.7/5.4/5.0 pt, 5.8 pt pill) and 5-line (5.2/4.9/4.6 pt, 9.7 pt connected 2-line pill) typography.",
+          "Shared 6-Stage Progressive Abbreviation Engine & Line 1 Card-Number Lock (`Core/label_engine.py`): Added `abbreviate_card_text_progressive(text, stage, qr_mode=..., is_set_line=..., parent_set=...)` shared by labels and QR fitting, triggered only on overflow. Preserves `Rookie` through Stages 0–4 (shortening `Autograph -> Auto` and `Black & White -> B&W`/`B+W` at Stage 3; `Rookie -> RC` only at Stage 5), preserves flagship `Topps` and `Topps Update`, and reserves exact card-number suffix width on Line 1 so `#N43-10`, `#N34-15`, and `#90CB-11` are never clipped.",
+          "4-Tier Classification & Split Half-Dotted / Half-Solid Borders (`Core/label_engine.py`): Added `classify_card_label_tier()` classifying `Base` (`#CBD5E1` 0.45 pt solid), `Pure Insert` (incl. `Topps Black Gold`, `Chrome All Etch`, `Chrome Highlight Reels`, `Chrome Rivals Away`, `1990 Topps Baseball 35th Anniversary` — dotted `#0F766E` / `#5C3A21` Mini Umber), `Base Parallel` (solid parallel color), and `Insert Parallel` (two vector Bezier L-paths: Top+Left dashed `#0F766E`, Bottom+Right solid parallel color).",
+          "Connected Single 2-Line Pill & Charcoal Dynamic `#/SN` Pills (`Core/label_engine.py`): Wrapped overflowing subset names across 2 tight lines inside ONE continuous rounded-rectangle pill (never disconnected double pills). Rendered `1/1` badges as `#FBBF24` gold on `#09090B` jet black with gold stroke, and all other serial-numbered pills on `#1E293B` charcoal with WCAG >= 4.5:1 named-color tints or print-run scarcity tier colors (dark-named parallels like `Black #/10` fall through to scarcity tiers)."
+        ],
+        "Offline POS QR v4 & Hub Scan Parsing": [
+          "Uniform Version 4 (`33x33`, <= 114 Chars, No Grade) Vector QR (`Core/label_engine.py`): Implemented `build_pos_qr_payload()`, `parse_pos_qr_payload()`, `extract_sku_from_scan()`, and `_draw_vector_qr()` emitting ISO/IEC 18004 Alphanumeric payloads (`SKU:LEAGUE:YEAR_SET:CARD_NO:PLAYER:SUBSET_PARALLEL:FLAGS_SN`) with tight `+` for `&` (`ALLEN+GINTER`), no grade fields, and fixed `version=4, fit=False` vector modules across every sticker.",
+          "Backward-Compatible QR Scan Parsing (`App.jsx`, `launch_tabulas_hub.py`): Added `parsePosQrPayload()` and `extractSkuFromScanInput()` in `App.jsx` and wired server/UI parsing across Label Hub (`reprintSkuInput`, `labelQueueSearch`, sample SKU editor, `exactSkus`), Unified Inventory (`invSearch`, `invEditorSearchQ`, attribute audit/cleanup search, patch endpoints), and Sales Hub (`Sold Cards` SKU auto-fill, `POST /api/sold-cards`, Marketplace Automation queue search, `generate_listing`)."
+        ],
+        "Tests & Verification": [
+          "v0.31.0-beta.4 Isolated Offline Test Suite (`tests/test_v031_beta4_compact_labels_split_border_and_pos_qr.py`): Added isolated tests covering Line 1 lock, 6-stage progressive abbreviations, 4-tier classification and split L-path borders, single connected 2-line pills, 74% vertical safe zones, charcoal `#/SN` pill colors, POS QR v4 payload/33x33 matrix/round-trip parsing, OpenCV QR decoding, and edge-case PDF/PNG rasterization."
+        ]
+      }
+    },
+    {
       "version": "0.31.0-beta.3",
       "date": "2026-12-22",
       "title": "Unified CF Clearance, Idle Resource Governor, Lock/Stall Fixes, Pricing Settings #310 & Live Alerts",

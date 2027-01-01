@@ -2537,10 +2537,12 @@ def _apply_inventory_sku_patches(
     if not patch_items:
         return 400, {"ok": False, "success": False, "error": "No patch updates supplied"}
 
+    from Core.label_engine import extract_sku_from_scan, parse_pos_qr_payload
+
     req_skus = [
-        str(it.get("sku") or it.get("SKU") or "").strip()
+        extract_sku_from_scan(it.get("sku") or it.get("SKU") or "")
         for it in patch_items
-        if isinstance(it, dict) and str(it.get("sku") or it.get("SKU") or "").strip()
+        if isinstance(it, dict) and extract_sku_from_scan(it.get("sku") or it.get("SKU") or "")
     ]
     if not req_skus:
         return 400, {"ok": False, "success": False, "error": "No SKU identifiers supplied"}
@@ -2578,7 +2580,7 @@ def _apply_inventory_sku_patches(
     for item in patch_items:
         if not isinstance(item, dict):
             continue
-        sku_s = str(item.get("sku") or item.get("SKU") or "").strip()
+        sku_s = extract_sku_from_scan(item.get("sku") or item.get("SKU") or "")
         if not sku_s:
             continue
         if sku_s not in existing_by_sku:
@@ -3633,39 +3635,60 @@ def _start_background_proxy_bootstrap():
 
 
 def _expand_sku_tokens(raw_skus: list[str]) -> list[str]:
-    """Expands SKU tokens and ranges (e.g. '0000101-0000106', '1000001-1000005') preserving zero-padding."""
+    """Expands SKU tokens, offline POS QR v4 payloads, and ranges preserving zero-padding."""
+    from Core.label_engine import parse_pos_qr_payload
+
     out: list[str] = []
     seen: set[str] = set()
     for raw_tok in raw_skus or []:
-        for tok in re.split(r"[,;\s]+", str(raw_tok or "").strip()):
-            t_c = tok.strip()
-            if not t_c:
+        # Split on commas/semicolons/newlines FIRST so spaces inside a POS QR v4 payload stay intact
+        for chunk in re.split(r"[,;\r\n]+", str(raw_tok or "").strip()):
+            c_s = chunk.strip()
+            if not c_s:
                 continue
-            if "-" in t_c:
-                p1, p2 = t_c.split("-", 1)
-                p1_s, p2_s = p1.strip(), p2.strip()
-                if p1_s.isdigit() and p2_s.isdigit():
-                    s_i, e_i = int(p1_s), int(p2_s)
-                    lo, hi = min(s_i, e_i), min(max(s_i, e_i), min(s_i, e_i) + 5000)
-                    has_pad = p1_s.startswith("0") or p2_s.startswith("0") or hi >= 1000000
-                    pad_w = max(len(p1_s), len(p2_s), 7 if hi >= 1000000 else 0) if has_pad else 0
-                    for n_i in range(lo, hi + 1):
-                        sku_s = f"{n_i:0{pad_w}d}" if pad_w > 0 else str(n_i)
-                        if sku_s not in seen:
-                            seen.add(sku_s)
-                            out.append(sku_s)
+            qr_parsed = parse_pos_qr_payload(c_s)
+            if qr_parsed.get("is_pos_qr"):
+                q_sku = str(qr_parsed.get("sku") or "").strip()
+                if q_sku and q_sku not in seen:
+                    seen.add(q_sku)
+                    out.append(q_sku)
+                continue
+            for tok in re.split(r"\s+", c_s):
+                t_c = tok.strip()
+                if not t_c:
                     continue
-            if t_c.isdigit():
-                n_i = int(t_c)
-                if t_c.startswith("0"):
-                    t_c = t_c.zfill(max(len(t_c), 7 if n_i >= 1000000 else len(t_c)))
-                elif n_i >= 1000000:
-                    t_c = f"{n_i:07d}"
-                else:
-                    t_c = str(n_i)
-            if t_c not in seen:
-                seen.add(t_c)
-                out.append(t_c)
+                qr_tok = parse_pos_qr_payload(t_c)
+                if qr_tok.get("is_pos_qr"):
+                    t_c = str(qr_tok.get("sku") or "").strip()
+                    if t_c and t_c not in seen:
+                        seen.add(t_c)
+                        out.append(t_c)
+                    continue
+                if "-" in t_c:
+                    p1, p2 = t_c.split("-", 1)
+                    p1_s, p2_s = p1.strip(), p2.strip()
+                    if p1_s.isdigit() and p2_s.isdigit():
+                        s_i, e_i = int(p1_s), int(p2_s)
+                        lo, hi = min(s_i, e_i), min(max(s_i, e_i), min(s_i, e_i) + 5000)
+                        has_pad = p1_s.startswith("0") or p2_s.startswith("0") or hi >= 1000000
+                        pad_w = max(len(p1_s), len(p2_s), 7 if hi >= 1000000 else 0) if has_pad else 0
+                        for n_i in range(lo, hi + 1):
+                            sku_s = f"{n_i:0{pad_w}d}" if pad_w > 0 else str(n_i)
+                            if sku_s not in seen:
+                                seen.add(sku_s)
+                                out.append(sku_s)
+                        continue
+                if t_c.isdigit():
+                    n_i = int(t_c)
+                    if t_c.startswith("0"):
+                        t_c = t_c.zfill(max(len(t_c), 7 if n_i >= 1000000 else len(t_c)))
+                    elif n_i >= 1000000:
+                        t_c = f"{n_i:07d}"
+                    else:
+                        t_c = str(n_i)
+                if t_c not in seen:
+                    seen.add(t_c)
+                    out.append(t_c)
     return out
 
 
@@ -10671,7 +10694,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             raw_sets = payload.get("set_names") if isinstance(payload.get("set_names"), list) else None
             sets_arg = [str(s).strip() for s in (raw_sets or []) if str(s or "").strip()] or None
             sub_filter = str(payload.get("subset_filter") or "").strip()
+            from Core.label_engine import parse_pos_qr_payload as _parse_qr_audit
+
             search_q = str(payload.get("search_query") or "").strip()
+            _qr_sq = _parse_qr_audit(search_q)
+            if _qr_sq.get("is_pos_qr"):
+                search_q = str(_qr_sq.get("sku") or "").strip()
             raw_mm_types = payload.get("mismatch_types") if isinstance(payload.get("mismatch_types"), list) else None
             mm_types_arg = [str(t).strip() for t in (raw_mm_types or []) if str(t or "").strip()] or None
 
@@ -10795,7 +10823,12 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             raw_sets = payload.get("set_names") if isinstance(payload.get("set_names"), list) else None
             set_names_arg = [str(s).strip() for s in (raw_sets or []) if str(s or "").strip()] or None
             sub_filter = str(payload.get("subset_filter") or "").strip()
+            from Core.label_engine import parse_pos_qr_payload as _parse_qr_clean
+
             search_q = str(payload.get("search_query") or "").strip()
+            _qr_sq2 = _parse_qr_clean(search_q)
+            if _qr_sq2.get("is_pos_qr"):
+                search_q = str(_qr_sq2.get("sku") or "").strip()
             sel_pairs = payload.get("selected_pairs") if isinstance(payload.get("selected_pairs"), list) else None
             sync_inv_refs = bool(payload.get("sync_inventory_and_refs", True))
             mode_lbl = "Dry-Run" if dry_run else "Apply"
@@ -14221,7 +14254,9 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             cost_basis = _parse_safe_float(payload.get("Cost_Basis"), 0.0)
             effective_ship_deduction = ship_cost if seller_paid_ship else 0.0
             net_profit = round((sale_price + ship_col) - (fees + effective_ship_deduction + cost_basis), 2)
-            sku_val = str(payload.get("SKU") or "").strip()
+            from Core.label_engine import extract_sku_from_scan
+
+            sku_val = extract_sku_from_scan(payload.get("SKU") or "")
 
             max_sale_num = 0
             for ex_r in existing:
@@ -14360,11 +14395,11 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
 
             from Core.database import load_inventory_df, set_inventory_print_label
             from Core.graded_cards import is_card_graded
-            from Core.label_engine import resolve_template_spec
+            from Core.label_engine import extract_sku_from_scan, resolve_template_spec
             inv_df = load_inventory_df()
             reprint_mode = str(payload.get("reprintMode") or "unprinted_only")
             source_batch = str(payload.get("sourceBatch") or "").strip()
-            exact_skus = [str(s).strip() for s in (payload.get("exactSkus") or []) if str(s).strip()]
+            exact_skus = [extract_sku_from_scan(s) for s in (payload.get("exactSkus") or []) if extract_sku_from_scan(s)]
             reprint_skus = _expand_sku_tokens(payload.get("reprintSkus") or payload.get("skus") or [])
             include_graded = bool(payload.get("includeGraded") or payload.get("include_graded") or False)
             auto_mark_printed = (
@@ -14813,8 +14848,10 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self._send_json({"success": True, "stats": stats, "rows": upd_inv.to_dict(orient="records")})
                 return
             elif act == "generate_listing":
+                from Core.label_engine import extract_sku_from_scan
+
                 inv_df = load_inventory_df()
-                sku_v = str(payload.get("sku") or "").strip()
+                sku_v = extract_sku_from_scan(payload.get("sku") or "")
                 hit = inv_df[inv_df["SKU"] == sku_v]
                 if hit.empty:
                     self._send_json({"success": False, "error": f"SKU {sku_v} not found"}, status=404)

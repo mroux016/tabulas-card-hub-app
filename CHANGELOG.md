@@ -2,6 +2,21 @@
 
 All notable user-facing changes, workflow improvements, and bug fixes for Tabulas Card Hub are documented in this file.
 
+## [v0.31.0-beta.4] — 2026-12-31 — SKU Label Engine 74% Vertical Safe-Zone Compaction, Split Borders, Charcoal #/SN Pills & Offline POS QR v4
+
+### Label Engine & Visual Layout
+- **74% Vertical Safe-Zone Compaction (`Core/label_engine.py`)**: Compacted the outer rounded border frame to 74% of cell height (~26.64 pt centered in 36 pt R037L cells), leaving ~4.68 pt (~1.65 mm) blank white anti-skew safe zones at both top and bottom with no per-column rotational skew offsets. Tightened left-column vector QR v4 (20.13 pt) with `SKU • LEAGUE` (4.6 pt bold) tucked 0.80 pt underneath, and tuned 4-line and 5-line typography strictly inside the frame.
+- **Shared 6-Stage Progressive Abbreviation Engine & Line 1 Card-Number Lock (`Core/label_engine.py`)**: Added `abbreviate_card_text_progressive()` shared across label and QR fitting (on-demand only on overflow). Preserves `Rookie` through Stages 0–4 (`Auto`/`B&W` at Stage 3; `RC` only at Stage 5), preserves flagship `Topps` and `Topps Update`, and reserves exact card-number width so `#N43-10`, `#N34-15`, and `#90CB-11` never clip.
+- **4-Tier Classification & Split Half-Dotted / Half-Solid Borders (`Core/label_engine.py`)**: Added `classify_card_label_tier()` handling color/metal insert names (`Topps Black Gold`, `Chrome All Etch`, `Chrome Highlight Reels`, `Chrome Rivals Away`, `1990 Topps Baseball 35th Anniversary`) as Pure Inserts (dotted `#0F766E` / `#5C3A21`) and insert parallels (`1989 Topps Baseball 35th Anniversary Blue #/150`, `Mini - Black Border`, `Mini - A&G Back`) with split Bezier L-path borders (Top+Left dashed Teal, Bottom+Right solid parallel color).
+- **Connected Single 2-Line Pill & Charcoal Dynamic `#/SN` Pills (`Core/label_engine.py`)**: Wraps overflowing subset labels across 2 tight lines inside ONE continuous rounded rectangle (no disconnected double pills). Renders `1/1` gold-on-black (`#FBBF24` on `#09090B`) and all other `#/SN` pills on `#1E293B` charcoal with WCAG >= 4.5:1 named-color tints or scarcity-tier colors (dark parallels fall through to scarcity tiers).
+
+### Offline POS QR v4 & Hub Scan Parsing
+- **Uniform Fixed Version 4 (`33x33`, <= 114 Chars, No Grade) Vector QR (`Core/label_engine.py`)**: Implemented `build_pos_qr_payload()`, `parse_pos_qr_payload()`, `extract_sku_from_scan()`, and `_draw_vector_qr()` using ISO/IEC 18004 Alphanumeric encoding with tight `+` (`ALLEN+GINTER`), no grade data, and uniform `version=4, fit=False` vector output.
+- **Backward-Compatible QR Scan Parsing (`App.jsx`, `launch_tabulas_hub.py`)**: Wired full QR payload extraction seamlessly alongside bare SKUs in Label Hub, Unified Inventory, Inventory Editor, Sales Hub (Sold Cards auto-fill, Marketplace Automation), and backend API routes.
+
+### Tests & Verification
+- **v0.31.0-beta.4 Verification Suite (`tests/test_v031_beta4_compact_labels_split_border_and_pos_qr.py`)**: Added isolated offline tests for Line 1 lock, 6-stage abbreviations, 4-tier split borders, connected 2-line pills, 74% safe zones, charcoal `#/SN` pill colors, POS QR v4 payload/matrix/decode, and sample PDF/PNG rendering.
+
 ## [v0.31.0-beta.3] — 2026-12-22 — Unified CF Clearance, Idle Resource Governor, Lock/Stall Fixes, Pricing Settings #310 & Live Alerts
 
 ### Performance, Locks & Concurrency

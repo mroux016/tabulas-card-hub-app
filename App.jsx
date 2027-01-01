@@ -1,7 +1,7 @@
 // @ts-nocheck
 const { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
 
-const APP_VERSION = "0.31.0-beta.3";
+const APP_VERSION = "0.31.0-beta.4";
 
 function safeLocalStorageGet(key, fallback = '') {
   try {
@@ -171,9 +171,42 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function' && !wind
   };
 }
 
+function parsePosQrPayload(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { isPosQr: false, raw: '', sku: '' };
+  const parts = s.split(':');
+  if (parts.length === 7) {
+    const sku = parts[0].trim();
+    const league = parts[1].trim().toUpperCase();
+    if (/^\d{4,12}$/.test(sku) && /^[A-Z0-9]{2,5}$/.test(league)) {
+      return {
+        isPosQr: true,
+        raw: s,
+        sku,
+        league,
+        yearSet: parts[2].trim(),
+        cardNumber: parts[3].trim(),
+        player: parts[4].trim(),
+        subsetParallel: parts[5].trim(),
+        flagsSn: parts[6].trim(),
+      };
+    }
+  }
+  return { isPosQr: false, raw: s, sku: s };
+}
+
+function extractSkuFromScanInput(raw) {
+  const parsed = parsePosQrPayload(raw);
+  return parsed.isPosQr ? parsed.sku : String(raw || '').trim();
+}
+
 function matchesMultiTokenSearch(haystack, query) {
   const trimmed = String(query || '').trim();
   if (!trimmed) return true;
+  const qrParsed = parsePosQrPayload(trimmed);
+  if (qrParsed.isPosQr) {
+    return String(haystack || '').toLowerCase().includes(qrParsed.sku.toLowerCase());
+  }
   const hayLower = String(haystack || '').toLowerCase();
   const tokens = trimmed
     .split(/\s+/)
@@ -1398,31 +1431,43 @@ function normalizeDirectorySetName(name, stripSport = true) {
 function expandSkuRangeTokens(rawInput) {
   const out = [];
   const seen = new Set();
-  String(rawInput || '').split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean).forEach((tok) => {
-    if (tok.includes('-')) {
-      const [p1, p2] = tok.split('-', 2).map((x) => x.trim());
-      if (/^\d+$/.test(p1) && /^\d+$/.test(p2)) {
-        const sI = parseInt(p1, 10);
-        const eI = parseInt(p2, 10);
-        const lo = Math.min(sI, eI);
-        const hi = Math.min(Math.max(sI, eI), lo + 2500);
-        const hasPad = p1.startsWith('0') || p2.startsWith('0') || hi >= 1000000;
-        const padW = hasPad ? Math.max(p1.length, p2.length, hi >= 1000000 ? 7 : 0) : 0;
-        for (let n = lo; n <= hi; n++) {
-          const skuS = padW > 0 ? String(n).padStart(padW, '0') : String(n);
-          if (!seen.has(skuS)) { seen.add(skuS); out.push(skuS); }
-        }
+  String(rawInput || '').split(/[,;\r\n]+/).map((s) => s.trim()).filter(Boolean).forEach((chunk) => {
+    const qrParsed = parsePosQrPayload(chunk);
+    if (qrParsed.isPosQr) {
+      if (qrParsed.sku && !seen.has(qrParsed.sku)) { seen.add(qrParsed.sku); out.push(qrParsed.sku); }
+      return;
+    }
+    chunk.split(/\s+/).map((s) => s.trim()).filter(Boolean).forEach((tok) => {
+      const qrTok = parsePosQrPayload(tok);
+      if (qrTok.isPosQr) {
+        if (qrTok.sku && !seen.has(qrTok.sku)) { seen.add(qrTok.sku); out.push(qrTok.sku); }
         return;
       }
-    }
-    let clean = tok;
-    if (/^\d+$/.test(tok)) {
-      const nVal = parseInt(tok, 10);
-      if (tok.startsWith('0')) clean = tok.padStart(Math.max(tok.length, nVal >= 1000000 ? 7 : tok.length), '0');
-      else if (nVal >= 1000000) clean = String(nVal).padStart(7, '0');
-      else clean = String(nVal);
-    }
-    if (!seen.has(clean)) { seen.add(clean); out.push(clean); }
+      if (tok.includes('-')) {
+        const [p1, p2] = tok.split('-', 2).map((x) => x.trim());
+        if (/^\d+$/.test(p1) && /^\d+$/.test(p2)) {
+          const sI = parseInt(p1, 10);
+          const eI = parseInt(p2, 10);
+          const lo = Math.min(sI, eI);
+          const hi = Math.min(Math.max(sI, eI), lo + 2500);
+          const hasPad = p1.startsWith('0') || p2.startsWith('0') || hi >= 1000000;
+          const padW = hasPad ? Math.max(p1.length, p2.length, hi >= 1000000 ? 7 : 0) : 0;
+          for (let n = lo; n <= hi; n++) {
+            const skuS = padW > 0 ? String(n).padStart(padW, '0') : String(n);
+            if (!seen.has(skuS)) { seen.add(skuS); out.push(skuS); }
+          }
+          return;
+        }
+      }
+      let clean = tok;
+      if (/^\d+$/.test(tok)) {
+        const nVal = parseInt(tok, 10);
+        if (tok.startsWith('0')) clean = tok.padStart(Math.max(tok.length, nVal >= 1000000 ? 7 : tok.length), '0');
+        else if (nVal >= 1000000) clean = String(nVal).padStart(7, '0');
+        else clean = String(nVal);
+      }
+      if (!seen.has(clean)) { seen.add(clean); out.push(clean); }
+    });
   });
   return out;
 }
@@ -20834,7 +20879,7 @@ function MarketplaceAutomationWorkspace({ skin, inventory, pushNotification }) {
   const activeInventoryOptions = useMemo(() => {
     const list = Array.isArray(inventory) ? inventory : [];
     const inactive = new Set(['sold', 'shipped', 'archived', 'disposed', 'deleted', 'returned', 'lost', 'canceled', 'cancelled']);
-    const q = queueSearch.trim().toLowerCase();
+    const q = extractSkuFromScanInput(queueSearch).toLowerCase();
     return list
       .filter((row) => !inactive.has(String(row.Status || row.status || '').trim().toLowerCase()))
       .filter((row) => {
@@ -43834,7 +43879,8 @@ function App() {
               const searchedEdCards = editorCards.filter((c) => {
                 if (!invEditorSearchQ.trim()) return true;
                 const d = invEditorDrafts[c.SKU] || c;
-                return `${c.SKU} ${d.Set} ${d.Subset} ${d['Card Number']} ${d.Player} ${d.Team} ${d.Status} ${d.Hold_Tag} ${d.Source_Batch}`.toLowerCase().includes(invEditorSearchQ.toLowerCase());
+                const q = extractSkuFromScanInput(invEditorSearchQ).toLowerCase();
+                return `${c.SKU} ${d.Set} ${d.Subset} ${d['Card Number']} ${d.Player} ${d.Team} ${d.Status} ${d.Hold_Tag} ${d.Source_Batch}`.toLowerCase().includes(q);
               });
               const dirtyEdSkus = Object.keys(invEditorDrafts).filter((sk) => editorCards.some((c) => c.SKU === sk));
               const edTotalPages = Math.max(1, Math.ceil(searchedEdCards.length / invEditorPageSize));
@@ -44529,7 +44575,7 @@ function App() {
 
               const filteredQueueList = queuedCards.filter((c) => {
                 if (!labelQueueSearch.trim()) return true;
-                const q = labelQueueSearch.toLowerCase();
+                const q = extractSkuFromScanInput(labelQueueSearch).toLowerCase();
                 return `${c.SKU} ${c.Set} ${c.Subset} ${c['Card Number']} ${c.Player} ${c.Team} ${c.Source_Batch}`.toLowerCase().includes(q);
               });
 
@@ -44740,9 +44786,10 @@ function App() {
                           value={sampleLabel.SKU}
                           onChange={(e) => {
                             const val = e.target.value;
-                            const hit = invBySku.get(val.trim());
+                            const cleanSku = extractSkuFromScanInput(val);
+                            const hit = invBySku.get(cleanSku);
                             if (hit) prefillSampleLabelFromCard(hit);
-                            else setSampleLabel({ ...sampleLabel, SKU: val });
+                            else setSampleLabel({ ...sampleLabel, SKU: cleanSku });
                           }}
                           placeholder="SKU (Auto-Prefills)"
                           title="Type any Inventory SKU to auto-prefill all fields"
@@ -47259,7 +47306,7 @@ function App() {
                   {showRecordSaleForm && (
                     <div className="p-4 bg-slate-950/90 border border-slate-800 rounded-xl grid grid-cols-2 md:grid-cols-6 gap-2.5">
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Sale Date</label><input type="date" value={newSale.Sale_Date} onChange={(e) => setNewSale({ ...newSale, Sale_Date: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" /></div>
-                      <div><label className="block text-[10px] text-slate-400 mb-0.5">SKU (Auto-Fills)</label><input value={newSale.SKU} onChange={(e) => { const sVal = e.target.value; const match = inventory.find((c) => String(c.SKU ?? '').trim() === sVal.trim()); setNewSale(match ? { ...newSale, SKU: sVal, Set: match.Set, Subset: match.Subset, Card_Number: match['Card Number'], Player: match.Player } : { ...newSale, SKU: sVal }); }} placeholder="1000001" className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" /></div>
+                      <div><label className="block text-[10px] text-slate-400 mb-0.5">SKU (Auto-Fills)</label><input value={newSale.SKU} onChange={(e) => { const sVal = e.target.value; const cleanSku = extractSkuFromScanInput(sVal); const match = inventory.find((c) => String(c.SKU ?? '').trim() === cleanSku); setNewSale(match ? { ...newSale, SKU: cleanSku, Set: match.Set, Subset: match.Subset, Card_Number: match['Card Number'], Player: match.Player } : { ...newSale, SKU: cleanSku }); }} placeholder="1000001" className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" /></div>
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Set</label><input value={newSale.Set} onChange={(e) => setNewSale({ ...newSale, Set: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" /></div>
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Card #</label><input value={newSale.Card_Number} onChange={(e) => setNewSale({ ...newSale, Card_Number: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" /></div>
                       <div><label className="block text-[10px] text-slate-400 mb-0.5">Player</label><input value={newSale.Player} onChange={(e) => setNewSale({ ...newSale, Player: e.target.value })} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" /></div>

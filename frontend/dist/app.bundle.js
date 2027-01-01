@@ -1784,7 +1784,7 @@
 
   // App.jsx
   var { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
-  var APP_VERSION = "0.31.0-beta.3";
+  var APP_VERSION = "0.31.0-beta.4";
   function safeLocalStorageGet(key, fallback = "") {
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -1938,9 +1938,40 @@
       });
     };
   }
+  function parsePosQrPayload(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return { isPosQr: false, raw: "", sku: "" };
+    const parts = s.split(":");
+    if (parts.length === 7) {
+      const sku = parts[0].trim();
+      const league = parts[1].trim().toUpperCase();
+      if (/^\d{4,12}$/.test(sku) && /^[A-Z0-9]{2,5}$/.test(league)) {
+        return {
+          isPosQr: true,
+          raw: s,
+          sku,
+          league,
+          yearSet: parts[2].trim(),
+          cardNumber: parts[3].trim(),
+          player: parts[4].trim(),
+          subsetParallel: parts[5].trim(),
+          flagsSn: parts[6].trim()
+        };
+      }
+    }
+    return { isPosQr: false, raw: s, sku: s };
+  }
+  function extractSkuFromScanInput(raw) {
+    const parsed = parsePosQrPayload(raw);
+    return parsed.isPosQr ? parsed.sku : String(raw || "").trim();
+  }
   function matchesMultiTokenSearch(haystack, query) {
     const trimmed = String(query || "").trim();
     if (!trimmed) return true;
+    const qrParsed = parsePosQrPayload(trimmed);
+    if (qrParsed.isPosQr) {
+      return String(haystack || "").toLowerCase().includes(qrParsed.sku.toLowerCase());
+    }
     const hayLower = String(haystack || "").toLowerCase();
     const tokens = trimmed.split(/\s+/).map((tok) => {
       const low = tok.toLowerCase();
@@ -3029,37 +3060,55 @@
   function expandSkuRangeTokens(rawInput) {
     const out = [];
     const seen = /* @__PURE__ */ new Set();
-    String(rawInput || "").split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean).forEach((tok) => {
-      if (tok.includes("-")) {
-        const [p1, p2] = tok.split("-", 2).map((x) => x.trim());
-        if (/^\d+$/.test(p1) && /^\d+$/.test(p2)) {
-          const sI = parseInt(p1, 10);
-          const eI = parseInt(p2, 10);
-          const lo = Math.min(sI, eI);
-          const hi = Math.min(Math.max(sI, eI), lo + 2500);
-          const hasPad = p1.startsWith("0") || p2.startsWith("0") || hi >= 1e6;
-          const padW = hasPad ? Math.max(p1.length, p2.length, hi >= 1e6 ? 7 : 0) : 0;
-          for (let n = lo; n <= hi; n++) {
-            const skuS = padW > 0 ? String(n).padStart(padW, "0") : String(n);
-            if (!seen.has(skuS)) {
-              seen.add(skuS);
-              out.push(skuS);
-            }
+    String(rawInput || "").split(/[,;\r\n]+/).map((s) => s.trim()).filter(Boolean).forEach((chunk) => {
+      const qrParsed = parsePosQrPayload(chunk);
+      if (qrParsed.isPosQr) {
+        if (qrParsed.sku && !seen.has(qrParsed.sku)) {
+          seen.add(qrParsed.sku);
+          out.push(qrParsed.sku);
+        }
+        return;
+      }
+      chunk.split(/\s+/).map((s) => s.trim()).filter(Boolean).forEach((tok) => {
+        const qrTok = parsePosQrPayload(tok);
+        if (qrTok.isPosQr) {
+          if (qrTok.sku && !seen.has(qrTok.sku)) {
+            seen.add(qrTok.sku);
+            out.push(qrTok.sku);
           }
           return;
         }
-      }
-      let clean = tok;
-      if (/^\d+$/.test(tok)) {
-        const nVal = parseInt(tok, 10);
-        if (tok.startsWith("0")) clean = tok.padStart(Math.max(tok.length, nVal >= 1e6 ? 7 : tok.length), "0");
-        else if (nVal >= 1e6) clean = String(nVal).padStart(7, "0");
-        else clean = String(nVal);
-      }
-      if (!seen.has(clean)) {
-        seen.add(clean);
-        out.push(clean);
-      }
+        if (tok.includes("-")) {
+          const [p1, p2] = tok.split("-", 2).map((x) => x.trim());
+          if (/^\d+$/.test(p1) && /^\d+$/.test(p2)) {
+            const sI = parseInt(p1, 10);
+            const eI = parseInt(p2, 10);
+            const lo = Math.min(sI, eI);
+            const hi = Math.min(Math.max(sI, eI), lo + 2500);
+            const hasPad = p1.startsWith("0") || p2.startsWith("0") || hi >= 1e6;
+            const padW = hasPad ? Math.max(p1.length, p2.length, hi >= 1e6 ? 7 : 0) : 0;
+            for (let n = lo; n <= hi; n++) {
+              const skuS = padW > 0 ? String(n).padStart(padW, "0") : String(n);
+              if (!seen.has(skuS)) {
+                seen.add(skuS);
+                out.push(skuS);
+              }
+            }
+            return;
+          }
+        }
+        let clean = tok;
+        if (/^\d+$/.test(tok)) {
+          const nVal = parseInt(tok, 10);
+          if (tok.startsWith("0")) clean = tok.padStart(Math.max(tok.length, nVal >= 1e6 ? 7 : tok.length), "0");
+          else if (nVal >= 1e6) clean = String(nVal).padStart(7, "0");
+          else clean = String(nVal);
+        }
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          out.push(clean);
+        }
+      });
     });
     return out;
   }
@@ -17844,7 +17893,7 @@ Click to pair orphan scans`,
     const activeInventoryOptions = useMemo(() => {
       const list = Array.isArray(inventory) ? inventory : [];
       const inactive = /* @__PURE__ */ new Set(["sold", "shipped", "archived", "disposed", "deleted", "returned", "lost", "canceled", "cancelled"]);
-      const q = queueSearch.trim().toLowerCase();
+      const q = extractSkuFromScanInput(queueSearch).toLowerCase();
       return list.filter((row) => !inactive.has(String(row.Status || row.status || "").trim().toLowerCase())).filter((row) => {
         if (!q) return true;
         const hay = `${row.SKU || ""} ${row.Player || ""} ${row.Set || ""} ${row.Subset || ""} ${row["Card Number"] || row.Card_Number || ""}`.toLowerCase();
@@ -34448,7 +34497,8 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         const searchedEdCards = editorCards.filter((c) => {
           if (!invEditorSearchQ.trim()) return true;
           const d = invEditorDrafts[c.SKU] || c;
-          return `${c.SKU} ${d.Set} ${d.Subset} ${d["Card Number"]} ${d.Player} ${d.Team} ${d.Status} ${d.Hold_Tag} ${d.Source_Batch}`.toLowerCase().includes(invEditorSearchQ.toLowerCase());
+          const q = extractSkuFromScanInput(invEditorSearchQ).toLowerCase();
+          return `${c.SKU} ${d.Set} ${d.Subset} ${d["Card Number"]} ${d.Player} ${d.Team} ${d.Status} ${d.Hold_Tag} ${d.Source_Batch}`.toLowerCase().includes(q);
         });
         const dirtyEdSkus = Object.keys(invEditorDrafts).filter((sk) => editorCards.some((c) => c.SKU === sk));
         const edTotalPages = Math.max(1, Math.ceil(searchedEdCards.length / invEditorPageSize));
@@ -34972,7 +35022,7 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         const shortSampleSet = String(sampleLabel.Set || "").replace(/\b(Baseball|Football|Basketball|Hockey|Soccer)\b/gi, "").trim();
         const filteredQueueList = queuedCards.filter((c) => {
           if (!labelQueueSearch.trim()) return true;
-          const q = labelQueueSearch.toLowerCase();
+          const q = extractSkuFromScanInput(labelQueueSearch).toLowerCase();
           return `${c.SKU} ${c.Set} ${c.Subset} ${c["Card Number"]} ${c.Player} ${c.Team} ${c.Source_Batch}`.toLowerCase().includes(q);
         });
         let cardCursor = activePageStartIdx;
@@ -35143,9 +35193,10 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
             value: sampleLabel.SKU,
             onChange: (e) => {
               const val = e.target.value;
-              const hit = invBySku.get(val.trim());
+              const cleanSku = extractSkuFromScanInput(val);
+              const hit = invBySku.get(cleanSku);
               if (hit) prefillSampleLabelFromCard(hit);
-              else setSampleLabel({ ...sampleLabel, SKU: val });
+              else setSampleLabel({ ...sampleLabel, SKU: cleanSku });
             },
             placeholder: "SKU (Auto-Prefills)",
             title: "Type any Inventory SKU to auto-prefill all fields",
@@ -36662,8 +36713,9 @@ Candidates: ${c.Top_3_Template_Candidates || "N/A"}`;
         ["fixed_transaction_fee", "Fixed Order Fee ($)"]
       ].map(([k, lbl]) => /* @__PURE__ */ React.createElement("div", { key: k }, /* @__PURE__ */ React.createElement("label", { className: "block text-[11px] text-slate-400 mb-1" }, lbl), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.25", value: pricingStrategy[k] ?? 0, onChange: (e) => setPricingStrategy({ ...pricingStrategy, [k]: parseFloat(e.target.value) || 0 }), className: "w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono" })))), /* @__PURE__ */ React.createElement("button", { onClick: () => saveExpensesAndPricing(true), className: `px-4 py-2 rounded-xl font-bold text-xs ${skin.accentBtn}` }, "\u{1F4BE} Save Strategy & Recalculate All Inventory Prices"))), activePage === "sold_cards" && /* @__PURE__ */ React.createElement("div", { className: "flex-1 flex flex-col gap-3 min-h-0" }, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 md:grid-cols-6 gap-2.5 shrink-0" }, /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Cards Sold"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-white" }, soldCards.length.toLocaleString())), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Gross Revenue"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-sky-400" }, fmtCurrency(financialSummary.totalRevenue))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Marketplace Fees"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-rose-400" }, fmtCurrency(financialSummary.totalFees))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Seller-Paid Shipping"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-amber-400" }, fmtCurrency(financialSummary.sellerPaidShipTotal))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Avg Sale Price"), /* @__PURE__ */ React.createElement("div", { className: "text-lg font-bold text-slate-200" }, fmtCurrency(financialSummary.avgSalePrice))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3` }, /* @__PURE__ */ React.createElement("div", { className: "text-[10px] text-slate-400" }, "Net Profit (Sales)"), /* @__PURE__ */ React.createElement("div", { className: `text-lg font-bold ${soldCards.reduce((a, r) => a + safeNum2(r.Net_Profit), 0) >= 0 ? "text-emerald-400" : "text-rose-400"}` }, fmtCurrency(soldCards.reduce((a, r) => a + safeNum2(r.Net_Profit), 0), true)))), /* @__PURE__ */ React.createElement("div", { className: `${skin.cardBg} border ${skin.border} rounded-2xl p-3.5 shrink-0 space-y-3` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between" }, /* @__PURE__ */ React.createElement("h2", { className: "text-sm font-bold text-white" }, "\u{1F4B5} Sold Cards Ledger (Inventory\\Sold_Cards.csv)"), /* @__PURE__ */ React.createElement("button", { onClick: () => setShowRecordSaleForm(!showRecordSaleForm), className: `px-3.5 py-1.5 rounded-xl font-bold text-xs ${skin.accentBtn}` }, showRecordSaleForm ? "\u25B2 Hide Record Sale Form" : "\u2795 Record New Sale")), showRecordSaleForm && /* @__PURE__ */ React.createElement("div", { className: "p-4 bg-slate-950/90 border border-slate-800 rounded-xl grid grid-cols-2 md:grid-cols-6 gap-2.5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Sale Date"), /* @__PURE__ */ React.createElement("input", { type: "date", value: newSale.Sale_Date, onChange: (e) => setNewSale({ ...newSale, Sale_Date: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "SKU (Auto-Fills)"), /* @__PURE__ */ React.createElement("input", { value: newSale.SKU, onChange: (e) => {
         const sVal = e.target.value;
-        const match = inventory.find((c) => String(c.SKU ?? "").trim() === sVal.trim());
-        setNewSale(match ? { ...newSale, SKU: sVal, Set: match.Set, Subset: match.Subset, Card_Number: match["Card Number"], Player: match.Player } : { ...newSale, SKU: sVal });
+        const cleanSku = extractSkuFromScanInput(sVal);
+        const match = inventory.find((c) => String(c.SKU ?? "").trim() === cleanSku);
+        setNewSale(match ? { ...newSale, SKU: cleanSku, Set: match.Set, Subset: match.Subset, Card_Number: match["Card Number"], Player: match.Player } : { ...newSale, SKU: cleanSku });
       }, placeholder: "1000001", className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Set"), /* @__PURE__ */ React.createElement("input", { value: newSale.Set, onChange: (e) => setNewSale({ ...newSale, Set: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Card #"), /* @__PURE__ */ React.createElement("input", { value: newSale.Card_Number, onChange: (e) => setNewSale({ ...newSale, Card_Number: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Player"), /* @__PURE__ */ React.createElement("input", { value: newSale.Player, onChange: (e) => setNewSale({ ...newSale, Player: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Platform"), /* @__PURE__ */ React.createElement("select", { value: newSale.Platform, onChange: (e) => setNewSale({ ...newSale, Platform: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs" }, /* @__PURE__ */ React.createElement("option", null, "eBay"), /* @__PURE__ */ React.createElement("option", null, "CollX"), /* @__PURE__ */ React.createElement("option", null, "COMC"), /* @__PURE__ */ React.createElement("option", null, "Local / Card Show"), /* @__PURE__ */ React.createElement("option", null, "Direct / Manual"))), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Sale Price ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.01", value: newSale.Sale_Price, onChange: (e) => setNewSale({ ...newSale, Sale_Price: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Shipping Collected ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.01", value: newSale.Shipping_Collected, onChange: (e) => setNewSale({ ...newSale, Shipping_Collected: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Marketplace Fees ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.01", value: newSale.Marketplace_Fees, onChange: (e) => setNewSale({ ...newSale, Marketplace_Fees: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Shipping Cost ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.01", value: newSale.Shipping_Cost, onChange: (e) => setNewSale({ ...newSale, Shipping_Cost: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("label", { className: "block text-[10px] text-slate-400 mb-0.5" }, "Cost Basis ($)"), /* @__PURE__ */ React.createElement("input", { type: "number", step: "0.01", value: newSale.Cost_Basis, onChange: (e) => setNewSale({ ...newSale, Cost_Basis: e.target.value }), className: "w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono" })), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col justify-end" }, /* @__PURE__ */ React.createElement("label", { className: "flex items-center gap-1.5 text-xs text-amber-300 mb-1.5 cursor-pointer" }, /* @__PURE__ */ React.createElement("input", { type: "checkbox", checked: newSale.Seller_Paid_Shipping, onChange: (e) => setNewSale({ ...newSale, Seller_Paid_Shipping: e.target.checked }) }), "Seller Paid Shipping"), /* @__PURE__ */ React.createElement(
         "button",
         {
