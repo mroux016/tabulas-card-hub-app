@@ -9510,6 +9510,7 @@ _DIAG_FAST_MEM_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 _DEEP_DIVE_TASKS_GUARD = threading.Lock()
 _DEEP_DIVE_SKU_LOCKS: dict[str, threading.RLock] = {}
+_DEEP_DIVE_SKU_GEN: dict[str, int] = {}
 _ACTIVE_DEEP_DIVE_THREADS: set[threading.Thread] = set()
 _DEEP_DIVE_IDLE_COND = threading.Condition(_DEEP_DIVE_TASKS_GUARD)
 
@@ -9521,6 +9522,100 @@ def _get_deep_dive_sku_lock(lock_key: str) -> threading.RLock:
             lk = threading.RLock()
             _DEEP_DIVE_SKU_LOCKS[lock_key] = lk
         return lk
+
+
+def _bump_deep_dive_sku_gen(lock_key: str) -> int:
+    with _DEEP_DIVE_TASKS_GUARD:
+        nxt = int(_DEEP_DIVE_SKU_GEN.get(lock_key, 0)) + 1
+        _DEEP_DIVE_SKU_GEN[lock_key] = nxt
+        return nxt
+
+
+def _get_deep_dive_sku_gen(lock_key: str) -> int:
+    with _DEEP_DIVE_TASKS_GUARD:
+        return int(_DEEP_DIVE_SKU_GEN.get(lock_key, 0))
+
+
+def _persist_inventory_row_sqlite_atomic(
+    row_d: dict[str, Any],
+    fieldnames: Optional[Sequence[str]] = None,
+    *,
+    inv_path: Optional[Path] = None,
+) -> None:
+    """Atomically upserts a single inventory SKU row directly into `inventory.sqlite3`,
+    schedules a coalesced CSV mirror flush, and patches hub RAM caches in-place.
+    """
+    import sys as _sys
+    from Core.inventory_db import schedule_inventory_csv_mirror_flush, upsert_inventory_rows
+
+    clean_row = {k: ("" if v is None else str(v)) for k, v in row_d.items() if k != "_updated_at"}
+    sku_s = str(clean_row.get("SKU") or "").strip()
+    cols = [c for c in (fieldnames or list(clean_row.keys())) if c != "_updated_at"]
+    upsert_inventory_rows([clean_row], columns=cols, mark_dirty=True)
+    schedule_inventory_csv_mirror_flush(inv_path=inv_path or _resolve_live_inventory_csv_path())
+    if sku_s:
+        hub_mod = _sys.modules.get("launch_tabulas_hub")
+        patch_fn = getattr(hub_mod, "_patch_inventory_mem_caches_in_place", None) if hub_mod is not None else None
+        if callable(patch_fn):
+            try:
+                patch_fn({sku_s: clean_row})
+            except Exception:
+                pass
+
+
+def _rotate_norm_box_cw(rect_xywh: Sequence[float], delta_deg: int) -> list[float]:
+    d = int(round(float(delta_deg))) % 360
+    x, y, w, h = [float(v) for v in rect_xywh]
+    if d == 90:
+        nx, ny, nw, nh = 1.0 - (y + h), x, h, w
+    elif d == 180:
+        nx, ny, nw, nh = 1.0 - (x + w), 1.0 - (y + h), w, h
+    elif d == 270:
+        nx, ny, nw, nh = y, 1.0 - (x + w), h, w
+    else:
+        nx, ny, nw, nh = x, y, w, h
+    nx = float(max(0.0, min(0.96, nx)))
+    ny = float(max(0.0, min(0.96, ny)))
+    nw = float(max(0.02, min(1.0 - nx, nw)))
+    nh = float(max(0.02, min(1.0 - ny, nh)))
+    return [round(nx, 4), round(ny, 4), round(nw, 4), round(nh, 4)]
+
+
+def _rotate_norm_corners_cw(corners: dict[str, list[float]], delta_deg: int) -> dict[str, list[float]]:
+    d = int(round(float(delta_deg))) % 360
+    if d not in (90, 180, 270):
+        return {k: [round(float(v[0]), 4), round(float(v[1]), 4)] for k, v in corners.items()}
+
+    def _rot_pt(pt: Sequence[float]) -> list[float]:
+        px, py = float(pt[0]), float(pt[1])
+        if d == 90:
+            rx, ry = 1.0 - py, px
+        elif d == 180:
+            rx, ry = 1.0 - px, 1.0 - py
+        else:
+            rx, ry = py, 1.0 - px
+        return [round(max(0.0, min(1.0, rx)), 4), round(max(0.0, min(1.0, ry)), 4)]
+
+    if d == 90:
+        return {
+            "tl": _rot_pt(corners["bl"]),
+            "tr": _rot_pt(corners["tl"]),
+            "bl": _rot_pt(corners["br"]),
+            "br": _rot_pt(corners["tr"]),
+        }
+    if d == 180:
+        return {
+            "tl": _rot_pt(corners["br"]),
+            "tr": _rot_pt(corners["bl"]),
+            "bl": _rot_pt(corners["tr"]),
+            "br": _rot_pt(corners["tl"]),
+        }
+    return {
+        "tl": _rot_pt(corners["tr"]),
+        "tr": _rot_pt(corners["br"]),
+        "bl": _rot_pt(corners["tl"]),
+        "br": _rot_pt(corners["bl"]),
+    }
 
 
 def wait_for_async_deep_dive_tasks(timeout: float = 5.0) -> bool:
@@ -10012,6 +10107,21 @@ def _recompute_fast_grades_from_diag(diag: dict[str, Any], row: dict[str, str]) 
     }
     diag["est_psa"] = est_psa
     diag["est_bgs"] = est_bgs
+    if isinstance(diag.get("grades"), dict):
+        psa_obj = dict(diag["grades"].get("psa") or {})
+        psa_obj["overall"] = int(round(est_psa)) if abs(est_psa - round(est_psa)) < 1e-6 else est_psa
+        psa_subs = dict(psa_obj.get("subgrades") or {})
+        psa_subs.update({"centering": sub_cent, "corners": sub_corn, "edges": sub_edge, "surface": sub_surf})
+        psa_obj["subgrades"] = psa_subs
+        bgs_obj = dict(diag["grades"].get("bgs") or {})
+        bgs_obj["overall"] = est_bgs
+        bgs_subs = dict(bgs_obj.get("subgrades") or {})
+        bgs_subs.update({"centering": sub_cent, "corners": sub_corn, "edges": sub_edge, "surface": sub_surf})
+        bgs_obj["subgrades"] = bgs_subs
+        grades_upd = dict(diag["grades"])
+        grades_upd["psa"] = psa_obj
+        grades_upd["bgs"] = bgs_obj
+        diag["grades"] = grades_upd
     lr_str = str(f_c.get("lr") or f"{int(f_c.get('lr_left', 50))}/{int(f_c.get('lr_right', 50))}")
     tb_str = str(f_c.get("tb") or f"{int(f_c.get('tb_top', 50))}/{int(f_c.get('tb_bottom', 50))}")
     psa_str = _format_grade_str(est_psa)
@@ -10075,8 +10185,10 @@ def _baseline_diag_dict(
         "_fallback_subgrades": {"corners": 9.5, "edges": 9.5, "surface": 9.5},
         "source_images": {
             "front_file": f_p.name if f_p is not None else str(row.get("Front_File") or ""),
+            "front_mtime": round(f_p.stat().st_mtime, 3) if (f_p is not None and f_p.is_file()) else 0.0,
             "front_size": [fw, fh],
             "back_file": b_p.name if b_p is not None else str(row.get("Back_File") or ""),
+            "back_mtime": round(b_p.stat().st_mtime, 3) if (b_p is not None and b_p.is_file()) else 0.0,
             "back_size": [bw, bh],
         },
     }
@@ -10098,6 +10210,10 @@ def _spawn_async_deep_dive_regrade_task(
     transform_state: dict[str, dict[str, Any]],
     cent_state: dict[str, dict[str, Any]],
     card_size_hint: str,
+    expected_gen: Optional[int] = None,
+    delta_straighten_by_side: Optional[dict[str, float]] = None,
+    use_raw_by_side: Optional[dict[str, bool]] = None,
+    inv_path: Optional[Path] = None,
 ) -> None:
     sku_lock = _get_deep_dive_sku_lock(lock_key)
 
@@ -10118,6 +10234,9 @@ def _spawn_async_deep_dive_regrade_task(
             bg_rid = ""
         try:
             with sku_lock:
+                if expected_gen is not None and _get_deep_dive_sku_gen(lock_key) != expected_gen:
+                    return
+
                 from PIL import Image
                 from Core.image_deskew import (
                     ensure_deep_dive_session_snapshot,
@@ -10140,6 +10259,8 @@ def _spawn_async_deep_dive_regrade_task(
                         pass
 
                 for s_k in sides_to_render:
+                    if expected_gen is not None and _get_deep_dive_sku_gen(lock_key) != expected_gen:
+                        return
                     s_p = b_path if s_k == "back" else f_path
                     if s_p is None or not s_p.is_file():
                         continue
@@ -10147,17 +10268,25 @@ def _spawn_async_deep_dive_regrade_task(
                     sc_s = cent_state.get(s_k) or {}
                     o_rect = sc_s.get("outer_card_rect")
                     o_norm = rect_xywh_to_xyxy(o_rect) if (isinstance(o_rect, list) and len(o_rect) == 4) else None
+                    use_raw = bool((use_raw_by_side or {}).get(s_k, False))
+                    if use_raw:
+                        r_coarse = int(ts_s.get("coarse_rot_deg") or 0)
+                        r_straighten = float(ts_s.get("straighten_deg") or 0.0)
+                    else:
+                        r_coarse = 0
+                        r_straighten = float((delta_straighten_by_side or {}).get(s_k, 0.0))
                     try:
                         render_non_destructive_card_transform(
                             s_p,
-                            coarse_rot_deg=int(ts_s.get("coarse_rot_deg") or 0),
-                            straighten_deg=float(ts_s.get("straighten_deg") or 0.0),
+                            coarse_rot_deg=r_coarse,
+                            straighten_deg=r_straighten,
                             crop_mode=str(ts_s.get("crop_mode") or "none"),
                             manual_crop_box_norm=ts_s.get("manual_crop_box_norm"),
                             outer_card_rect_norm=o_norm,
                             card_size=card_size_hint,
                             expand_manual_border=bool(ts_s.get("expand_manual_border", True)),
                             save_to_path=s_p,
+                            use_raw_original=use_raw,
                         )
                         vg.invalidate_image_caches(s_p)
                     except Exception:
@@ -10182,6 +10311,8 @@ def _spawn_async_deep_dive_regrade_task(
                     if stem_f.upper().endswith("_F"):
                         eff_c_path = f_path.with_name(f"{stem_f[:-2]}_C.jpg")
                 if eff_c_path is not None and f_path is not None and f_path.is_file():
+                    if expected_gen is not None and _get_deep_dive_sku_gen(lock_key) != expected_gen:
+                        return
                     eff_b = b_path if (b_path is not None and b_path.is_file()) else f_path
                     try:
                         def _norm_rect_to_px_box(rect_v: Any, im_obj: Any) -> Optional[tuple[int, int, int, int]]:
@@ -10207,14 +10338,28 @@ def _spawn_async_deep_dive_regrade_task(
                     except Exception:
                         pass
 
-                # Refresh diagnostics & CSV grades while strictly preserving manual centering & overrides
+                # Abort cleanly before committing diagnostics or DB writes if superseded by a newer save
+                if expected_gen is not None and _get_deep_dive_sku_gen(lock_key) != expected_gen:
+                    return
+
+                # Refresh diagnostics & DB grades while strictly preserving manual centering & overrides
                 cur_diag = _load_diag_fast(diag_path)
                 if isinstance(cur_diag, dict):
                     fw_n, fh_n = _fast_image_wh(f_path)
                     bw_n, bh_n = _fast_image_wh(b_path, fallback=(fw_n, fh_n))
                     src_im = dict(cur_diag.get("source_images") or {})
-                    src_im["front_size"] = [fw_n, fh_n]
-                    src_im["back_size"] = [bw_n, bh_n]
+                    if f_path is not None and f_path.is_file():
+                        src_im["front_file"] = f_path.name
+                        src_im["front_size"] = [fw_n, fh_n]
+                        src_im["front_mtime"] = round(f_path.stat().st_mtime, 3)
+                    else:
+                        src_im["front_size"] = [fw_n, fh_n]
+                    if b_path is not None and b_path.is_file():
+                        src_im["back_file"] = b_path.name
+                        src_im["back_size"] = [bw_n, bh_n]
+                        src_im["back_mtime"] = round(b_path.stat().st_mtime, 3)
+                    else:
+                        src_im["back_size"] = [bw_n, bh_n]
                     cur_diag["source_images"] = src_im
                     try:
                         csv_g, upd_d = vg.recompute_grades_from_diagnostics(cur_diag, overrides=cur_diag.get("overrides"))
@@ -10222,6 +10367,9 @@ def _spawn_async_deep_dive_regrade_task(
                     except Exception:
                         upd_d = cur_diag
                         csv_g = _recompute_fast_grades_from_diag(upd_d, {})
+
+                    if expected_gen is not None and _get_deep_dive_sku_gen(lock_key) != expected_gen:
+                        return
                     _save_diag_fast(diag_path, upd_d)
 
                     if target_type == "batch" and batch_name:
@@ -10244,22 +10392,21 @@ def _spawn_async_deep_dive_regrade_task(
                                         break
                                 write_manifest_csv_rows(man_p, fns, rws)
                     else:
-                        inv_p = _resolve_live_inventory_csv_path()
-                        if inv_p.is_file():
-                            with interprocess_file_lock(inv_p.with_suffix(".csv.lock"), timeout=30.0):
-                                fns, rws, idx_m = _read_inventory_csv_fast(inv_p)
-                                r_i = idx_m.get(sku)
-                                if r_i is not None:
-                                    for gk in csv_g:
-                                        if gk not in fns:
-                                            fns.append(gk)
-                                    if eff_c_path is not None and eff_c_path.is_file() and "Corners_File" not in fns:
-                                        fns.append("Corners_File")
-                                    for gk, gv in csv_g.items():
-                                        rws[r_i][gk] = str(gv)
-                                    if eff_c_path is not None and eff_c_path.is_file():
-                                        rws[r_i]["Corners_File"] = eff_c_path.name
-                                    _write_inventory_csv_fast(inv_p, fns, rws, idx_m)
+                        from Core.inventory_db import get_inventory_row_by_sku
+
+                        eff_inv_p = inv_path or _resolve_live_inventory_csv_path()
+                        row_cur = get_inventory_row_by_sku(sku, inv_path=eff_inv_p)
+                        if isinstance(row_cur, dict):
+                            row_cur.pop("_updated_at", None)
+                            for gk, gv in csv_g.items():
+                                row_cur[gk] = str(gv)
+                            if eff_c_path is not None and eff_c_path.is_file():
+                                row_cur["Corners_File"] = eff_c_path.name
+                            _persist_inventory_row_sqlite_atomic(
+                                row_cur,
+                                fieldnames=list(row_cur.keys()),
+                                inv_path=eff_inv_p,
+                            )
         finally:
             if bg_rid:
                 try:
@@ -10314,6 +10461,7 @@ def fast_deep_dive_save(
     eff_session_id = str(session_id or p.get("session_id") or p.get("sessionId") or "").strip() or None
 
     lock_key = f"{target_type}::{batch_name}::{sku_s}"
+    my_gen = _bump_deep_dive_sku_gen(lock_key)
     sku_lock = _get_deep_dive_sku_lock(lock_key)
 
     with sku_lock, contextlib.ExitStack() as _rmw_stack:
@@ -10349,15 +10497,20 @@ def fast_deep_dive_save(
             if b_p is None and m_entry.get("raw_back_path") and Path(str(m_entry["raw_back_path"])).is_file():
                 b_p = Path(str(m_entry["raw_back_path"]))
         else:
+            from Core.inventory_db import get_inventory_db_path, get_inventory_row_by_sku
+
             inv_p = _resolve_live_inventory_csv_path()
-            if not inv_p.is_file():
+            db_p = get_inventory_db_path()
+            if not inv_p.is_file() and (db_p is None or not db_p.is_file()):
                 return {"ok": False, "success": False, "error": "Inventory is empty."}
-            _rmw_stack.enter_context(interprocess_file_lock(inv_p.with_suffix(".csv.lock"), timeout=30.0))
-            fieldnames, rows, idx_map = _read_inventory_csv_fast(inv_p)
-            r_idx = idx_map.get(sku_s)
-            if r_idx is None:
+            row_hit = get_inventory_row_by_sku(sku_s, inv_path=inv_p)
+            if row_hit is None:
+                if not inv_p.is_file():
+                    return {"ok": False, "success": False, "error": "Inventory is empty."}
                 return {"ok": False, "success": False, "error": f"SKU {sku_s} not found in Inventory."}
-            row_d = rows[r_idx]
+            row_hit.pop("_updated_at", None)
+            row_d = {k: ("" if v is None else str(v)) for k, v in row_hit.items()}
+            fieldnames = list(row_d.keys())
             f_fn_orig = str(row_d.get("Front_File") or "").strip()
             f_p, b_p, c_p = _locate_inventory_images_fast(row_d, sku_s)
 
@@ -10473,24 +10626,34 @@ def fast_deep_dive_save(
         ts_side_in = ts_in.get(side_key) if isinstance(ts_in.get(side_key), dict) else {}
         ts_opp_in = ts_in.get(opp_key) if isinstance(ts_in.get(opp_key), dict) else {}
 
+        rot_delta_by_side: dict[str, int] = {"front": 0, "back": 0}
         raw_rot_90 = p.get("rotate_90") if p.get("rotate_90") is not None else p.get("rotate90")
         if raw_rot_90 is not None:
             try:
                 delta_90 = int(round(float(raw_rot_90))) % 360
                 ts_all[side_key]["coarse_rot_deg"] = (int(ts_all[side_key]["coarse_rot_deg"]) + delta_90) % 360
+                rot_delta_by_side[side_key] = delta_90
             except Exception:
                 pass
         elif p.get("coarse_rot_deg") is not None:
-            ts_all[side_key]["coarse_rot_deg"] = int(round(float(p["coarse_rot_deg"]))) % 360
+            new_c = int(round(float(p["coarse_rot_deg"]))) % 360
+            rot_delta_by_side[side_key] = (new_c - int(prev_ts[side_key]["coarse_rot_deg"])) % 360
+            ts_all[side_key]["coarse_rot_deg"] = new_c
         elif ts_side_in.get("coarse_rot_deg") is not None:
-            ts_all[side_key]["coarse_rot_deg"] = int(round(float(ts_side_in["coarse_rot_deg"]))) % 360
+            new_c = int(round(float(ts_side_in["coarse_rot_deg"]))) % 360
+            rot_delta_by_side[side_key] = (new_c - int(prev_ts[side_key]["coarse_rot_deg"])) % 360
+            ts_all[side_key]["coarse_rot_deg"] = new_c
 
         coarse_by_side = p.get("coarse_rot_by_side") if isinstance(p.get("coarse_rot_by_side"), dict) else {}
         for sk_c in ("front", "back"):
             if coarse_by_side.get(sk_c) is not None:
-                ts_all[sk_c]["coarse_rot_deg"] = int(round(float(coarse_by_side[sk_c]))) % 360
+                new_c = int(round(float(coarse_by_side[sk_c]))) % 360
+                rot_delta_by_side[sk_c] = (new_c - int(prev_ts[sk_c]["coarse_rot_deg"])) % 360
+                ts_all[sk_c]["coarse_rot_deg"] = new_c
         if ts_opp_in.get("coarse_rot_deg") is not None and opp_key not in coarse_by_side:
-            ts_all[opp_key]["coarse_rot_deg"] = int(round(float(ts_opp_in["coarse_rot_deg"]))) % 360
+            new_c = int(round(float(ts_opp_in["coarse_rot_deg"]))) % 360
+            rot_delta_by_side[opp_key] = (new_c - int(prev_ts[opp_key]["coarse_rot_deg"])) % 360
+            ts_all[opp_key]["coarse_rot_deg"] = new_c
 
         mirror_straighten = bool(p.get("mirror_straighten", True))
         mirror_outer_corners = bool(p.get("mirror_outer_corners", False))
@@ -10702,6 +10865,149 @@ def fast_deep_dive_save(
             if opp_key not in applied_sides:
                 applied_sides.append(opp_key)
 
+        # Merge in-place defect/subgrade overrides without triggering any image transform
+        if isinstance(p.get("defect_overrides"), dict):
+            d_ov = p["defect_overrides"]
+            if isinstance(d_ov.get("dismissed_defect_ids"), list):
+                ov["dismissed_defect_ids"] = list(dict.fromkeys(str(x) for x in d_ov["dismissed_defect_ids"]))
+            if isinstance(d_ov.get("manual_defects"), list):
+                ov["manual_defects"] = list(d_ov["manual_defects"])
+            if isinstance(d_ov.get("subgrade_overrides"), dict):
+                sub_ov_cur = dict(ov.get("subgrade_overrides") or {})
+                sub_ov_cur.update(d_ov["subgrade_overrides"])
+                ov["subgrade_overrides"] = sub_ov_cur
+            raw_defs = diag.get("raw_confirmed_defects")
+            if not isinstance(raw_defs, list):
+                raw_defs = list(diag.get("confirmed_defects") or [])
+            dismissed_set = {str(x) for x in (ov.get("dismissed_defect_ids") or [])}
+            kept_defs = [d for d in raw_defs if str((d or {}).get("id") or "") not in dismissed_set]
+            manual_defs = list(ov.get("manual_defects") or [])
+            diag["confirmed_defects"] = kept_defs + manual_defs
+        if isinstance(p.get("dismissed_defect_ids"), list):
+            ov["dismissed_defect_ids"] = list(dict.fromkeys(str(x) for x in p["dismissed_defect_ids"]))
+            raw_defs = diag.get("raw_confirmed_defects")
+            if not isinstance(raw_defs, list):
+                raw_defs = list(diag.get("confirmed_defects") or [])
+            dismissed_set = {str(x) for x in ov["dismissed_defect_ids"]}
+            diag["confirmed_defects"] = [d for d in raw_defs if str((d or {}).get("id") or "") not in dismissed_set] + list(ov.get("manual_defects") or [])
+        if isinstance(p.get("manual_defects"), list):
+            ov["manual_defects"] = list(p["manual_defects"])
+            raw_defs = diag.get("raw_confirmed_defects")
+            if not isinstance(raw_defs, list):
+                raw_defs = list(diag.get("confirmed_defects") or [])
+            dismissed_set = {str(x) for x in (ov.get("dismissed_defect_ids") or [])}
+            diag["confirmed_defects"] = [d for d in raw_defs if str((d or {}).get("id") or "") not in dismissed_set] + list(ov["manual_defects"])
+        if isinstance(p.get("subgrade_overrides"), dict):
+            sub_ov_cur = dict(ov.get("subgrade_overrides") or {})
+            sub_ov_cur.update(p["subgrade_overrides"])
+            ov["subgrade_overrides"] = sub_ov_cur
+
+        # Synchronous lossless quarter-turn rotation directly on working image (never _Raw_Originals)
+        sync_rotated_sides: list[str] = []
+        has_raw_after_sync = False
+        has_snap_after_sync = False
+        for sk_r in (side_key, opp_key):
+            d_rot = int(rot_delta_by_side.get(sk_r, 0)) % 360
+            if d_rot not in (90, 180, 270):
+                continue
+            s_img_p = (b_p if sk_r == "back" else f_p) if (sk_r == "back" and opp_exists) else (f_p if sk_r == "front" else None)
+            if s_img_p is None or not s_img_p.is_file():
+                continue
+            from PIL import Image as _PilImage
+            from Core.image_deskew import (
+                ensure_deep_dive_session_snapshot,
+                ensure_raw_original_backup,
+                has_deep_dive_session_snapshot,
+                has_raw_original_backup,
+                save_card_image_atomic,
+            )
+
+            if eff_session_id:
+                try:
+                    ensure_deep_dive_session_snapshot(
+                        eff_session_id,
+                        sku_s,
+                        f_p,
+                        b_p,
+                        corner_path=c_p,
+                        diag_path=old_diag_path,
+                    )
+                    has_snap_after_sync = bool(has_deep_dive_session_snapshot(eff_session_id, sku_s))
+                except Exception:
+                    pass
+            try:
+                ensure_raw_original_backup(s_img_p)
+                has_raw_after_sync = bool(has_raw_after_sync or has_raw_original_backup(s_img_p))
+            except Exception:
+                pass
+            with _PilImage.open(s_img_p) as im_r:
+                im_rgb_r = im_r.convert("RGB")
+                if d_rot == 90:
+                    rot_im = im_rgb_r.transpose(_PilImage.Transpose.ROTATE_270)
+                elif d_rot == 180:
+                    rot_im = im_rgb_r.transpose(_PilImage.Transpose.ROTATE_180)
+                else:
+                    rot_im = im_rgb_r.transpose(_PilImage.Transpose.ROTATE_90)
+                new_rw, new_rh = int(rot_im.width), int(rot_im.height)
+            save_card_image_atomic(rot_im, s_img_p, jpeg_quality=96)
+            try:
+                import Core.vision_grader as _vg_rot
+
+                _vg_rot.invalidate_image_caches(s_img_p)
+            except Exception:
+                pass
+            if target_type == "batch" and b_dir is not None and (b_dir / "_previews").is_dir():
+                try:
+                    side_code = "B" if sk_r == "back" else "F"
+                    prev_webp = b_dir / "_previews" / f"{sku_s}_{side_code}.webp"
+                    rgb_p = rot_im.copy()
+                    rgb_p.thumbnail((800, 800), _PilImage.Resampling.LANCZOS)
+                    rgb_p.save(prev_webp, format="WEBP", quality=82)
+                except Exception:
+                    pass
+            src_imgs_mut = dict(diag.get("source_images") or {})
+            src_imgs_mut[f"{sk_r}_file"] = s_img_p.name
+            src_imgs_mut[f"{sk_r}_size"] = [new_rw, new_rh]
+            try:
+                src_imgs_mut[f"{sk_r}_mtime"] = round(s_img_p.stat().st_mtime, 3)
+            except OSError:
+                pass
+            diag["source_images"] = src_imgs_mut
+            if sk_r == side_key:
+                side_w, side_h = new_rw, new_rh
+
+            # Rotate normalized centering coordinates consistently when caller did not supply post-rotation boxes
+            caller_supplied_geom = (sk_r == side_key) and (raw_outer_any is not None or raw_inner_any is not None or raw_corners_in is not None)
+            if not caller_supplied_geom:
+                tgt_sc = sc if sk_r == side_key else dict(cent_all.get(sk_r) or {})
+                tgt_mg = side_geom if sk_r == side_key else dict(man_geom.get(sk_r) or {})
+                if isinstance(tgt_sc.get("outer_card_rect"), (list, tuple)) and len(tgt_sc["outer_card_rect"]) == 4:
+                    rot_o = _rotate_norm_box_cw(tgt_sc["outer_card_rect"], d_rot)
+                    tgt_sc["outer_card_rect"] = rot_o
+                    tgt_mg["outer_card_rect"] = list(rot_o)
+                if isinstance(tgt_sc.get("inner_frame_rect"), (list, tuple)) and len(tgt_sc["inner_frame_rect"]) == 4:
+                    rot_i = _rotate_norm_box_cw(tgt_sc["inner_frame_rect"], d_rot)
+                    tgt_sc["inner_frame_rect"] = rot_i
+                    tgt_sc["inner_design_rect"] = list(rot_i)
+                    tgt_mg["inner_frame_rect"] = list(rot_i)
+                cur_c = _clean_corners_fast(tgt_sc.get("corners"))
+                if cur_c is not None:
+                    rot_c = _rotate_norm_corners_cw(cur_c, d_rot)
+                    tgt_sc["corners"] = rot_c
+                    tgt_mg["corners"] = dict(rot_c)
+                if isinstance(tgt_sc.get("outer_card_rect"), list) and isinstance(tgt_sc.get("inner_frame_rect"), list):
+                    tgt_sc.update(_compute_fast_centering_metrics(tgt_sc["outer_card_rect"], tgt_sc["inner_frame_rect"]))
+                if sk_r == side_key:
+                    sc = tgt_sc
+                    side_geom = tgt_mg
+                else:
+                    cent_all[sk_r] = tgt_sc
+                    man_geom[sk_r] = tgt_mg
+            sync_rotated_sides.append(sk_r)
+            if sk_r not in applied_sides:
+                applied_sides.append(sk_r)
+
+        # Ensure source_images keeps existing front_mtime/back_mtime/size intact on centering-only edits
         ov["manual_geometry"] = man_geom
         diag["overrides"] = ov
         diag["centering"] = cent_all
@@ -10737,7 +11043,7 @@ def fast_deep_dive_save(
             except Exception:
                 pass
 
-        # Persist diagnostics sidecar & CSV row atomically/in-place in `<1.5ms`
+        # Persist diagnostics sidecar & SQLite/manifest row atomically
         new_front_fn = str(row_d.get("Front_File") or "").strip() or (eff_f_p.name if eff_f_p is not None else "")
         diag_path = _compute_live_diagnostics_path(
             sku=sku_s,
@@ -10809,37 +11115,84 @@ def fast_deep_dive_save(
                         pass
             except Exception:
                 pass
-            _write_inventory_csv_fast(inv_p, fieldnames, rows, idx_map)
+            _persist_inventory_row_sqlite_atomic(row_d, fieldnames=fieldnames, inv_path=inv_p)
             _rmw_stack.close()
             updated_card_out = dict(row_d)
         else:
             _rmw_stack.close()
             updated_card_out = dict(row_d)
 
-        # Determine whether crop / rotation / corner warp geometry actually changed -> queue async regrade
+        # Centering-Only Invariant: NEVER rewrite _F.png / _B.png / _C.jpg or queue async regrade
+        # on outer_card_rect / inner_frame_rect / corners / defect_overrides edits alone!
         sides_needing_render: list[str] = []
+        delta_straighten_by_side: dict[str, float] = {}
         for sk_chk in ([side_key, opp_key] if opp_exists else [side_key]):
-            if ts_all[sk_chk] != prev_ts[sk_chk]:
+            d_str = round(
+                float(ts_all[sk_chk].get("straighten_deg") or 0.0) - float(prev_ts[sk_chk].get("straighten_deg") or 0.0),
+                4,
+            )
+            delta_straighten_by_side[sk_chk] = d_str
+            straighten_changed = abs(d_str) >= 1e-4
+            crop_mode_changed = str(ts_all[sk_chk].get("crop_mode") or "none") != str(prev_ts[sk_chk].get("crop_mode") or "none")
+            manual_crop_changed = (
+                str(ts_all[sk_chk].get("crop_mode") or "none") == "manual"
+                and (
+                    ts_all[sk_chk].get("manual_crop_box_norm") != prev_ts[sk_chk].get("manual_crop_box_norm")
+                    or bool(ts_all[sk_chk].get("expand_manual_border", True)) != bool(prev_ts[sk_chk].get("expand_manual_border", True))
+                )
+            )
+            if straighten_changed or crop_mode_changed or manual_crop_changed:
                 sides_needing_render.append(sk_chk)
 
-        corners_warped_or_changed = False
-        if clean_corners is not None:
-            if prev_corners is not None and _corners_differ(clean_corners, prev_corners):
-                corners_warped_or_changed = True
-            elif prev_corners is None and _corners_are_non_rectangular(clean_corners):
-                corners_warped_or_changed = True
-
+        reapply_crop = bool(p.get("reapply_crop", False))
         force_render = bool(p.get("force_render", False))
-        if (force_render or corners_warped_or_changed) and side_key not in sides_needing_render:
+        if (force_render or reapply_crop) and side_key not in sides_needing_render:
             sides_needing_render.append(side_key)
+
+        # Optional explicit _C.jpg refresh strictly from working _F.png / _B.png (never _Raw_Originals)
+        if (
+            not sides_needing_render
+            and bool(p.get("rebuild_corners", False) or p.get("refresh_corners_sheet", False))
+            and eff_f_p is not None
+            and eff_f_p.is_file()
+        ):
+            try:
+                import Core.vision_grader as _vg_c
+
+                eff_c_p = c_p
+                if eff_c_p is None and eff_f_p.stem.upper().endswith("_F"):
+                    eff_c_p = eff_f_p.with_name(f"{eff_f_p.stem[:-2]}_C.jpg")
+                if eff_c_p is not None:
+                    _vg_c._rebuild_corners_sheet_safe(
+                        eff_f_p,
+                        eff_b_p,
+                        eff_c_p,
+                        (cent_all.get("front") or {}).get("outer_card_rect"),
+                        (cent_all.get("back") or {}).get("outer_card_rect"),
+                    )
+            except Exception:
+                pass
 
         fmt_raw = p.get("card_format") if p.get("card_format") is not None else p.get("card_size")
         fmt_s = str(fmt_raw or "").strip().lower()
         card_size_hint = fmt_s if fmt_s in ("standard", "mini", "oversized", "non_standard") else "auto"
 
         has_physical_img = eff_f_p is not None and eff_f_p.is_file()
-        async_regrade_queued = bool(has_physical_img and (sides_needing_render or corners_warped_or_changed or force_render))
+        async_regrade_queued = bool(has_physical_img and sides_needing_render)
         if async_regrade_queued:
+            from Core.image_deskew import should_use_raw_original_for_transform_state
+
+            explicit_use_raw = bool(p.get("use_raw_original", False))
+            use_raw_by_side = {
+                s_ren: bool(
+                    explicit_use_raw
+                    or should_use_raw_original_for_transform_state(
+                        (eff_b_p if s_ren == "back" else eff_f_p),  # type: ignore[arg-type]
+                        prev_ts.get(s_ren),
+                    )
+                )
+                for s_ren in sides_needing_render
+            }
             prev_dir = (b_dir / "_previews") if (target_type == "batch" and b_dir is not None) else None
             _spawn_async_deep_dive_regrade_task(
                 lock_key=lock_key,
@@ -10856,12 +11209,18 @@ def fast_deep_dive_save(
                 transform_state=json.loads(json.dumps(ts_all)),
                 cent_state=json.loads(json.dumps(cent_all)),
                 card_size_hint=card_size_hint,
+                expected_gen=my_gen,
+                delta_straighten_by_side=delta_straighten_by_side,
+                use_raw_by_side=use_raw_by_side,
+                inv_path=inv_p,
             )
             for s_ren in sides_needing_render:
                 if s_ren not in applied_sides:
                     applied_sides.append(s_ren)
 
         bust = int(time.time() * 1000)
+        front_img_touched = ("front" in sync_rotated_sides) or ("front" in sides_needing_render)
+        back_img_touched = ("back" in sync_rotated_sides) or ("back" in sides_needing_render)
         return {
             "ok": True,
             "success": True,
@@ -10874,10 +11233,10 @@ def fast_deep_dive_save(
             "transform_state": ts_all,
             "applied_sides": applied_sides,
             "imageCacheBust": bust,
-            "frontCacheBust": bust,
-            "backCacheBust": bust,
-            "has_session_snapshot": False,
-            "has_raw_original": False,
+            "frontCacheBust": bust if front_img_touched else 0,
+            "backCacheBust": bust if back_img_touched else 0,
+            "has_session_snapshot": has_snap_after_sync,
+            "has_raw_original": has_raw_after_sync,
         }
 
 

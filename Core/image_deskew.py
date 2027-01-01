@@ -1293,11 +1293,16 @@ def render_non_destructive_card_transform(
     card_size: str = "auto",
     expand_manual_border: bool = True,
     save_to_path: Optional[Path | str] = None,
+    use_raw_original: bool = False,
 ) -> dict:
     """Non-destructive unified transform renderer.
 
-    Always composes deterministically from the untouched `_Raw_Originals` backup
-    (when `image_path` is a file path with an existing backup) in strict order:
+    When `use_raw_original=False` (default), operates strictly on the working `image_path`
+    so previously cropped/oriented inventory cards NEVER silently pull an uncropped/unrotated
+    landscape scan from `_Raw_Originals`. Only consults `resolve_existing_raw_original_path`
+    when `use_raw_original=True` is explicitly passed.
+
+    Composes deterministically in strict order:
       1. `coarse_rot_deg` (`0 | 90 | 180 | 270` CW lossless quarter-turn)
       2. `straighten_deg` (fine CW rotation with edge-safe scanner-bed padding)
       3. `crop_mode` (`"none"` | `"auto"` | `"manual"`)
@@ -1313,7 +1318,7 @@ def render_non_destructive_card_transform(
         base_img = image_path.convert("RGB")
     else:
         img_p = Path(image_path)
-        raw_p = resolve_existing_raw_original_path(img_p)
+        raw_p = resolve_existing_raw_original_path(img_p) if bool(use_raw_original) else None
         src_p = raw_p if (raw_p is not None and raw_p.is_file()) else img_p
         source_path_str = str(src_p)
         with Image.open(src_p) as im_fh:
@@ -1530,7 +1535,55 @@ def _extract_side_transform_state(
         "manual_crop_box_norm": manual_box,
         "crop_box_px": ts.get("crop_box_px") if isinstance(ts.get("crop_box_px"), list) else None,
         "post_rot_size": ts.get("post_rot_size") if isinstance(ts.get("post_rot_size"), list) else None,
+        "source_space": str(ts.get("source_space") or "").strip().lower() or None,
+        "raw_orig_size": ts.get("raw_orig_size") if isinstance(ts.get("raw_orig_size"), list) else None,
     }
+
+
+def should_use_raw_original_for_transform_state(
+    working_path: Path,
+    ts: Optional[dict[str, Any]],
+) -> bool:
+    """Returns True ONLY when a tracked transform session explicitly recorded
+    `source_space == "raw_original"` matching `_Raw_Originals` dimensions and
+    compatible post-`coarse_rot_deg` orientation with `working_path`.
+    """
+    if not isinstance(ts, dict):
+        return False
+    if str(ts.get("source_space") or "").strip().lower() != "raw_original":
+        return False
+    raw_p = resolve_existing_raw_original_path(working_path)
+    if raw_p is None or not raw_p.is_file():
+        return False
+    try:
+        with Image.open(raw_p) as rim:
+            rw, rh = int(rim.width), int(rim.height)
+    except Exception:
+        return False
+
+    rec_sz = ts.get("raw_orig_size")
+    if isinstance(rec_sz, (list, tuple)) and len(rec_sz) == 2:
+        try:
+            if abs(rw - int(rec_sz[0])) > 1 or abs(rh - int(rec_sz[1])) > 1:
+                return False
+        except Exception:
+            return False
+
+    if working_path.is_file():
+        try:
+            with Image.open(working_path) as wim:
+                ww, wh = int(wim.width), int(wim.height)
+        except Exception:
+            return False
+        coarse_deg = _normalize_coarse_rot_deg(ts.get("coarse_rot_deg", 0))
+        exp_w, exp_h = (rh, rw) if coarse_deg in (90, 270) else (rw, rh)
+        raw_post_is_land = exp_w > exp_h * 1.05
+        raw_post_is_port = exp_h > exp_w * 1.05
+        work_is_land = ww > wh * 1.05
+        work_is_port = wh > ww * 1.05
+        if (raw_post_is_land and work_is_port) or (raw_post_is_port and work_is_land):
+            return False
+    return True
 
 
 def _resolve_render_source_and_coarse_rot(
@@ -1610,7 +1663,7 @@ def apply_grading_micro_rotation(
     opp_key = "front" if side_key == "back" else "back"
     opp_label = "Front" if opp_key == "front" else "Back"
 
-    resolved = vg.resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    resolved = vg.resolve_card_row_and_images(target_type, sku, batch_name=batch_name, include_df=True)
     if not resolved.get("success"):
         return resolved
 
@@ -1672,36 +1725,58 @@ def apply_grading_micro_rotation(
     prev_ts_opp = _extract_side_transform_state(man_geom.get(opp_key), existing_bg_all.get(opp_key))
 
     # 1. Back up raw original once, compose non-destructively, and persist atomically
+    had_raw_before_p = resolve_existing_raw_original_path(target_img_path) is not None
+    use_raw_p = (not had_raw_before_p) or should_use_raw_original_for_transform_state(target_img_path, prev_ts_primary)
     ensure_raw_original_backup(target_img_path)
-    src_primary, eff_coarse_p, eff_prev_straighten_p = _resolve_render_source_and_coarse_rot(
-        target_img_path,
-        prev_ts_primary,
-    )
-    new_straighten_p = round(
-        float(np.clip(eff_prev_straighten_p + angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
-        4,
-    )
-    applied_delta_p = round(new_straighten_p - eff_prev_straighten_p, 4)
+    if use_raw_p:
+        src_primary, eff_coarse_p, eff_prev_straighten_p = _resolve_render_source_and_coarse_rot(
+            target_img_path,
+            prev_ts_primary,
+        )
+        new_straighten_p = round(
+            float(np.clip(eff_prev_straighten_p + angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
+            4,
+        )
+        applied_delta_p = round(new_straighten_p - eff_prev_straighten_p, 4)
+        render_use_raw_p = not isinstance(src_primary, Image.Image)
+        render_coarse_p = eff_coarse_p
+        render_straighten_p = new_straighten_p
+        src_space_p = "raw_original" if render_use_raw_p else "working_image"
+    else:
+        src_primary = target_img_path
+        eff_coarse_p = int(prev_ts_primary["coarse_rot_deg"])
+        eff_prev_straighten_p = float(prev_ts_primary["straighten_deg"])
+        new_straighten_p = round(
+            float(np.clip(eff_prev_straighten_p + angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
+            4,
+        )
+        applied_delta_p = round(new_straighten_p - eff_prev_straighten_p, 4)
+        render_use_raw_p = False
+        render_coarse_p = 0
+        render_straighten_p = applied_delta_p
+        src_space_p = "working_image"
+
     eff_crop_mode_p = "auto" if apply_uniform_crop else prev_ts_primary["crop_mode"]
     outer_xyxy_p = rect_xywh_to_xyxy(outer_r) if (outer_r is not None and eff_crop_mode_p == "auto" and prev_ts_primary["crop_mode"] == "none") else None
 
     if recrop:
         render_p = render_non_destructive_card_transform(
             src_primary,
-            coarse_rot_deg=eff_coarse_p,
-            straighten_deg=new_straighten_p,
+            coarse_rot_deg=render_coarse_p,
+            straighten_deg=render_straighten_p,
             crop_mode=eff_crop_mode_p,
             manual_crop_box_norm=prev_ts_primary.get("manual_crop_box_norm") if eff_crop_mode_p == "manual" else None,
             outer_card_rect_norm=outer_xyxy_p,
             pad_edge_rotations=True,
             card_size=card_size,
+            use_raw_original=render_use_raw_p,
         )
         rotated_img = render_p["image"]
         rot_meta = {
             "requested_angle_deg": angle_val,
             "applied_angle_deg": applied_delta_p,
-            "cumulative_straighten_deg": render_p["straighten_deg"],
-            "coarse_rot_deg": render_p["coarse_rot_deg"],
+            "cumulative_straighten_deg": new_straighten_p,
+            "coarse_rot_deg": int(eff_coarse_p),
             "crop_mode": render_p["crop_mode"],
             "rotated": bool(abs(applied_delta_p) >= 1e-4),
             "recropped": True,
@@ -1722,12 +1797,14 @@ def apply_grading_micro_rotation(
             if outer_r is None:
                 outer_r = list(render_p["outer_card_rect"])
         new_ts_primary = {
-            "coarse_rot_deg": int(render_p["coarse_rot_deg"]),
-            "straighten_deg": float(render_p["straighten_deg"]),
+            "coarse_rot_deg": int(eff_coarse_p),
+            "straighten_deg": float(new_straighten_p),
             "crop_mode": str(render_p["crop_mode"]),
             "manual_crop_box_norm": prev_ts_primary.get("manual_crop_box_norm") if eff_crop_mode_p == "manual" else None,
             "crop_box_px": list(render_p["crop_box_px"]),
             "post_rot_size": list(render_p["post_rot_size"]),
+            "source_space": src_space_p,
+            "raw_orig_size": list(render_p["orig_size"]) if src_space_p == "raw_original" else prev_ts_primary.get("raw_orig_size"),
         }
     else:
         with Image.open(target_img_path) as src_im:
@@ -1748,6 +1825,7 @@ def apply_grading_micro_rotation(
             "manual_crop_box_norm": prev_ts_primary.get("manual_crop_box_norm") if eff_crop_mode_p == "manual" else None,
             "crop_box_px": [0, 0, int(rotated_img.width), int(rotated_img.height)],
             "post_rot_size": [int(rotated_img.width), int(rotated_img.height)],
+            "source_space": "working_image",
         }
 
     save_card_image_atomic(rotated_img, target_img_path, jpeg_quality=96)
@@ -1766,33 +1844,55 @@ def apply_grading_micro_rotation(
         and opp_img_path.resolve() != target_img_path.resolve()
     )
     if bool(mirror_opposite_side) and has_distinct_opp and abs(angle_val) >= 1e-4:
+        had_raw_before_o = resolve_existing_raw_original_path(opp_img_path) is not None
+        use_raw_o = (not had_raw_before_o) or should_use_raw_original_for_transform_state(opp_img_path, prev_ts_opp)
         ensure_raw_original_backup(opp_img_path)
-        src_opp, eff_coarse_o, eff_prev_straighten_o = _resolve_render_source_and_coarse_rot(
-            opp_img_path,
-            prev_ts_opp,
-        )
-        new_straighten_o = round(
-            float(np.clip(eff_prev_straighten_o - angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
-            4,
-        )
-        applied_delta_o = round(new_straighten_o - eff_prev_straighten_o, 4)
+        if use_raw_o:
+            src_opp, eff_coarse_o, eff_prev_straighten_o = _resolve_render_source_and_coarse_rot(
+                opp_img_path,
+                prev_ts_opp,
+            )
+            new_straighten_o = round(
+                float(np.clip(eff_prev_straighten_o - angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
+                4,
+            )
+            applied_delta_o = round(new_straighten_o - eff_prev_straighten_o, 4)
+            render_use_raw_o = not isinstance(src_opp, Image.Image)
+            render_coarse_o = eff_coarse_o
+            render_straighten_o = new_straighten_o
+            src_space_o = "raw_original" if render_use_raw_o else "working_image"
+        else:
+            src_opp = opp_img_path
+            eff_coarse_o = int(prev_ts_opp["coarse_rot_deg"])
+            eff_prev_straighten_o = float(prev_ts_opp["straighten_deg"])
+            new_straighten_o = round(
+                float(np.clip(eff_prev_straighten_o - angle_val, -MAX_MICRO_ROTATE_DEG, MAX_MICRO_ROTATE_DEG)),
+                4,
+            )
+            applied_delta_o = round(new_straighten_o - eff_prev_straighten_o, 4)
+            render_use_raw_o = False
+            render_coarse_o = 0
+            render_straighten_o = applied_delta_o
+            src_space_o = "working_image"
+
         eff_crop_mode_o = "auto" if apply_uniform_crop else prev_ts_opp["crop_mode"]
         if recrop:
             render_o = render_non_destructive_card_transform(
                 src_opp,
-                coarse_rot_deg=eff_coarse_o,
-                straighten_deg=new_straighten_o,
+                coarse_rot_deg=render_coarse_o,
+                straighten_deg=render_straighten_o,
                 crop_mode=eff_crop_mode_o,
                 manual_crop_box_norm=prev_ts_opp.get("manual_crop_box_norm") if eff_crop_mode_o == "manual" else None,
                 pad_edge_rotations=True,
                 card_size=card_size,
+                use_raw_original=render_use_raw_o,
             )
             opp_rotated_img = render_o["image"]
             opp_rot_meta = {
                 "requested_angle_deg": -angle_val,
                 "applied_angle_deg": applied_delta_o,
-                "cumulative_straighten_deg": render_o["straighten_deg"],
-                "coarse_rot_deg": render_o["coarse_rot_deg"],
+                "cumulative_straighten_deg": new_straighten_o,
+                "coarse_rot_deg": int(eff_coarse_o),
                 "crop_mode": render_o["crop_mode"],
                 "rotated": bool(abs(applied_delta_o) >= 1e-4),
                 "recropped": True,
@@ -1800,12 +1900,14 @@ def apply_grading_micro_rotation(
                 "output_size": render_o["output_size"],
             }
             new_ts_opp = {
-                "coarse_rot_deg": int(render_o["coarse_rot_deg"]),
-                "straighten_deg": float(render_o["straighten_deg"]),
+                "coarse_rot_deg": int(eff_coarse_o),
+                "straighten_deg": float(new_straighten_o),
                 "crop_mode": str(render_o["crop_mode"]),
                 "manual_crop_box_norm": prev_ts_opp.get("manual_crop_box_norm") if eff_crop_mode_o == "manual" else None,
                 "crop_box_px": list(render_o["crop_box_px"]),
                 "post_rot_size": list(render_o["post_rot_size"]),
+                "source_space": src_space_o,
+                "raw_orig_size": list(render_o["orig_size"]) if src_space_o == "raw_original" else prev_ts_opp.get("raw_orig_size"),
             }
         else:
             with Image.open(opp_img_path) as opp_im:
@@ -1823,6 +1925,7 @@ def apply_grading_micro_rotation(
                 "manual_crop_box_norm": prev_ts_opp.get("manual_crop_box_norm") if eff_crop_mode_o == "manual" else None,
                 "crop_box_px": [0, 0, int(opp_rotated_img.width), int(opp_rotated_img.height)],
                 "post_rot_size": [int(opp_rotated_img.width), int(opp_rotated_img.height)],
+                "source_space": "working_image",
             }
         save_card_image_atomic(opp_rotated_img, opp_img_path, jpeg_quality=96)
         opp_rot_size = (int(opp_rotated_img.width), int(opp_rotated_img.height))
@@ -2073,7 +2176,7 @@ def apply_grading_uniform_crop(
     from Core.database import save_inventory_df
     import Core.vision_grader as vg
 
-    resolved = vg.resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    resolved = vg.resolve_card_row_and_images(target_type, sku, batch_name=batch_name, include_df=True)
     if not resolved.get("success"):
         return resolved
 
@@ -2135,9 +2238,24 @@ def apply_grading_uniform_crop(
     cropped_sides: list[str] = []
 
     for sk, sp in valid_sides:
-        ensure_raw_original_backup(sp)
+        had_raw_before_c = resolve_existing_raw_original_path(sp) is not None
         prev_ts = _extract_side_transform_state(man_geom.get(sk), existing_bg_all.get(sk))
-        src_for_render, eff_coarse, eff_straighten = _resolve_render_source_and_coarse_rot(sp, prev_ts)
+        use_raw_c = (not had_raw_before_c) or should_use_raw_original_for_transform_state(sp, prev_ts)
+        ensure_raw_original_backup(sp)
+        if use_raw_c:
+            src_for_render, eff_coarse, eff_straighten = _resolve_render_source_and_coarse_rot(sp, prev_ts)
+            render_use_raw_c = not isinstance(src_for_render, Image.Image)
+            render_coarse_c = eff_coarse
+            render_straighten_c = eff_straighten
+            src_space_c = "raw_original" if render_use_raw_c else "working_image"
+        else:
+            src_for_render = sp
+            eff_coarse = int(prev_ts["coarse_rot_deg"])
+            eff_straighten = float(prev_ts["straighten_deg"])
+            render_use_raw_c = False
+            render_coarse_c = 0
+            render_straighten_c = 0.0
+            src_space_c = "working_image"
 
         # Project explicit_outer (measured on current working image) safely into post-rotation raw space
         side_outer_xyxy: Optional[list[float]] = None
@@ -2145,7 +2263,7 @@ def apply_grading_uniform_crop(
             try:
                 with Image.open(sp) as wim:
                     ww, wh = max(1, int(wim.width)), max(1, int(wim.height))
-                if prev_ts["crop_mode"] == "none" or isinstance(src_for_render, Image.Image):
+                if not render_use_raw_c or prev_ts["crop_mode"] == "none" or isinstance(src_for_render, Image.Image):
                     side_outer_xyxy = rect_xywh_to_xyxy(explicit_outer)
                 elif (
                     isinstance(prev_ts.get("crop_box_px"), list)
@@ -2171,13 +2289,14 @@ def apply_grading_uniform_crop(
 
         render_res = render_non_destructive_card_transform(
             src_for_render,
-            coarse_rot_deg=eff_coarse,
-            straighten_deg=eff_straighten,
+            coarse_rot_deg=render_coarse_c,
+            straighten_deg=render_straighten_c,
             crop_mode="auto",
             outer_card_rect_norm=side_outer_xyxy,
             margin_ratio=margin_ratio,
             pad_edge_rotations=True,
             card_size=card_size,
+            use_raw_original=render_use_raw_c,
         )
         cropped_img = render_res["image"]
         c_meta = {
@@ -2190,8 +2309,8 @@ def apply_grading_uniform_crop(
             "outer_card_rect": list(render_res["outer_card_rect"]),
             "outer_card_rect_norm": list(render_res["outer_card_rect_norm"]),
             "padded": bool(render_res["padded"]),
-            "coarse_rot_deg": int(render_res["coarse_rot_deg"]),
-            "straighten_deg": float(render_res["straighten_deg"]),
+            "coarse_rot_deg": int(eff_coarse),
+            "straighten_deg": float(eff_straighten),
             "aspect_ratio": float(render_res["aspect_ratio"]),
         }
         save_card_image_atomic(cropped_img, sp, jpeg_quality=96)
@@ -2202,12 +2321,14 @@ def apply_grading_uniform_crop(
         sg["outer_card_rect"] = list(c_meta["outer_card_rect"])
         sg["card_format"] = c_meta["card_size"]
         sg["transform_state"] = {
-            "coarse_rot_deg": int(render_res["coarse_rot_deg"]),
-            "straighten_deg": float(render_res["straighten_deg"]),
+            "coarse_rot_deg": int(eff_coarse),
+            "straighten_deg": float(eff_straighten),
             "crop_mode": "auto",
             "manual_crop_box_norm": None,
             "crop_box_px": list(render_res["crop_box_px"]),
             "post_rot_size": list(render_res["post_rot_size"]),
+            "source_space": src_space_c,
+            "raw_orig_size": list(render_res["orig_size"]) if src_space_c == "raw_original" else prev_ts.get("raw_orig_size"),
         }
         sg.pop("corners", None)
         sg.pop("inner_frame_rect", None)
@@ -2310,7 +2431,7 @@ def revert_grading_card_raw_image(
     from Core.database import save_inventory_df
     import Core.vision_grader as vg
 
-    resolved = vg.resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    resolved = vg.resolve_card_row_and_images(target_type, sku, batch_name=batch_name, include_df=True)
     if not resolved.get("success"):
         return resolved
 

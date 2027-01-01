@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 CHANGELOG_JSON_PATH = Path(__file__).resolve().parent.parent / "CHANGELOG.json"
-DEFAULT_FALLBACK_VERSION = "0.31.0-beta.4"
-DEFAULT_FALLBACK_DATE = "2026-12-31"
+DEFAULT_FALLBACK_VERSION = "0.31.0-beta.5"
+DEFAULT_FALLBACK_DATE = "2027-01-01"
 DEFAULT_FALLBACK_TITLE = (
-    "SKU Label Engine 74% Vertical Safe-Zone Compaction, Split Borders, Charcoal #/SN Pills & Offline POS QR v4"
+    "Deep-Dive Centering-Only Isolation, Working-Image Safety, Sync Quarter-Turn Rotation, SQLite Atomic Saves & Pre-Warm Deduplication"
 )
 
 _PRE_STAGE_RANKS = {

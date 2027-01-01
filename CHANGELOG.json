@@ -3,6 +3,30 @@
   "product": "Tabulas Card Hub",
   "releases": [
     {
+      "version": "0.31.0-beta.5",
+      "date": "2027-01-01",
+      "title": "Deep-Dive Centering-Only Isolation, Working-Image Safety, Sync Quarter-Turn Rotation, SQLite Atomic Saves & Pre-Warm Deduplication",
+      "summary": "Executes all 5 surgical fixes from the SKU 1008561 forensic audit: isolates centering-only saves from physical image rewrites and preserves diagnostics source_images mtimes, guards render_non_destructive_card_transform() with use_raw_original=False default so working images never silently pull landscape _Raw_Originals, applies quarter-turn rotations synchronously with consistent box/corner rotation, introduces per-SKU monotonic generation counter (_DEEP_DIVE_SKU_GEN) and direct atomic inventory.sqlite3 upserts replacing legacy CSV re-imports, optimizes GET /api/grading/crop with single-SKU SQLite lookups and WinError 10053 disconnect suppression, and deduplicates startup pre-warm Inventory DataFrame caching across sales endpoints.",
+      "sections": {
+        "Deep-Dive Centering Isolation & Working-Image Safety": [
+          "Centering-Only Save Invariant (`Core/review_api_helpers.py`, `Core/vision_grader.py`, `App.jsx`): Removed `corners_warped_or_changed` from triggering image re-renders or `async_regrade_queued` in `fast_deep_dive_save()` and `apply_deep_dive_unified_save()`. Centering, corner-drag, and `defect_overrides` edits now run strictly in-place, preserving `_F.png`, `_B.png`, `_C.jpg`, and `source_images.*_mtime`/`*_size` untouched unless explicit `reapply_crop`, `crop_mode`, `straighten_deg`, `rotate_90`, or `force_render` transforms are requested. Frontend only busts image cache URLs when `frontCacheBust`/`backCacheBust` are non-zero.",
+          "Working-Image Coordinate-Space Guard (`Core/image_deskew.py`): Added `use_raw_original: bool = False` to `render_non_destructive_card_transform()` and `should_use_raw_original_for_transform_state()` so previously cropped/oriented working images never silently revert to landscape `_Raw_Originals` unless explicitly requested (`Revert to Raw Scan` or verified `source_space == 'raw_original'` session).",
+          "Synchronous Quarter-Turn Rotation (`Core/review_api_helpers.py`, `App.jsx`): `fast_deep_dive_save()` now applies lossless `rotate_90` quarter-turns synchronously on the working image, rotates normalized `outer_card_rect` / `inner_frame_rect` / `corners` consistently, refreshes batch `.webp` previews when present, and updates `front_mtime` + `front_size` immediately before returning HTTP 200. Updated `handleStudioRotate` to pass relative `rotate_90` deltas."
+        ],
+        "Concurrency, SQLite Persistence & Diagnostics Cache": [
+          "Per-SKU Monotonic Generation Counter (`Core/review_api_helpers.py`, `Core/vision_grader.py`): Added `_DEEP_DIVE_SKU_GEN` under `_DEEP_DIVE_TASKS_GUARD`, bumped on every `fast_deep_dive_save()`, `apply_deep_dive_unified_save()`, and `revert_deep_dive_session_for_sku()`. Async `_worker()` verifies its generation token both after acquiring `sku_lock` and immediately before committing `<sku>.json` / DB writes, aborting cleanly when superseded.",
+          "Direct Atomic `inventory.sqlite3` Upserts & `mtime` Sync (`Core/review_api_helpers.py`, `Core/vision_grader.py`): Replaced legacy `_write_inventory_csv_fast()` / `save_inventory_df()` full-CSV rewrites in Deep-Dive save, async regrade, and revert paths with `_persist_inventory_row_sqlite_atomic()` using `upsert_inventory_rows()`, `schedule_inventory_csv_mirror_flush()`, and in-place hub cache patching. Synced `front_mtime`/`back_mtime` alongside `size` after every legitimate image write so subsequent `POST /api/grading/inspect-card` calls stay cache-warm."
+        ],
+        "Fast Crop Lookup, Disconnect Guard & Pre-Warm Deduplication": [
+          "Single-SKU `GET /api/grading/crop` & `WinError 10053` Guard (`Core/vision_grader.py`, `launch_tabulas_hub.py`): Updated `resolve_card_row_and_images()` to resolve inventory SKUs directly via `Core.inventory_db.get_inventory_row_by_sku()` (`include_df=False` default) without calling `load_inventory_df()`. Added `_is_benign_socket_disconnect(e)` check before HTTP 500 responses in `GET /api/grading/crop`.",
+          "Unified Startup Pre-Warm Inventory Cache (`launch_tabulas_hub.py`): Unified `_INV_MEM_CACHE` and `_INV_DF_MEM_CACHE` under `_INV_LOAD_LOCK` via `_load_unified_inventory_cache()` so `_get_cached_inventory_records()` and `_get_cached_inventory_df_and_mtime()` share one cold SQLite read. Switched `/api/sales/strategy-recommendations` and `/api/sales/grading-recommendations` to the shared cache and inserted 50 ms GIL yields between pre-warm phases."
+        ],
+        "Tests & Verification": [
+          "v0.31.0-beta.5 Isolated Offline Test Suite (`tests/test_v031_beta5_deep_dive_centering_and_prewarm.py`): Added tests verifying centering-only save isolation with landscape `_Raw_Originals` present, synchronous `rotate_90=270` working-image rotation and `mtime` sync, `_DEEP_DIVE_SKU_GEN` stale-worker suppression, fast single-SKU `/api/grading/crop` + `ConnectionAbortedError(10053)` guard, and unified pre-warm/sales route DataFrame deduplication."
+        ]
+      }
+    },
+    {
       "version": "0.31.0-beta.4",
       "date": "2026-12-31",
       "title": "SKU Label Engine 74% Vertical Safe-Zone Compaction, Split Borders, Charcoal #/SN Pills & Offline POS QR v4",

@@ -1784,7 +1784,7 @@
 
   // App.jsx
   var { useState, useEffect, useMemo, useRef, useCallback, memo } = React;
-  var APP_VERSION = "0.31.0-beta.4";
+  var APP_VERSION = "0.31.0-beta.5";
   function safeLocalStorageGet(key, fallback = "") {
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -9435,8 +9435,7 @@
       if (!sku) return Promise.resolve(false);
       if (diagnostics) {
         const sKey = sideLbl === "Back" ? "back" : "front";
-        const curCoarse = Number(diagnostics?.transform_state?.[sKey]?.coarse_rot_deg || 0);
-        const nextCoarse = ((curCoarse + Number(degrees || 90)) % 360 + 360) % 360;
+        const relDeg = (Number(degrees || 90) % 360 + 360) % 360;
         setSavingGeom(true);
         setDiagError("");
         return fetch(`${NODE_API_BASE}/grading/deep-dive-save`, {
@@ -9448,11 +9447,10 @@
             batchName: effectiveBatch,
             session_id: sessionIdRef.current,
             side: sideLbl,
-            coarse_rot_deg: nextCoarse,
+            rotate_90: relDeg,
             mirror_straighten: false,
             mirror_outer_corners: false,
-            mirror_crop: false,
-            force_render: true
+            mirror_crop: false
           })
         }).then((r) => r.json()).then((res) => {
           if (res?.ok || res?.success) {
@@ -9656,6 +9654,7 @@
         side: activeSide,
         straighten_deg: Number(Number(microRotateDeg || 0).toFixed(2)),
         crop_mode: effCropMode,
+        reapply_crop: cropModeOverride === "auto",
         expand_manual_border: Boolean(expandManualBorder),
         mirror_straighten: Boolean(mirrorOppositeSide),
         mirror_outer_corners: Boolean(mirrorOuterCorners),
@@ -9687,12 +9686,11 @@
       }).then((r) => r.json()).then((res) => {
         if (res?.ok || res?.success) {
           triggerOptimisticSavedBadge();
-          const bust = res.imageCacheBust || Date.now();
-          if (res.frontCacheBust || (res.applied_sides || []).includes("front")) {
-            setFrontRotateBust(res.frontCacheBust || bust);
+          if (res.frontCacheBust) {
+            setFrontRotateBust(res.frontCacheBust);
           }
-          if (res.backCacheBust || (res.applied_sides || []).includes("back")) {
-            setBackRotateBust(res.backCacheBust || bust);
+          if (res.backCacheBust) {
+            setBackRotateBust(res.backCacheBust);
           }
           if (typeof res.has_session_snapshot === "boolean") setHasSessionSnapshot(res.has_session_snapshot);
           if (typeof res.has_raw_original === "boolean") setHasRawOriginal(res.has_raw_original);

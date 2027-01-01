@@ -1841,7 +1841,7 @@ _LOTS_CACHE_LOCK = threading.Lock()
 _SHUTDOWN_EVENT = threading.Event()
 _CHK_MASTER_CACHE = {"mtime": -1.0, "path": "", "df": None, "known_sets": [], "known_years": []}
 _CHK_SET_CACHE: "OrderedDict[str, tuple[float, object]]" = OrderedDict()
-_INV_MEM_CACHE = {"mtime": -1.0, "rows": []}
+_INV_MEM_CACHE = {"path": "", "mtime": -1.0, "rows": []}
 _DIR_MEM_CACHE = {"mtime": -1.0, "rows": []}
 _DIR_ENRICHED_CACHE: dict[str, Any] = {"sig": None, "rows": []}
 _SALES_LOTS_CACHE: dict[tuple, dict] = {}
@@ -1895,8 +1895,12 @@ def _build_undo_memory_server_context() -> dict:
         mode_s = str(mode or "full_cold").strip().lower()
         with _MEM_CACHE_LOCK:
             if mode_s == "inventory":
+                _INV_MEM_CACHE["path"] = ""
                 _INV_MEM_CACHE["mtime"] = -1.0
                 _INV_MEM_CACHE["rows"] = []
+                _INV_DF_MEM_CACHE["path"] = ""
+                _INV_DF_MEM_CACHE["mtime"] = -1.0
+                _INV_DF_MEM_CACHE["df"] = None
                 cleared.append("inventory_mem_cache")
             else:
                 _CHK_MASTER_CACHE["mtime"] = -1.0
@@ -1905,8 +1909,12 @@ def _build_undo_memory_server_context() -> dict:
                 _CHK_MASTER_CACHE["known_sets"] = []
                 _CHK_MASTER_CACHE["known_years"] = []
                 _CHK_SET_CACHE.clear()
+                _INV_MEM_CACHE["path"] = ""
                 _INV_MEM_CACHE["mtime"] = -1.0
                 _INV_MEM_CACHE["rows"] = []
+                _INV_DF_MEM_CACHE["path"] = ""
+                _INV_DF_MEM_CACHE["mtime"] = -1.0
+                _INV_DF_MEM_CACHE["df"] = None
                 _DIR_MEM_CACHE["mtime"] = -1.0
                 _DIR_MEM_CACHE["rows"] = []
                 _DIR_ENRICHED_CACHE["sig"] = None
@@ -2317,19 +2325,24 @@ def _get_inventory_cache_signature() -> tuple[float, float, float, float]:
     )
 
 
-def _get_cached_inventory_records() -> list[dict]:
-    """Authoritative SQLite-backed in-memory cache for inventory records enriched with v0.29 valuation sidecar metadata."""
+def _load_unified_inventory_cache() -> tuple[Any, list[dict], tuple[float, float, float, float]]:
+    """Single locked SQLite read populating both `_INV_DF_MEM_CACHE` and `_INV_MEM_CACHE`
+    without duplicate DataFrame builds during startup pre-warm or concurrent route access.
+    """
+    import pandas as pd
     import cli as _cli_mod
-    from Core.database import load_inventory_df, normalize_set_name
+    from Core.database import EFFECTIVE_INVENTORY_COLUMNS, load_inventory_df, normalize_set_name
     from Core.inventory_db import get_inventory_db_path
 
     inv_p = Path(INVENTORY_FILE)
+    key_p = str(inv_p)
     try:
         db_p = get_inventory_db_path()
     except Exception:
         db_p = None
     if not inv_p.exists() and (db_p is None or not db_p.is_file()):
-        return []
+        empty_df = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+        return empty_df, [], (-1.0, -1.0, -1.0, -1.0)
 
     meta_p = _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR)
 
@@ -2344,32 +2357,70 @@ def _get_cached_inventory_records() -> list[dict]:
                         r[mk] = mv
         return rows
 
-    try:
+    sig = _get_inventory_cache_signature()
+    with _MEM_CACHE_LOCK:
+        if (
+            _INV_DF_MEM_CACHE.get("df") is not None
+            and _INV_DF_MEM_CACHE.get("path") == key_p
+            and _INV_DF_MEM_CACHE.get("mtime") == sig
+            and _INV_MEM_CACHE.get("path") == key_p
+            and _INV_MEM_CACHE.get("mtime") == sig
+        ):
+            return _INV_DF_MEM_CACHE["df"], list(_INV_MEM_CACHE["rows"]), sig
+
+    with _INV_LOAD_LOCK:
         sig = _get_inventory_cache_signature()
         with _MEM_CACHE_LOCK:
-            if _INV_MEM_CACHE["mtime"] == sig:
-                return list(_INV_MEM_CACHE["rows"])
-        with _INV_LOAD_LOCK:
-            sig = _get_inventory_cache_signature()
-            with _MEM_CACHE_LOCK:
-                if _INV_MEM_CACHE["mtime"] == sig:
-                    return list(_INV_MEM_CACHE["rows"])
-            meta_map_now = _cli_mod.load_inventory_valuation_meta(meta_p)
-            df_inv = load_inventory_df()
-            raw_rows = df_inv.to_dict(orient="records") if (df_inv is not None and not df_inv.empty) else []
-            normed = _norm_rows(raw_rows, meta_map_now)
-            sig_after = _get_inventory_cache_signature()
-            with _MEM_CACHE_LOCK:
-                _INV_META_MTIME_CACHE["map"] = meta_map_now
-                _INV_META_MTIME_CACHE["mtime"] = sig_after[3]
-                _INV_MEM_CACHE["rows"] = normed
-                _INV_MEM_CACHE["mtime"] = sig_after
-                return list(_INV_MEM_CACHE["rows"])
+            if (
+                _INV_DF_MEM_CACHE.get("df") is not None
+                and _INV_DF_MEM_CACHE.get("path") == key_p
+                and _INV_DF_MEM_CACHE.get("mtime") == sig
+                and _INV_MEM_CACHE.get("path") == key_p
+                and _INV_MEM_CACHE.get("mtime") == sig
+            ):
+                return _INV_DF_MEM_CACHE["df"], list(_INV_MEM_CACHE["rows"]), sig
+        meta_map_now = _cli_mod.load_inventory_valuation_meta(meta_p)
+        df_inv = load_inventory_df()
+        if df_inv is None:
+            df_inv = pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
+        raw_rows = df_inv.to_dict(orient="records") if not df_inv.empty else []
+        normed = _norm_rows(raw_rows, meta_map_now)
+        sig_after = _get_inventory_cache_signature()
+        with _MEM_CACHE_LOCK:
+            _INV_META_MTIME_CACHE["map"] = meta_map_now
+            _INV_META_MTIME_CACHE["mtime"] = sig_after[3]
+            _INV_DF_MEM_CACHE["path"] = key_p
+            _INV_DF_MEM_CACHE["mtime"] = sig_after
+            _INV_DF_MEM_CACHE["df"] = df_inv
+            _INV_MEM_CACHE["path"] = key_p
+            _INV_MEM_CACHE["rows"] = normed
+            _INV_MEM_CACHE["mtime"] = sig_after
+            _COMPLETION_RESP_CACHE.clear()
+            _PURCHASE_PLANNER_CACHE.clear()
+            return df_inv, list(normed), sig_after
+
+
+def _get_cached_inventory_records() -> list[dict]:
+    """Authoritative SQLite-backed in-memory cache for inventory records enriched with v0.29 valuation sidecar metadata."""
+    import cli as _cli_mod
+    from Core.database import normalize_set_name
+
+    meta_p = _cli_mod.get_inventory_valuation_meta_path(CACHE_SYSTEM_DIR)
+    try:
+        _, rows, _ = _load_unified_inventory_cache()
+        return rows
     except Exception:
-        return _norm_rows(
-            _read_csv_records(INVENTORY_FILE, max_rows=50000),
-            _cli_mod.load_inventory_valuation_meta(meta_p),
-        )
+        fallback = _read_csv_records(INVENTORY_FILE, max_rows=50000)
+        meta_map = _cli_mod.load_inventory_valuation_meta(meta_p)
+        for r in fallback:
+            if "Set" in r:
+                r["Set"] = normalize_set_name(r.get("Set"))
+            sk_k = str(r.get("SKU") or "").strip()
+            if sk_k and sk_k in meta_map:
+                for mk, mv in meta_map[sk_k].items():
+                    if mv is not None:
+                        r[mk] = mv
+        return fallback
 
 
 _SET_CHECKLIST_LOAD_LOCK = threading.RLock()
@@ -2400,9 +2451,10 @@ def _update_inventory_mem_caches_after_save(saved_df) -> None:
         rows_now = saved_df.to_dict(orient="records") if (saved_df is not None and not saved_df.empty) else []
     except Exception:
         rows_now = []
+    sig_now = _get_inventory_cache_signature()
     with _MEM_CACHE_LOCK:
         _INV_DF_MEM_CACHE["path"] = str(inv_p)
-        _INV_DF_MEM_CACHE["mtime"] = mt_ns
+        _INV_DF_MEM_CACHE["mtime"] = sig_now
         _INV_DF_MEM_CACHE["df"] = saved_df
         if rows_now:
             meta_map_now = _INV_META_MTIME_CACHE.get("map") or {}
@@ -2413,9 +2465,11 @@ def _update_inventory_mem_caches_after_save(saved_df) -> None:
                         for mk, mv in meta_map_now[sk_k].items():
                             if mv is not None:
                                 r[mk] = mv
+            _INV_MEM_CACHE["path"] = str(inv_p)
             _INV_MEM_CACHE["rows"] = rows_now
-            _INV_MEM_CACHE["mtime"] = _get_inventory_cache_signature()
+            _INV_MEM_CACHE["mtime"] = sig_now
         else:
+            _INV_MEM_CACHE["path"] = ""
             _INV_MEM_CACHE["mtime"] = -1.0
         _COMPLETION_RESP_CACHE.clear()
         _PURCHASE_PLANNER_CACHE.clear()
@@ -2430,7 +2484,10 @@ def _patch_inventory_mem_caches_in_place(updated_rows_by_sku: dict[str, dict[str
     """Patches `_INV_DF_MEM_CACHE` and `_INV_MEM_CACHE` in-place for O(K) SKU updates (zero full-CSV copy)."""
     if not updated_rows_by_sku:
         return
+    sig_now = _get_inventory_cache_signature()
     with _MEM_CACHE_LOCK:
+        patched_df_skus: set[str] = set()
+        patched_row_skus: set[str] = set()
         df_cached = _INV_DF_MEM_CACHE.get("df")
         if df_cached is not None and not df_cached.empty and "SKU" in df_cached.columns:
             sku_col = df_cached["SKU"].fillna("").astype(str).str.strip()
@@ -2443,6 +2500,7 @@ def _patch_inventory_mem_caches_in_place(updated_rows_by_sku: dict[str, dict[str
                     if ck not in df_cached.columns:
                         df_cached[ck] = ""
                     df_cached.at[ir, ck] = "" if cv is None else str(cv)
+                patched_df_skus.add(u_sku)
         rows_cached = _INV_MEM_CACHE.get("rows")
         if isinstance(rows_cached, list) and rows_cached:
             for r in rows_cached:
@@ -2451,6 +2509,19 @@ def _patch_inventory_mem_caches_in_place(updated_rows_by_sku: dict[str, dict[str
                     u_row = updated_rows_by_sku[sk_k]
                     for ck, cv in u_row.items():
                         r[ck] = "" if cv is None else str(cv)
+                    patched_row_skus.add(sk_k)
+        target_skus = set(updated_rows_by_sku.keys())
+        if (
+            df_cached is not None
+            and isinstance(rows_cached, list)
+            and target_skus.issubset(patched_df_skus)
+            and target_skus.issubset(patched_row_skus)
+        ):
+            _INV_DF_MEM_CACHE["mtime"] = sig_now
+            _INV_MEM_CACHE["mtime"] = sig_now
+        else:
+            _INV_DF_MEM_CACHE["mtime"] = -1.0
+            _INV_MEM_CACHE["mtime"] = -1.0
         _COMPLETION_RESP_CACHE.clear()
         _PURCHASE_PLANNER_CACHE.clear()
         _SALES_LOTS_CACHE.clear()
@@ -2843,35 +2914,9 @@ def _apply_inventory_sku_patches(
 
 
 def _get_cached_inventory_df_and_mtime():
-    """mtime-validated in-memory cache for `load_inventory_df()` (avoids repeated CSV reads)."""
-    import pandas as pd
-    from Core.database import EFFECTIVE_INVENTORY_COLUMNS, load_inventory_df
-
-    inv_p = Path(INVENTORY_FILE)
-    try:
-        mt = float(inv_p.stat().st_mtime_ns) if inv_p.exists() else -1.0
-    except OSError:
-        mt = -1.0
-    key_p = str(inv_p)
-    with _MEM_CACHE_LOCK:
-        if (
-            _INV_DF_MEM_CACHE.get("df") is not None
-            and _INV_DF_MEM_CACHE.get("path") == key_p
-            and _INV_DF_MEM_CACHE.get("mtime") == mt
-        ):
-            return _INV_DF_MEM_CACHE["df"], int(mt)
-    df = load_inventory_df() if inv_p.exists() else pd.DataFrame(columns=EFFECTIVE_INVENTORY_COLUMNS)
-    try:
-        mt_after = float(inv_p.stat().st_mtime_ns) if inv_p.exists() else -1.0
-    except OSError:
-        mt_after = mt
-    with _MEM_CACHE_LOCK:
-        _INV_DF_MEM_CACHE["path"] = key_p
-        _INV_DF_MEM_CACHE["mtime"] = mt_after
-        _INV_DF_MEM_CACHE["df"] = df
-        _COMPLETION_RESP_CACHE.clear()
-        _PURCHASE_PLANNER_CACHE.clear()
-    return df, int(mt_after)
+    """Shared locked SQLite-backed in-memory cache for `load_inventory_df()` (unified with `_INV_MEM_CACHE`)."""
+    df, _, sig = _load_unified_inventory_cache()
+    return df, int(hash(sig))
 
 
 def _load_market_comps_index_safe() -> dict[str, dict]:
@@ -3519,8 +3564,8 @@ def _start_background_cache_prewarm():
                     _CACHE_PREWARM_STATE["steps"]["inventory"] = {"status": "error", "count": 0}
                     _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "running", "count": 0}
 
-            if not os.environ.get("TABULAS_TEST_VAULT_DIR"):
-                time.sleep(0.5)
+            # Brief GIL yield so initial boot HTTP requests return promptly
+            time.sleep(0.05)
 
             try:
                 dir_rows = _get_cached_directory_records()
@@ -3539,6 +3584,8 @@ def _start_background_cache_prewarm():
                     _CACHE_PREWARM_STATE["percent"] = 65
                     _CACHE_PREWARM_STATE["steps"]["directory"] = {"status": "error", "count": 0}
                     _CACHE_PREWARM_STATE["steps"]["checklist"] = {"status": "running", "count": 0}
+
+            time.sleep(0.05)
 
             try:
                 chk_df = _get_cached_checklist_df("")
@@ -8065,6 +8112,8 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(jpg_bytes)
             except Exception as e:
+                if _is_benign_socket_disconnect(e):
+                    return
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
 
@@ -8723,16 +8772,14 @@ class _TabulasPythonApiAndReactHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/sales/strategy-recommendations":
-            from Core.database import load_inventory_df
             from Core.sales_engine import compute_expense_based_strategy_recommendations
-            inv_df = load_inventory_df()
+            inv_df, _ = _get_cached_inventory_df_and_mtime()
             self._send_json(compute_expense_based_strategy_recommendations(inv_df))
             return
 
         if route == "/api/sales/grading-recommendations":
-            from Core.database import load_inventory_df
             from Core.sales_engine import filter_grading_recommendations
-            inv_df = load_inventory_df()
+            inv_df, _ = _get_cached_inventory_df_and_mtime()
             records = inv_df.to_dict(orient="records") if (inv_df is not None and not inv_df.empty) else []
             include_all = (query.get("include_all") or ["false"])[0].strip().lower() == "true"
             grader_q = (query.get("grader") or [""])[0].strip()

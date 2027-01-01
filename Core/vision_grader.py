@@ -144,6 +144,7 @@ from Core.config import (
     CMP_SUBSET_HINTS,
     FEATURE_CACHE_FILE,
     GRADING_FEEDBACK_LOG_FILE,
+    INVENTORY_FILE,
     LEARNED_SET_PRIORS_FILE,
     REFERENCE_TEMPLATES_DIR,
     REVIEWED_CARDS_DIR,
@@ -18385,14 +18386,46 @@ def resolve_card_row_and_images(
     target_type: str,
     sku: str,
     batch_name: str = "",
+    *,
+    include_df: bool = False,
 ) -> dict:
     """
     Resolves a card's DataFrame, row index, row dict, and Front/Back image paths
     for either `inventory` or `batch` targets.
+    When `target_type == "inventory"`, `sku` is provided, and `include_df=False`,
+    performs a fast single-SKU SQLite lookup (`<5ms`) without calling `load_inventory_df()`.
     """
     t_type = str(target_type or "inventory").strip().lower()
     sku_s = str(sku or "").strip()
     if t_type == "inventory":
+        if sku_s and not include_df:
+            from Core.inventory_db import get_inventory_db_path, get_inventory_row_by_sku
+
+            db_p = get_inventory_db_path()
+            inv_exists = Path(INVENTORY_FILE).exists()
+            if not inv_exists and (db_p is None or not db_p.is_file()):
+                return {"success": False, "error": "Inventory is empty."}
+            row_hit = get_inventory_row_by_sku(sku_s, inv_path=INVENTORY_FILE)
+            if row_hit is None:
+                if not inv_exists:
+                    return {"success": False, "error": "Inventory is empty."}
+                return {"success": False, "error": f"SKU {sku_s} not found in Inventory."}
+            row_hit.pop("_updated_at", None)
+            row_d = {k: ("" if v is None else str(v)) for k, v in row_hit.items()}
+            f_p, b_p, c_p = _locate_inventory_card_images(row_d, sku_s)
+            return {
+                "success": True,
+                "target_type": "inventory",
+                "sku": sku_s,
+                "batch_name": "",
+                "df": None,
+                "r_idx": None,
+                "row": row_d,
+                "front_path": f_p,
+                "back_path": b_p,
+                "corners_path": c_p,
+                "manifest_path": None,
+            }
         df = load_inventory_df()
         if df.empty or "SKU" not in df.columns:
             return {"success": False, "error": "Inventory is empty."}
@@ -18625,17 +18658,20 @@ def inspect_card_grading_diagnostics(
         save_grading_diagnostics(diag_path, diag)
 
     if reset_overrides:
-        df = resolved["df"]
-        r_idx = resolved["r_idx"]
         is_inv = resolved["target_type"] == "inventory"
-        df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
-        if is_inv:
-            saved_df = save_inventory_df(df)
-            row_d = saved_df[saved_df["SKU"].astype(str).str.strip() == resolved["sku"]].iloc[0].to_dict()
+        if is_inv and resolved.get("df") is None:
+            row_d, _ = _save_updated_card_row(resolved, csv_grade)
         else:
-            man_p = resolved["manifest_path"]
-            atomic_write_text(man_p, df.to_csv(index=False), encoding="utf-8-sig")
-            row_d = df.loc[r_idx].to_dict()
+            df = resolved["df"]
+            r_idx = resolved["r_idx"]
+            df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
+            if is_inv:
+                saved_df = save_inventory_df(df)
+                row_d = saved_df[saved_df["SKU"].astype(str).str.strip() == resolved["sku"]].iloc[0].to_dict()
+            else:
+                man_p = resolved["manifest_path"]
+                atomic_write_text(man_p, df.to_csv(index=False), encoding="utf-8-sig")
+                row_d = df.loc[r_idx].to_dict()
 
     return {
         "success": True,
@@ -18691,7 +18727,7 @@ def flag_grading_error_and_reevaluate(
     if not insp.get("success"):
         return insp
 
-    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name, include_df=True)
     if not resolved.get("success"):
         return resolved
 
@@ -19689,7 +19725,7 @@ def update_card_grading_geometry(
     if not insp.get("success"):
         return insp
 
-    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name, include_df=True)
     if not resolved.get("success"):
         return resolved
 
@@ -20009,7 +20045,7 @@ def auto_place_inner_box_for_card(
     side_key = "back" if side_raw == "back" else "front"
     side_label = "Back" if side_key == "back" else "Front"
 
-    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name, include_df=True)
     if not resolved.get("success"):
         return resolved
 
@@ -20191,14 +20227,34 @@ def _clean_corners_dict(raw_corners: Any) -> Optional[dict[str, list[float]]]:
 
 
 def _save_updated_card_row(resolved: dict, csv_grade: dict) -> tuple[dict, dict]:
+    is_inv = resolved["target_type"] == "inventory"
+    if is_inv:
+        import sys as _sys
+        from Core.inventory_db import schedule_inventory_csv_mirror_flush, upsert_inventory_rows
+
+        row_base = {k: ("" if v is None else str(v)) for k, v in (resolved.get("row") or {}).items() if k != "_updated_at"}
+        one_row_df = pd.DataFrame([row_base])
+        one_row_df = _apply_csv_grade_and_cache_roi(one_row_df, 0, csv_grade, is_inventory=True)
+        updated_card = {
+            k: ("" if v is None else str(v))
+            for k, v in one_row_df.iloc[0].to_dict().items()
+            if k != "_updated_at"
+        }
+        upsert_inventory_rows([updated_card], columns=list(updated_card.keys()), mark_dirty=True)
+        schedule_inventory_csv_mirror_flush(inv_path=INVENTORY_FILE)
+        sku_s = str(updated_card.get("SKU") or resolved.get("sku") or "").strip()
+        if sku_s:
+            hub_mod = _sys.modules.get("launch_tabulas_hub")
+            patch_fn = getattr(hub_mod, "_patch_inventory_mem_caches_in_place", None) if hub_mod is not None else None
+            if callable(patch_fn):
+                try:
+                    patch_fn({sku_s: updated_card})
+                except Exception:
+                    pass
+        return updated_card, {}
     df = resolved["df"]
     r_idx = resolved["r_idx"]
-    is_inv = resolved["target_type"] == "inventory"
-    df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=is_inv)
-    if is_inv:
-        saved_df = save_inventory_df(df)
-        updated_card = saved_df[saved_df["SKU"].astype(str).str.strip() == resolved["sku"]].iloc[0].to_dict()
-        return updated_card, {"rows": saved_df.to_dict(orient="records")}
+    df = _apply_csv_grade_and_cache_roi(df, r_idx, csv_grade, is_inventory=False)
     man_p = resolved["manifest_path"]
     atomic_write_text(man_p, df.to_csv(index=False), encoding="utf-8-sig")
     updated_card = df.loc[r_idx].to_dict()
@@ -20317,7 +20373,9 @@ def apply_deep_dive_unified_save(
         rect_xywh_to_xyxy,
         rect_xyxy_to_xywh,
         render_non_destructive_card_transform,
+        should_use_raw_original_for_transform_state,
     )
+    from Core.review_api_helpers import _bump_deep_dive_sku_gen, _get_deep_dive_sku_lock
 
     p = payload if isinstance(payload, dict) else {}
     target_type = str(p.get("target_type") or p.get("targetType") or "inventory").strip().lower()
@@ -20328,10 +20386,47 @@ def apply_deep_dive_unified_save(
     side_label = "Back" if side_key == "back" else "Front"
     eff_session_id = str(session_id or p.get("session_id") or p.get("sessionId") or "").strip() or None
 
-    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
-    if not resolved.get("success"):
-        return resolved
+    lock_key = f"{target_type}::{batch_name}::{str(sku or '').strip()}"
+    _bump_deep_dive_sku_gen(lock_key)
+    with _get_deep_dive_sku_lock(lock_key):
+        resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+        if not resolved.get("success"):
+            return resolved
+        return _apply_deep_dive_unified_save_locked(
+            resolved=resolved,
+            p=p,
+            side_key=side_key,
+            opp_key=opp_key,
+            side_label=side_label,
+            eff_session_id=eff_session_id,
+            ensure_deep_dive_session_snapshot=ensure_deep_dive_session_snapshot,
+            has_deep_dive_session_snapshot=has_deep_dive_session_snapshot,
+            has_raw_original_backup=has_raw_original_backup,
+            mirror_geometry_across_card=mirror_geometry_across_card,
+            rect_xywh_to_xyxy=rect_xywh_to_xyxy,
+            rect_xyxy_to_xywh=rect_xyxy_to_xywh,
+            render_non_destructive_card_transform=render_non_destructive_card_transform,
+            should_use_raw_original_for_transform_state=should_use_raw_original_for_transform_state,
+        )
 
+
+def _apply_deep_dive_unified_save_locked(
+    *,
+    resolved: dict,
+    p: dict,
+    side_key: str,
+    opp_key: str,
+    side_label: str,
+    eff_session_id: Optional[str],
+    ensure_deep_dive_session_snapshot: Any,
+    has_deep_dive_session_snapshot: Any,
+    has_raw_original_backup: Any,
+    mirror_geometry_across_card: Any,
+    rect_xywh_to_xyxy: Any,
+    rect_xyxy_to_xywh: Any,
+    render_non_destructive_card_transform: Any,
+    should_use_raw_original_for_transform_state: Any,
+) -> dict:
     row_d = resolved["row"]
     f_raw_p: Optional[Path] = resolved["front_path"]
     b_raw_p: Optional[Path] = resolved["back_path"]
@@ -20476,8 +20571,10 @@ def apply_deep_dive_unified_save(
     fmt_clean = str(fmt_raw or "").strip().lower() if fmt_raw is not None else None
     card_size_hint = fmt_clean if fmt_clean in ("standard", "mini", "oversized", "non_standard") else "auto"
 
-    # Determine which sides need image re-rendering
+    # Determine which sides need image re-rendering (centering-only edits NEVER trigger image writes)
+    reapply_crop = bool(p.get("reapply_crop", False))
     force_render = bool(p.get("force_render", False))
+    explicit_use_raw = bool(p.get("use_raw_original", False))
     touched_paths: list[str] = []
     applied_sides: list[str] = []
     render_results: dict[str, dict] = {}
@@ -20485,8 +20582,20 @@ def apply_deep_dive_unified_save(
 
     for s_k in sides_to_check:
         s_path = b_p if s_k == "back" else f_p
-        s_changed = (ts_all[s_k] != prev_ts[s_k])
-        if not s_changed and not force_render:
+        coarse_delta = (int(ts_all[s_k]["coarse_rot_deg"]) - int(prev_ts[s_k]["coarse_rot_deg"])) % 360
+        straighten_delta = round(float(ts_all[s_k]["straighten_deg"]) - float(prev_ts[s_k]["straighten_deg"]), 4)
+        crop_changed = (
+            str(ts_all[s_k]["crop_mode"]) != str(prev_ts[s_k]["crop_mode"])
+            or (
+                str(ts_all[s_k]["crop_mode"]) == "manual"
+                and (
+                    ts_all[s_k]["manual_crop_box_norm"] != prev_ts[s_k]["manual_crop_box_norm"]
+                    or bool(ts_all[s_k].get("expand_manual_border", True)) != bool(prev_ts[s_k].get("expand_manual_border", True))
+                )
+            )
+        )
+        side_force = (s_k == side_key) and (force_render or reapply_crop)
+        if coarse_delta == 0 and abs(straighten_delta) < 1e-4 and not crop_changed and not side_force:
             continue
         sc_existing = cent_all.get(s_k) or {}
         if s_k == side_key and outer_r is not None:
@@ -20498,16 +20607,18 @@ def apply_deep_dive_unified_save(
         else:
             render_outer_norm = None
 
+        use_raw = bool(explicit_use_raw or should_use_raw_original_for_transform_state(s_path, prev_ts[s_k]))
         r_res = render_non_destructive_card_transform(
             s_path,
-            coarse_rot_deg=ts_all[s_k]["coarse_rot_deg"],
-            straighten_deg=ts_all[s_k]["straighten_deg"],
+            coarse_rot_deg=int(ts_all[s_k]["coarse_rot_deg"]) if use_raw else coarse_delta,
+            straighten_deg=float(ts_all[s_k]["straighten_deg"]) if use_raw else straighten_delta,
             crop_mode=ts_all[s_k]["crop_mode"],
             manual_crop_box_norm=ts_all[s_k]["manual_crop_box_norm"],
             outer_card_rect_norm=render_outer_norm,
             card_size=card_size_hint,
             expand_manual_border=ts_all[s_k]["expand_manual_border"],
             save_to_path=s_path,
+            use_raw_original=use_raw,
         )
         render_results[s_k] = r_res
         invalidate_image_caches(s_path)
@@ -20660,28 +20771,32 @@ def apply_deep_dive_unified_save(
     diag_mut["centering"] = cent_all
     diag_mut["transform_state"] = ts_all
 
-    with Image.open(f_p) as fim_fin:
-        fw_fin, fh_fin = int(fim_fin.width), int(fim_fin.height)
-    with Image.open(b_p) as bim_fin:
-        bw_fin, bh_fin = int(bim_fin.width), int(bim_fin.height)
-    diag_mut["source_images"] = {
-        "front_file": f_p.name,
-        "front_mtime": round(f_p.stat().st_mtime, 3) if f_p.exists() else 0.0,
-        "front_size": [fw_fin, fh_fin],
-        "back_file": b_p.name,
-        "back_mtime": round(b_p.stat().st_mtime, 3) if b_p.exists() else 0.0,
-        "back_size": [bw_fin, bh_fin],
-    }
+    # Preserve existing source_images mtime/size untouched on centering-only edits
+    src_m_cur = dict(diag_mut.get("source_images") or {})
+    if "front" in render_results or "front_mtime" not in src_m_cur or "front_size" not in src_m_cur:
+        with Image.open(f_p) as fim_fin:
+            fw_fin, fh_fin = int(fim_fin.width), int(fim_fin.height)
+        src_m_cur["front_file"] = f_p.name
+        src_m_cur["front_mtime"] = round(f_p.stat().st_mtime, 3) if f_p.exists() else 0.0
+        src_m_cur["front_size"] = [fw_fin, fh_fin]
+    if "back" in render_results or "back_mtime" not in src_m_cur or "back_size" not in src_m_cur:
+        with Image.open(b_p) as bim_fin:
+            bw_fin, bh_fin = int(bim_fin.width), int(bim_fin.height)
+        src_m_cur["back_file"] = b_p.name
+        src_m_cur["back_mtime"] = round(b_p.stat().st_mtime, 3) if b_p.exists() else 0.0
+        src_m_cur["back_size"] = [bw_fin, bh_fin]
+    diag_mut["source_images"] = src_m_cur
 
-    rebuilt_c = _rebuild_corners_sheet_safe(
-        f_p,
-        b_p,
-        c_p,
-        (cent_all.get("front") or {}).get("outer_card_rect"),
-        (cent_all.get("back") or {}).get("outer_card_rect"),
-    )
-    if rebuilt_c is not None and str(rebuilt_c) not in touched_paths:
-        touched_paths.append(str(rebuilt_c))
+    if render_results or bool(p.get("rebuild_corners", False) or p.get("refresh_corners_sheet", False)):
+        rebuilt_c = _rebuild_corners_sheet_safe(
+            f_p,
+            b_p,
+            c_p,
+            (cent_all.get("front") or {}).get("outer_card_rect"),
+            (cent_all.get("back") or {}).get("outer_card_rect"),
+        )
+        if rebuilt_c is not None and str(rebuilt_c) not in touched_paths:
+            touched_paths.append(str(rebuilt_c))
 
     csv_grade, updated_diag = recompute_grades_from_diagnostics(diag_mut, overrides=ov)
     save_grading_diagnostics(diag_path, updated_diag)
@@ -20759,47 +20874,55 @@ def revert_deep_dive_session_for_sku(
     and invalidates image caches.
     """
     from Core.image_deskew import has_raw_original_backup, restore_deep_dive_session_snapshot
+    from Core.review_api_helpers import _bump_deep_dive_sku_gen, _get_deep_dive_sku_lock
 
-    resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
-    if not resolved.get("success"):
-        return resolved
+    t_clean = str(target_type or "inventory").strip().lower()
+    b_clean = str(batch_name or "").strip()
+    s_clean = str(sku or "").strip()
+    lock_key = f"{t_clean}::{b_clean}::{s_clean}"
+    _bump_deep_dive_sku_gen(lock_key)
 
-    restored = restore_deep_dive_session_snapshot(session_id, resolved["sku"])
-    if not restored.get("success"):
-        return restored
+    with _get_deep_dive_sku_lock(lock_key):
+        resolved = resolve_card_row_and_images(target_type, sku, batch_name=batch_name)
+        if not resolved.get("success"):
+            return resolved
 
-    f_raw_p: Optional[Path] = resolved["front_path"]
-    b_raw_p: Optional[Path] = resolved["back_path"]
-    c_p: Optional[Path] = resolved.get("corners_path")
-    f_p = f_raw_p or b_raw_p
-    b_p = b_raw_p or f_raw_p
-    for p_item in (f_p, b_p, c_p):
-        if p_item is not None and p_item.exists():
-            invalidate_image_caches(p_item)
+        restored = restore_deep_dive_session_snapshot(session_id, resolved["sku"])
+        if not restored.get("success"):
+            return restored
 
-    row_d = resolved["row"]
-    diag_path = get_grading_diagnostics_path(
-        sku=resolved["sku"],
-        target_type=resolved["target_type"],
-        batch_name=resolved["batch_name"],
-        front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
-    )
+        f_raw_p: Optional[Path] = resolved["front_path"]
+        b_raw_p: Optional[Path] = resolved["back_path"]
+        c_p: Optional[Path] = resolved.get("corners_path")
+        f_p = f_raw_p or b_raw_p
+        b_p = b_raw_p or f_raw_p
+        for p_item in (f_p, b_p, c_p):
+            if p_item is not None and p_item.exists():
+                invalidate_image_caches(p_item)
 
-    restored_diag = load_grading_diagnostics(diag_path)
-    if restored_diag is None:
-        insp = inspect_card_grading_diagnostics(
-            target_type=resolved["target_type"],
+        row_d = resolved["row"]
+        diag_path = get_grading_diagnostics_path(
             sku=resolved["sku"],
+            target_type=resolved["target_type"],
             batch_name=resolved["batch_name"],
-            force_recompute=True,
+            front_file=str(row_d.get("Front_File") or (f_p.name if f_p else "")),
         )
-        if not insp.get("success"):
-            return insp
-        restored_diag = insp["diagnostics"]
 
-    csv_grade, updated_diag = recompute_grades_from_diagnostics(restored_diag)
-    save_grading_diagnostics(diag_path, updated_diag)
-    updated_card, extra_rows = _save_updated_card_row(resolved, csv_grade)
+        restored_diag = load_grading_diagnostics(diag_path)
+        if restored_diag is None:
+            insp = inspect_card_grading_diagnostics(
+                target_type=resolved["target_type"],
+                sku=resolved["sku"],
+                batch_name=resolved["batch_name"],
+                force_recompute=True,
+            )
+            if not insp.get("success"):
+                return insp
+            restored_diag = insp["diagnostics"]
+
+        csv_grade, updated_diag = recompute_grades_from_diagnostics(restored_diag)
+        save_grading_diagnostics(diag_path, updated_diag)
+        updated_card, extra_rows = _save_updated_card_row(resolved, csv_grade)
 
     opp_exists = bool(
         f_raw_p is not None
